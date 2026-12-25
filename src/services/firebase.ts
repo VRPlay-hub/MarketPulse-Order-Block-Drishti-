@@ -5,6 +5,7 @@ import {
   signInWithPopup,
   signOut as firebaseSignOut,
   onAuthStateChanged,
+  onIdTokenChanged,
   type User
 } from 'firebase/auth';
 import {
@@ -91,4 +92,4 @@ export async function testConnection(): Promise<boolean> {
   }
 }
 
-export { firebaseSignOut, signInWithPopup, onAuthStateChanged, type User };
+export { firebaseSignOut, signInWithPopup, onAuthStateChanged, onIdTokenChanged, type User };

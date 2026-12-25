@@ -4,7 +4,111 @@ import type {
   OHLCVCandle,
   TimeFrame
 } from '../types/market.ts';
-import { MOCK_STOCKS, MOCK_INDICES } from '../data/mockMarketData.ts';
+import { getFirebaseIdToken } from './authService.ts';
+
+export class ApiAuthError extends Error {
+  readonly status: 401 | 403 | 503;
+  readonly code?: string;
+
+  constructor(status: 401 | 403 | 503, message: string, code?: string) {
+    super(message);
+    this.name = 'ApiAuthError';
+    this.status = status;
+    this.code = code;
+  }
+}
+
+type AuthFailureHandler = (status: 401 | 403 | 503, message: string, code?: string) => void;
+let onAuthFailureHandler: AuthFailureHandler | null = null;
+
+export function setOnAuthFailureHandler(handler: AuthFailureHandler | null): void {
+  onAuthFailureHandler = handler;
+}
+
+async function parseErrorResponse(res: Response): Promise<{ message: string; code?: string }> {
+  try {
+    const json = await res.json() as { error?: string; code?: string };
+    return {
+      message: json.error || `HTTP ${res.status}`,
+      code: json.code
+    };
+  } catch {
+    return { message: `HTTP ${res.status}` };
+  }
+}
+
+/**
+ * Sends an authenticated request to /api/market/* with the current Firebase ID token.
+ * Automatically retries once with a force-refreshed token on HTTP 401.
+ * Throws ApiAuthError and notifies the app gate on 401 / 403 / 503 without leaking fallback market data.
+ */
+async function authenticatedFetch(input: string, init: RequestInit = {}): Promise<Response> {
+  const token = await getFirebaseIdToken(false);
+  if (!token) {
+    const err = new ApiAuthError(
+      401,
+      'Authentication required. Please sign in with your authorized Google account.',
+      'MISSING_AUTH_TOKEN'
+    );
+    onAuthFailureHandler?.(401, err.message, err.code);
+    throw err;
+  }
+
+  const buildHeaders = (bearer: string): Headers => {
+    const headers = new Headers(init.headers);
+    headers.set('Authorization', `Bearer ${bearer}`);
+    return headers;
+  };
+
+  let res = await fetch(input, { ...init, headers: buildHeaders(token) });
+
+  // Attempt single automatic token refresh on 401 (expired/rotated ID token)
+  if (res.status === 401) {
+    const refreshed = await getFirebaseIdToken(true);
+    if (refreshed) {
+      res = await fetch(input, { ...init, headers: buildHeaders(refreshed) });
+    }
+  }
+
+  if (res.status === 401 || res.status === 403 || res.status === 503) {
+    const { message, code } = await parseErrorResponse(res);
+    const status = res.status as 401 | 403 | 503;
+    // Do not lock out on dynamic Upstox secret-lock 403 for an already authorized owner
+    const isUpstoxLock =
+      (input.includes('/upstox/connect') || input.includes('/upstox/disconnect')) &&
+      res.status === 403 &&
+      !code;
+
+    if (!isUpstoxLock) {
+      onAuthFailureHandler?.(status, message, code);
+    }
+    throw new ApiAuthError(status, message, code);
+  }
+
+  return res;
+}
+
+export interface VerifiedOwnerInfo {
+  authorized: true;
+  uid: string;
+  email: string;
+  emailVerified: true;
+  provider: 'google.com';
+}
+
+export async function verifyOwnerAccess(): Promise<VerifiedOwnerInfo> {
+  const res = await authenticatedFetch('/api/market/auth/verify');
+  if (!res.ok) {
+    const { message, code } = await parseErrorResponse(res);
+    throw new ApiAuthError(
+      (res.status === 401 || res.status === 403 || res.status === 503 ? res.status : 403),
+      message,
+      code
+    );
+  }
+  const json = await res.json() as { data: VerifiedOwnerInfo };
+  return json.data;
+}
 
 export interface ProviderClientStatus {
   providerId: string;
@@ -20,42 +124,21 @@ export interface ProviderClientStatus {
 }
 
 /**
- * Client service requesting server-side /api/market routes without exposing API keys
+ * Client service requesting protected server-side /api/market routes with Firebase ID tokens.
  */
 export async function fetchProviderStatus(): Promise<ProviderClientStatus> {
-  try {
-    const res = await fetch('/api/market/status');
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    const json = await res.json();
-    return json.data;
-  } catch (err) {
-    console.warn('Could not fetch server market status, using demonstration status:', err);
-    return {
-      providerId: 'synthetic_demo',
-      providerName: 'Synthetic Demonstration Provider',
-      isConfigured: true,
-      isRealTime: false,
-      rateLimitRemaining: 99999,
-      cacheHitRatePercent: 100,
-      feedHealth: 'SYNTHETIC_SIMULATION',
-      demoNotice: 'DEMO DATA — NOT LIVE MARKET DATA',
-      lastTickTime: new Date().toLocaleTimeString('en-IN') + ' IST (Simulated)',
-      latencyMs: 1
-    };
-  }
+  const res = await authenticatedFetch('/api/market/status');
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  const json = await res.json();
+  return json.data;
 }
 
 export async function fetchMarketQuotes(symbols?: string[]): Promise<StockQuote[]> {
-  try {
-    const query = symbols && symbols.length > 0 ? `?symbols=${symbols.join(',')}` : '';
-    const res = await fetch(`/api/market/quotes${query}`);
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    const json = await res.json();
-    return json.data;
-  } catch (err) {
-    console.warn('Market quotes API failed, falling back to local dataset:', err);
-    return MOCK_STOCKS;
-  }
+  const query = symbols && symbols.length > 0 ? `?symbols=${symbols.map(encodeURIComponent).join(',')}` : '';
+  const res = await authenticatedFetch(`/api/market/quotes${query}`);
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  const json = await res.json();
+  return json.data;
 }
 
 export async function fetchMarketCandles(
@@ -63,27 +146,19 @@ export async function fetchMarketCandles(
   timeframe: TimeFrame = '1D',
   count = 60
 ): Promise<OHLCVCandle[]> {
-  try {
-    const res = await fetch(`/api/market/candles?symbol=${encodeURIComponent(symbol)}&timeframe=${timeframe}&count=${count}`);
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    const json = await res.json();
-    return json.data;
-  } catch (err) {
-    console.warn(`Candles API failed for ${symbol}, using local simulation:`, err);
-    const stock = MOCK_STOCKS.find(s => s.symbol === symbol) || MOCK_STOCKS[0];
-    return stock.candles1D.slice(-count);
-  }
+  const res = await authenticatedFetch(
+    `/api/market/candles?symbol=${encodeURIComponent(symbol)}&timeframe=${encodeURIComponent(timeframe)}&count=${count}`
+  );
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  const json = await res.json();
+  return json.data;
 }
 
 export async function fetchMarketIndices(): Promise<MarketIndexSummary[]> {
-  try {
-    const res = await fetch('/api/market/indices');
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    const json = await res.json();
-    return json.data;
-  } catch (err) {
-    return MOCK_INDICES;
-  }
+  const res = await authenticatedFetch('/api/market/indices');
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  const json = await res.json();
+  return json.data;
 }
 
 export interface UpstoxClientSessionStatus {
@@ -96,19 +171,10 @@ export interface UpstoxClientSessionStatus {
 }
 
 export async function fetchUpstoxConnectionStatus(): Promise<UpstoxClientSessionStatus> {
-  try {
-    const res = await fetch('/api/market/upstox/status');
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    const json = await res.json();
-    return json.data;
-  } catch (err) {
-    return {
-      isConnected: false,
-      source: 'none',
-      connectedAt: null,
-      error: err instanceof Error ? err.message : String(err)
-    };
-  }
+  const res = await authenticatedFetch('/api/market/upstox/status');
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  const json = await res.json();
+  return json.data;
 }
 
 export async function connectUpstoxAccount(token: string): Promise<{
@@ -117,7 +183,7 @@ export async function connectUpstoxAccount(token: string): Promise<{
   verifiedSymbol?: string;
   samplePrice?: number;
 }> {
-  const res = await fetch('/api/market/upstox/connect', {
+  const res = await authenticatedFetch('/api/market/upstox/connect', {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -138,7 +204,7 @@ export async function disconnectUpstoxAccount(): Promise<{
   success: boolean;
   message: string;
 }> {
-  const res = await fetch('/api/market/upstox/disconnect', {
+  const res = await authenticatedFetch('/api/market/upstox/disconnect', {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',

@@ -3,6 +3,10 @@ import {
   UpstoxSessionManager,
   verifyUpstoxToken
 } from './server/marketDataService.ts';
+import {
+  verifyFirebaseRequestAuth,
+  type VerifyAuthOptions
+} from './server/firebaseAuth.ts';
 import type { TimeFrame } from './types/market.ts';
 
 export interface Env {
@@ -10,6 +14,8 @@ export interface Env {
   MARKET_DATA_PROVIDER?: string;
   ALLOWED_ORIGINS?: string;
   ADMIN_API_KEY?: string;
+  AUTHORIZED_EMAIL?: string;
+  FIREBASE_PROJECT_ID?: string;
   ASSETS?: {
     fetch: (request: Request | string) => Promise<Response>;
   };
@@ -83,13 +89,20 @@ function getCorsHeaders(request: Request, env: Env): Record<string, string> {
 /**
  * Standard JSON response helper with restricted CORS and security headers.
  */
-function jsonResponse(request: Request, env: Env, body: unknown, status = 200, extraHeaders: Record<string, string> = {}): Response {
+function jsonResponse(
+  request: Request,
+  env: Env,
+  body: unknown,
+  status = 200,
+  extraHeaders: Record<string, string> = {}
+): Response {
   const corsHeaders = getCorsHeaders(request, env);
   return new Response(JSON.stringify(body), {
     status,
     headers: {
       'Content-Type': 'application/json',
       'X-Content-Type-Options': 'nosniff',
+      'Cache-Control': 'private, no-store',
       ...corsHeaders,
       ...extraHeaders
     }
@@ -111,260 +124,309 @@ function isAuthorizedAdmin(request: Request, env: Env): boolean {
   return false;
 }
 
-export default {
-  async fetch(request: Request, env: Env, _ctx?: unknown): Promise<Response> {
-    const url = new URL(request.url);
-    const { pathname, searchParams } = url;
-    const origin = request.headers.get('Origin');
+export function createWorkerHandler(authOptions?: VerifyAuthOptions) {
+  return {
+    async fetch(request: Request, env: Env, _ctx?: unknown): Promise<Response> {
+      const url = new URL(request.url);
+      const { pathname, searchParams } = url;
+      const origin = request.headers.get('Origin');
 
-    // Handle CORS preflight options request
-    if (request.method === 'OPTIONS') {
-      if (origin && !isOriginAllowed(origin, request.url, env)) {
-        return new Response('Cross-Origin Request Blocked: Origin Not Allowed', { status: 403 });
-      }
-
-      const corsHeaders = origin ? getCorsHeaders(request, env) : {
-        'Access-Control-Allow-Origin': url.origin,
-        'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
-        'Access-Control-Allow-Headers': 'Content-Type, X-Requested-With, Authorization, x-admin-key',
-        'Vary': 'Origin'
-      };
-
-      return new Response(null, {
-        status: 204,
-        headers: {
-          ...corsHeaders,
-          'Access-Control-Max-Age': '86400'
+      // Handle CORS preflight options request
+      if (request.method === 'OPTIONS') {
+        if (origin && !isOriginAllowed(origin, request.url, env)) {
+          return new Response('Cross-Origin Request Blocked: Origin Not Allowed', { status: 403 });
         }
-      });
-    }
 
-    // ==================== MARKET DATA API ROUTES ====================
+        const corsHeaders = origin ? getCorsHeaders(request, env) : {
+          'Access-Control-Allow-Origin': url.origin,
+          'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+          'Access-Control-Allow-Headers': 'Content-Type, X-Requested-With, Authorization, x-admin-key',
+          'Vary': 'Origin'
+        };
 
-    // GET /api/market/status - Current provider status, cache metrics, and feed health
-    if (pathname === '/api/market/status' && request.method === 'GET') {
-      try {
-        const provider = getMarketDataProvider(env);
-        const status = provider.getStatus();
-        const upstoxStatus = UpstoxSessionManager.getStatusInfo(env.UPSTOX_ACCESS_TOKEN);
-
-        return jsonResponse(request, env, {
-          success: true,
-          data: {
-            ...status,
-            upstoxConnection: upstoxStatus
+        return new Response(null, {
+          status: 204,
+          headers: {
+            ...corsHeaders,
+            'Access-Control-Max-Age': '86400'
           }
         });
-      } catch (error) {
-        const msg = error instanceof Error ? error.message : 'Failed to retrieve provider status';
-        return jsonResponse(request, env, { success: false, error: msg }, 500);
       }
-    }
 
-    // GET /api/market/quotes - Batched quotes with caching
-    if (pathname === '/api/market/quotes' && request.method === 'GET') {
-      try {
-        const provider = getMarketDataProvider(env);
-        const symbolsParam = searchParams.get('symbols');
-        const symbols = symbolsParam
-          ? symbolsParam.split(',').map(s => s.trim().toUpperCase()).filter(Boolean)
-          : [];
+      // ==================== PROTECTED MARKET DATA API ROUTES ====================
+      if (pathname === '/api/market' || pathname.startsWith('/api/market/')) {
+        const authResult = await verifyFirebaseRequestAuth(
+          request.headers.get('Authorization'),
+          {
+            AUTHORIZED_EMAIL: env.AUTHORIZED_EMAIL,
+            FIREBASE_PROJECT_ID: env.FIREBASE_PROJECT_ID
+          },
+          authOptions
+        );
 
-        const quotes = await provider.getQuotes(symbols);
-        return jsonResponse(request, env, {
-          success: true,
-          count: quotes.length,
-          data: quotes
-        });
-      } catch (error) {
-        const msg = error instanceof Error ? error.message : 'Failed to fetch quotes';
-        return jsonResponse(request, env, { success: false, error: msg }, 500);
+        if (!authResult.ok) {
+          const extraHeaders: Record<string, string> = {
+            'Cache-Control': 'no-store'
+          };
+          if (authResult.status === 401) {
+            extraHeaders['WWW-Authenticate'] = 'Bearer realm="MarketPulse India"';
+          }
+          return jsonResponse(
+            request,
+            env,
+            {
+              success: false,
+              code: authResult.code,
+              error: authResult.error
+            },
+            authResult.status,
+            extraHeaders
+          );
+        }
+
+        // GET /api/market/auth/verify - Confirm server-side owner authorization
+        if (pathname === '/api/market/auth/verify' && request.method === 'GET') {
+          return jsonResponse(request, env, {
+            success: true,
+            data: {
+              authorized: true,
+              uid: authResult.user.uid,
+              email: authResult.user.email,
+              emailVerified: authResult.user.emailVerified,
+              provider: authResult.user.provider
+            }
+          });
+        }
+
+        // GET /api/market/status - Current provider status, cache metrics, and feed health
+        if (pathname === '/api/market/status' && request.method === 'GET') {
+          try {
+            const provider = getMarketDataProvider(env);
+            const status = provider.getStatus();
+            const upstoxStatus = UpstoxSessionManager.getStatusInfo(env.UPSTOX_ACCESS_TOKEN);
+
+            return jsonResponse(request, env, {
+              success: true,
+              data: {
+                ...status,
+                upstoxConnection: upstoxStatus
+              }
+            });
+          } catch (error) {
+            const msg = error instanceof Error ? error.message : 'Failed to retrieve provider status';
+            return jsonResponse(request, env, { success: false, error: msg }, 500);
+          }
+        }
+
+        // GET /api/market/quotes - Batched quotes with caching
+        if (pathname === '/api/market/quotes' && request.method === 'GET') {
+          try {
+            const provider = getMarketDataProvider(env);
+            const symbolsParam = searchParams.get('symbols');
+            const symbols = symbolsParam
+              ? symbolsParam.split(',').map(s => s.trim().toUpperCase()).filter(Boolean)
+              : [];
+
+            const quotes = await provider.getQuotes(symbols);
+            return jsonResponse(request, env, {
+              success: true,
+              count: quotes.length,
+              data: quotes
+            });
+          } catch (error) {
+            const msg = error instanceof Error ? error.message : 'Failed to fetch quotes';
+            return jsonResponse(request, env, { success: false, error: msg }, 500);
+          }
+        }
+
+        // GET /api/market/candles - Time-series OHLCV candles
+        if (pathname === '/api/market/candles' && request.method === 'GET') {
+          try {
+            const provider = getMarketDataProvider(env);
+            const symbol = (searchParams.get('symbol') || 'RELIANCE').toUpperCase();
+            const timeframe = (searchParams.get('timeframe') as TimeFrame) || '1D';
+            const count = parseInt(searchParams.get('count') || '60', 10);
+
+            const candles = await provider.getCandles(symbol, timeframe, count);
+            return jsonResponse(request, env, {
+              success: true,
+              symbol,
+              timeframe,
+              count: candles.length,
+              data: candles
+            });
+          } catch (error) {
+            const msg = error instanceof Error ? error.message : 'Failed to fetch candles';
+            return jsonResponse(request, env, { success: false, error: msg }, 500);
+          }
+        }
+
+        // GET /api/market/indices - Benchmark indices snapshot
+        if (pathname === '/api/market/indices' && request.method === 'GET') {
+          try {
+            const provider = getMarketDataProvider(env);
+            const indices = await provider.getIndices();
+            return jsonResponse(request, env, {
+              success: true,
+              data: indices
+            });
+          } catch (error) {
+            const msg = error instanceof Error ? error.message : 'Failed to fetch indices';
+            return jsonResponse(request, env, { success: false, error: msg }, 500);
+          }
+        }
+
+        // GET /api/market/upstox/status - Get current Upstox session status (Never returns token)
+        if (pathname === '/api/market/upstox/status' && request.method === 'GET') {
+          try {
+            const info = UpstoxSessionManager.getStatusInfo(env.UPSTOX_ACCESS_TOKEN);
+            return jsonResponse(request, env, {
+              success: true,
+              data: info
+            });
+          } catch (error) {
+            const msg = error instanceof Error ? error.message : 'Failed to retrieve connection status';
+            return jsonResponse(request, env, { success: false, error: msg }, 500);
+          }
+        }
+
+        // POST /api/market/upstox/connect - Connect & verify Upstox Analytics Token
+        if (pathname === '/api/market/upstox/connect' && request.method === 'POST') {
+          try {
+            // Security Rule 1: If UPSTOX_ACCESS_TOKEN is provisioned as an encrypted secret,
+            // dynamic modification is completely disabled to protect the shared session.
+            if (env.UPSTOX_ACCESS_TOKEN) {
+              return jsonResponse(request, env, {
+                success: false,
+                error: 'Dynamic session configuration is disabled in production. Upstox credentials are configured via Cloudflare encrypted secrets (UPSTOX_ACCESS_TOKEN).'
+              }, 403);
+            }
+
+            // Security Rule 2: Dynamic token injection requires administrative key in addition to owner auth.
+            if (!isAuthorizedAdmin(request, env)) {
+              return jsonResponse(request, env, {
+                success: false,
+                error: 'Forbidden: Unauthenticated session modification is disabled on Cloudflare Workers. Upstox credentials must be configured via Cloudflare encrypted secrets (UPSTOX_ACCESS_TOKEN) or authorized via admin credentials.'
+              }, 403);
+            }
+
+            // 1. Abuse / brute-force protection
+            const clientIp = request.headers.get('cf-connecting-ip')
+              || request.headers.get('x-forwarded-for')
+              || 'unknown';
+
+            if (isConnectRateLimited(clientIp)) {
+              return jsonResponse(request, env, {
+                success: false,
+                error: 'Too many connection attempts. Please wait 1 minute before trying again.'
+              }, 429);
+            }
+
+            // 2. Content-Type validation
+            const contentType = request.headers.get('content-type') || '';
+            if (!contentType.toLowerCase().includes('application/json')) {
+              return jsonResponse(request, env, {
+                success: false,
+                error: 'Unsupported Media Type: Request must be application/json.'
+              }, 415);
+            }
+
+            let body: { token?: string } = {};
+            try {
+              body = await request.json() as { token?: string };
+            } catch {
+              return jsonResponse(request, env, {
+                success: false,
+                error: 'Invalid JSON payload received.'
+              }, 400);
+            }
+
+            const { token } = body;
+            if (!token || typeof token !== 'string' || token.trim().length < 10) {
+              return jsonResponse(request, env, {
+                success: false,
+                error: 'Invalid token: Upstox access token must be a non-empty string of at least 10 characters.'
+              }, 400);
+            }
+
+            const cleanToken = token.trim();
+
+            // 3. Structure & character validation
+            const TOKEN_FORMAT = /^[A-Za-z0-9_\-+=./]{10,2048}$/;
+            if (!TOKEN_FORMAT.test(cleanToken)) {
+              return jsonResponse(request, env, {
+                success: false,
+                error: 'Invalid token format: Token contains unsupported characters or exceeds safe length.'
+              }, 400);
+            }
+
+            // 4. Verify token against live Upstox API
+            const verification = await verifyUpstoxToken(cleanToken);
+            if (!verification.success) {
+              UpstoxSessionManager.setVerificationError(verification.message);
+              return jsonResponse(request, env, {
+                success: false,
+                error: verification.message
+              }, 400);
+            }
+
+            // 5. Save in server-side memory session (NEVER written to disk, database, or client storage)
+            const samplePrice = verification.sampleData?.lastPrice;
+            UpstoxSessionManager.setToken(cleanToken, 'RELIANCE', samplePrice);
+
+            // 6. Return sanitized confirmation without exposing token
+            return jsonResponse(request, env, {
+              success: true,
+              message: verification.message,
+              verifiedSymbol: 'RELIANCE',
+              samplePrice,
+              connectedAt: new Date().toISOString()
+            });
+          } catch (error) {
+            const rawError = error instanceof Error ? error.message : 'Failed to connect Upstox account';
+            return jsonResponse(request, env, { success: false, error: rawError }, 500);
+          }
+        }
+
+        // POST /api/market/upstox/disconnect - Discard in-memory token and return to Demonstration Mode
+        if (pathname === '/api/market/upstox/disconnect' && request.method === 'POST') {
+          try {
+            if (env.UPSTOX_ACCESS_TOKEN) {
+              return jsonResponse(request, env, {
+                success: false,
+                error: 'Dynamic session disconnection is disabled. Server is configured with a persistent Cloudflare encrypted secret.'
+              }, 403);
+            }
+
+            if (!isAuthorizedAdmin(request, env)) {
+              return jsonResponse(request, env, {
+                success: false,
+                error: 'Forbidden: Unauthenticated session modification is disabled on Cloudflare Workers.'
+              }, 403);
+            }
+
+            UpstoxSessionManager.clearToken();
+            return jsonResponse(request, env, {
+              success: true,
+              message: 'Upstox session disconnected successfully. Reverted to Demonstration Mode.'
+            });
+          } catch (error) {
+            const msg = error instanceof Error ? error.message : 'Failed to disconnect Upstox account';
+            return jsonResponse(request, env, { success: false, error: msg }, 500);
+          }
+        }
+
+        return jsonResponse(request, env, { success: false, error: 'Market API endpoint not found.' }, 404);
       }
-    }
 
-    // GET /api/market/candles - Time-series OHLCV candles
-    if (pathname === '/api/market/candles' && request.method === 'GET') {
-      try {
-        const provider = getMarketDataProvider(env);
-        const symbol = (searchParams.get('symbol') || 'RELIANCE').toUpperCase();
-        const timeframe = (searchParams.get('timeframe') as TimeFrame) || '1D';
-        const count = parseInt(searchParams.get('count') || '60', 10);
-
-        const candles = await provider.getCandles(symbol, timeframe, count);
-        return jsonResponse(request, env, {
-          success: true,
-          symbol,
-          timeframe,
-          count: candles.length,
-          data: candles
-        });
-      } catch (error) {
-        const msg = error instanceof Error ? error.message : 'Failed to fetch candles';
-        return jsonResponse(request, env, { success: false, error: msg }, 500);
+      // ==================== STATIC ASSETS / SPA FALLBACK ====================
+      if (env.ASSETS) {
+        return env.ASSETS.fetch(request);
       }
+
+      return new Response('Not Found', { status: 404 });
     }
+  };
+}
 
-    // GET /api/market/indices - Benchmark indices snapshot
-    if (pathname === '/api/market/indices' && request.method === 'GET') {
-      try {
-        const provider = getMarketDataProvider(env);
-        const indices = await provider.getIndices();
-        return jsonResponse(request, env, {
-          success: true,
-          data: indices
-        });
-      } catch (error) {
-        const msg = error instanceof Error ? error.message : 'Failed to fetch indices';
-        return jsonResponse(request, env, { success: false, error: msg }, 500);
-      }
-    }
-
-    // GET /api/market/upstox/status - Get current Upstox session status (Never returns token)
-    if (pathname === '/api/market/upstox/status' && request.method === 'GET') {
-      try {
-        const info = UpstoxSessionManager.getStatusInfo(env.UPSTOX_ACCESS_TOKEN);
-        return jsonResponse(request, env, {
-          success: true,
-          data: info
-        });
-      } catch (error) {
-        const msg = error instanceof Error ? error.message : 'Failed to retrieve connection status';
-        return jsonResponse(request, env, { success: false, error: msg }, 500);
-      }
-    }
-
-    // POST /api/market/upstox/connect - Connect & verify Upstox Analytics Token
-    if (pathname === '/api/market/upstox/connect' && request.method === 'POST') {
-      try {
-        // Security Rule 1: If UPSTOX_ACCESS_TOKEN is provisioned as an encrypted secret,
-        // dynamic modification is completely disabled to protect the shared session.
-        if (env.UPSTOX_ACCESS_TOKEN) {
-          return jsonResponse(request, env, {
-            success: false,
-            error: 'Dynamic session configuration is disabled in production. Upstox credentials are configured via Cloudflare encrypted secrets (UPSTOX_ACCESS_TOKEN).'
-          }, 403);
-        }
-
-        // Security Rule 2: Unauthenticated visitors must not inject or replace tokens.
-        // Requires administrative authorization key.
-        if (!isAuthorizedAdmin(request, env)) {
-          return jsonResponse(request, env, {
-            success: false,
-            error: 'Forbidden: Unauthenticated session modification is disabled on Cloudflare Workers. Upstox credentials must be configured via Cloudflare encrypted secrets (UPSTOX_ACCESS_TOKEN) or authorized via admin credentials.'
-          }, 403);
-        }
-
-        // 1. Abuse / brute-force protection
-        const clientIp = request.headers.get('cf-connecting-ip')
-          || request.headers.get('x-forwarded-for')
-          || 'unknown';
-
-        if (isConnectRateLimited(clientIp)) {
-          return jsonResponse(request, env, {
-            success: false,
-            error: 'Too many connection attempts. Please wait 1 minute before trying again.'
-          }, 429);
-        }
-
-        // 2. Content-Type validation
-        const contentType = request.headers.get('content-type') || '';
-        if (!contentType.toLowerCase().includes('application/json')) {
-          return jsonResponse(request, env, {
-            success: false,
-            error: 'Unsupported Media Type: Request must be application/json.'
-          }, 415);
-        }
-
-        let body: { token?: string } = {};
-        try {
-          body = await request.json() as { token?: string };
-        } catch {
-          return jsonResponse(request, env, {
-            success: false,
-            error: 'Invalid JSON payload received.'
-          }, 400);
-        }
-
-        const { token } = body;
-        if (!token || typeof token !== 'string' || token.trim().length < 10) {
-          return jsonResponse(request, env, {
-            success: false,
-            error: 'Invalid token: Upstox access token must be a non-empty string of at least 10 characters.'
-          }, 400);
-        }
-
-        const cleanToken = token.trim();
-
-        // 3. Structure & character validation
-        const TOKEN_FORMAT = /^[A-Za-z0-9_\-+=./]{10,2048}$/;
-        if (!TOKEN_FORMAT.test(cleanToken)) {
-          return jsonResponse(request, env, {
-            success: false,
-            error: 'Invalid token format: Token contains unsupported characters or exceeds safe length.'
-          }, 400);
-        }
-
-        // 4. Verify token against live Upstox API
-        const verification = await verifyUpstoxToken(cleanToken);
-        if (!verification.success) {
-          UpstoxSessionManager.setVerificationError(verification.message);
-          return jsonResponse(request, env, {
-            success: false,
-            error: verification.message
-          }, 400);
-        }
-
-        // 5. Save in server-side memory session (NEVER written to disk, database, or client storage)
-        const samplePrice = verification.sampleData?.lastPrice;
-        UpstoxSessionManager.setToken(cleanToken, 'RELIANCE', samplePrice);
-
-        // 6. Return sanitized confirmation without exposing token
-        return jsonResponse(request, env, {
-          success: true,
-          message: verification.message,
-          verifiedSymbol: 'RELIANCE',
-          samplePrice,
-          connectedAt: new Date().toISOString()
-        });
-      } catch (error) {
-        const rawError = error instanceof Error ? error.message : 'Failed to connect Upstox account';
-        return jsonResponse(request, env, { success: false, error: rawError }, 500);
-      }
-    }
-
-    // POST /api/market/upstox/disconnect - Discard in-memory token and return to Demonstration Mode
-    if (pathname === '/api/market/upstox/disconnect' && request.method === 'POST') {
-      try {
-        if (env.UPSTOX_ACCESS_TOKEN) {
-          return jsonResponse(request, env, {
-            success: false,
-            error: 'Dynamic session disconnection is disabled. Server is configured with a persistent Cloudflare encrypted secret.'
-          }, 403);
-        }
-
-        if (!isAuthorizedAdmin(request, env)) {
-          return jsonResponse(request, env, {
-            success: false,
-            error: 'Forbidden: Unauthenticated session modification is disabled on Cloudflare Workers.'
-          }, 403);
-        }
-
-        UpstoxSessionManager.clearToken();
-        return jsonResponse(request, env, {
-          success: true,
-          message: 'Upstox session disconnected successfully. Reverted to Demonstration Mode.'
-        });
-      } catch (error) {
-        const msg = error instanceof Error ? error.message : 'Failed to disconnect Upstox account';
-        return jsonResponse(request, env, { success: false, error: msg }, 500);
-      }
-    }
-
-    // ==================== STATIC ASSETS / SPA FALLBACK ====================
-    if (env.ASSETS) {
-      return env.ASSETS.fetch(request);
-    }
-
-    return new Response('Not Found', { status: 404 });
-  }
-};
+export default createWorkerHandler();

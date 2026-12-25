@@ -12,7 +12,7 @@
     "clean": "rm -rf dist dist-worker server.js",
     "lint": "tsc --noEmit",
     "test": "bun test",
-    "test:node": "node --test src/server/marketDataService.test.ts src/utils/calculations.test.ts src/services/persistenceService.test.ts src/utils/backtestEngine.test.ts src/worker.test.ts"
+    "test:node": "node --test src/server/marketDataService.test.ts src/server/firebaseAuth.test.ts src/utils/calculations.test.ts src/services/persistenceService.test.ts src/utils/backtestEngine.test.ts src/worker.test.ts"
   },
   "dependencies": {
     "@google/genai": "^2.4.0",
@@ -21,6 +21,7 @@
     "dotenv": "^17.2.3",
     "express": "^4.21.2",
     "firebase": "^13.0.0",
+    "jose": "^6.3.1",
     "lightweight-charts": "^5.2.1",
     "lucide-react": "^0.546.0",
     "motion": "^12.23.24",

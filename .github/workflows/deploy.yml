@@ -33,7 +33,7 @@ jobs:
       - name: Run TypeScript Strict Check
         run: bun run lint
 
-      - name: Run Test Suite (All 44 Unit & Worker Tests)
+      - name: Run Test Suite (All Unit, Auth & Worker Tests)
         run: bun test
 
       - name: Build Frontend Production Bundle

@@ -18,6 +18,7 @@ MarketPulse India supports **dual deployment targets** from a single codebase:
 | **Frontend Assets** | `dist/` served via `express.static` & SPA catch-all | `dist/` served via Cloudflare Static Assets (`env.ASSETS`) |
 | **API Endpoints** | Express routes mounted on `/api/market/*` | Native fetch router mounted on `/api/market/*` |
 | **Upstox Secrets** | Container `UPSTOX_ACCESS_TOKEN` env var | Cloudflare Encrypted Secret `UPSTOX_ACCESS_TOKEN` |
+| **Access Control** | Firebase Google ID token + `AUTHORIZED_EMAIL` | Firebase Google ID token + `AUTHORIZED_EMAIL` secret (fail-closed) |
 | **Session Security** | In-memory session with environment fallback | Locked to encrypted secret; unauthorized modification rejected (403) |
 | **CORS Policy** | Express CORS middleware | Restricted strictly to application origins; wildcard `*` prohibited |
 | **Persistence** | Firebase Auth & Cloud Firestore (client-side SDK) | Firebase Auth & Cloud Firestore (client-side SDK) |
@@ -26,17 +27,18 @@ MarketPulse India supports **dual deployment targets** from a single codebase:
 ### Key Audit & Security Findings:
 1. **Zero Node OS Primitives in Core Business Logic**: The market provider, calculations, order block algorithms, and Upstox client in `src/server/marketDataService.ts` use only standard Web APIs (`fetch`, `Headers`, `Request`, `Response`, `Date`, `Math`, `Map`, `URLSearchParams`, `JSON`). They do not use `fs`, `net`, `http`, or `child_process`.
 2. **SPA Routing**: The `assets` binding in `wrangler.jsonc` specifies `"not_found_handling": "single-page-application"`. Client-side route navigations (e.g., `/settings`, `/journal`, `/backtest`) automatically serve `dist/index.html`.
-3. **API Integrity & Parity**: All seven `/api/market/*` routes present in Express are handled with full functional parity in `src/worker.ts`:
+3. **API Integrity & Owner-Only Protection**: All eight `/api/market/*` routes in both `server.ts` and `src/worker.ts` require a verified Google Firebase ID token matching server-side `AUTHORIZED_EMAIL` (`jose` RS256 verification against Google Secure Token JWKS):
+   - `GET /api/market/auth/verify` (Server-side owner authorization check)
    - `GET /api/market/status` (Health & feed status)
    - `GET /api/market/quotes?symbols=...` (Batched quotes with caching)
    - `GET /api/market/candles?symbol=...&interval=...&count=...` (Historical OHLCV)
    - `GET /api/market/indices` (Benchmark index snapshots)
    - `GET /api/market/upstox/status` (Safe read-only connection status; never returns token)
-   - `POST /api/market/upstox/connect` (Protected; disabled when secret is active or request is unauthenticated)
-   - `POST /api/market/upstox/disconnect` (Protected; disabled when secret is active or request is unauthenticated)
+   - `POST /api/market/upstox/connect` (Protected; disabled when secret is active or admin key missing)
+   - `POST /api/market/upstox/disconnect` (Protected; disabled when secret is active or admin key missing)
 4. **Security Hardening on Public Worker Endpoints**:
+   - **Fail-Closed Auth**: Missing `AUTHORIZED_EMAIL` returns HTTP `503`. Missing, malformed, forged, or expired tokens return HTTP `401`. Non-Google sign-in providers, unverified emails, or unauthorized emails return HTTP `403` without echoing the configured email.
    - **Secret Lock**: When `UPSTOX_ACCESS_TOKEN` is configured as a Cloudflare encrypted secret, dynamic connection or disconnection is permanently disabled (returns HTTP 403) to prevent tampering with the shared session.
-   - **Authentication Requirement**: If no secret is configured, unauthenticated public visitors cannot inject tokens or disconnect feeds (returns HTTP 403 unless authorized with `ADMIN_API_KEY`).
    - **Restricted CORS**: Cross-Origin Resource Sharing is strictly restricted to verified application origins (the Worker's own origin, localhost development ports, or explicit `ALLOWED_ORIGINS`). Wildcard `*` headers are prohibited. Unauthorized origins receive HTTP 403 on preflight.
 
 ---
@@ -93,12 +95,24 @@ env.MARKET_DATA_PROVIDER ("upstox") Environment Variable
 --dry-run: exiting now.
 ```
 
-### Step 4: Configure Upstox Credentials (Optional)
-To configure a persistent, encrypted Upstox Access Token at the Cloudflare Worker level:
-```bash
-bunx wrangler secret put UPSTOX_ACCESS_TOKEN
-```
-When prompted, paste your Upstox API token. It will be encrypted and stored securely within Cloudflare KMS. Once set, the Worker automatically locks the session and ignores dynamic token injection attempts.
+### Step 4: Configure Cloudflare Secrets (No Payment Details Required)
+1. **Configure the authorized owner Google email (REQUIRED — app fails closed without this)**:
+   ```bash
+   bunx wrangler secret put AUTHORIZED_EMAIL
+   ```
+   Enter the exact verified Google account email allowed to access MarketPulse India. Storing this as a Cloudflare secret keeps your personal email out of Git and client bundles. Never prefix it with `VITE_`.
+
+2. **Add your Worker domain to Firebase Authorized Domains**:
+   - Open the **Firebase Console** → select your project (`composed-informatics-mv9wh`) → **Authentication → Settings → Authorized domains**.
+   - Add your Cloudflare Workers hostname (for example, `marketpulse-india.<your-subdomain>.workers.dev`) and any custom domain you use.
+   - Confirm **Google** is enabled under **Authentication → Sign-in method** (free tier; no billing or Cloudflare Zero Trust required).
+
+3. **Configure Upstox Credentials (Optional)**:
+   To enable live market data instead of Demonstration Mode:
+   ```bash
+   bunx wrangler secret put UPSTOX_ACCESS_TOKEN
+   ```
+   When prompted, paste your Upstox API token. Once set, the Worker automatically locks dynamic token modification and serves live quotes only to the authenticated owner.
 
 ### Step 5: Deploy to Cloudflare Workers
 Deploy the full application (frontend static assets + backend Worker API):
@@ -155,7 +169,7 @@ jobs:
       - name: Run TypeScript Strict Check
         run: bun run lint
 
-      - name: Run Test Suite (All 44 Unit & Worker Tests)
+      - name: Run Test Suite (All Unit, Auth & Worker Tests)
         run: bun test
 
       - name: Build Frontend Production Bundle
@@ -193,14 +207,20 @@ Once deployed, verify the endpoints on your `workers.dev` domain:
 4. **Historical Candles Endpoint**:
    - Navigate to `https://<your-worker>.workers.dev/api/market/candles?symbol=RELIANCE&timeframe=1D&count=10`.
    - Response returns array of OHLCV candles.
-5. **Security Verification**:
-   - Issue an unauthenticated `POST /api/market/upstox/connect` or `POST /api/market/upstox/disconnect`: should return HTTP 403 Forbidden.
-   - Issue a cross-origin `OPTIONS` request with an unauthorized `Origin`: should return HTTP 403 Forbidden.
+5. **Security & Auth Verification**:
+   - Unauthenticated `GET /api/market/status` (no `Authorization` header): must return HTTP `401 Unauthorized`.
+   - Unauthorized Google account token on `/api/market/*`: must return HTTP `403 Forbidden`.
+   - Unauthenticated `POST /api/market/upstox/connect` or `POST /api/market/upstox/disconnect`: must return HTTP `401 Unauthorized`.
+   - Authenticated owner `POST /api/market/upstox/connect` when `UPSTOX_ACCESS_TOKEN` secret is set: must return HTTP `403 Forbidden`.
+   - Cross-origin `OPTIONS` request with an unauthorized `Origin`: must return HTTP `403 Forbidden`.
+   - Opening `https://<your-worker>.workers.dev/` signed out must display only the Google Sign-In screen with no market data or journal entries.
 
 ---
 
 ## 6. Security & Operational Notes
 
-- **Zero-Credential Safety**: The codebase contains no hardcoded tokens or secrets. If no secret is configured, the application operates in safe Demonstration Mode.
-- **Client Security**: Access tokens are never returned in HTTP responses or stored in `localStorage`.
-- **Worker Execution Limits**: Cloudflare Workers free plan allows up to 100,000 requests/day with 10ms CPU time per request. MarketPulse India's memory cache and batched quotes operate in under 2ms CPU time, well within free-tier limits.
+- **Free-Tier Compatibility**: Uses Firebase Auth (Google Sign-In) + RS256 verification via `jose` inside Cloudflare Workers Free. No Cloudflare Zero Trust or payment method is required.
+- **Zero-Credential Safety**: The codebase contains no hardcoded tokens, owner emails, or secrets. If `UPSTOX_ACCESS_TOKEN` is omitted, the authenticated owner sees Demonstration Mode data.
+- **Client Security**: Access tokens and ID tokens are never stored in `localStorage` or `sessionStorage`. Upstox tokens are never returned in HTTP responses.
+- **Optional Extra Firestore Restriction**: `firestore.rules` requires a verified Google Sign-In and strictly isolates data under `users/{uid}`. For single-owner enforcement directly inside Firestore rules as well, you may add `&& request.auth.token.email == '<your-google-email>'` inside `isSignedIn()` directly in the Firebase Console (kept out of Git so personal email is not committed).
+- **Worker Execution Limits**: Cloudflare Workers free plan allows up to 100,000 requests/day with 10ms CPU time per request. Google JWKS keys are cached in memory per isolate to keep CPU time minimal.

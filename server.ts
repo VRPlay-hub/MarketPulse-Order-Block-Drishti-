@@ -1,4 +1,4 @@
-import express, { type Request, type Response } from 'express';
+import express, { type Request, type Response, type NextFunction } from 'express';
 import dotenv from 'dotenv';
 import path from 'path';
 import { fileURLToPath } from 'url';
@@ -7,12 +7,20 @@ import {
   UpstoxSessionManager,
   verifyUpstoxToken
 } from './src/server/marketDataService.ts';
+import {
+  verifyFirebaseRequestAuth,
+  type AuthenticatedOwner
+} from './src/server/firebaseAuth.ts';
 import type { TimeFrame } from './src/types/market.ts';
 
 dotenv.config();
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
+
+interface AuthenticatedRequest extends Request {
+  authenticatedOwner?: AuthenticatedOwner;
+}
 
 function getPort(): number {
   const portArgIdx = process.argv.indexOf('--port');
@@ -35,7 +43,58 @@ const isProduction = process.env.NODE_ENV === 'production';
 
 app.use(express.json());
 
+// ==================== AUTH MIDDLEWARE FOR /api/market/* ====================
+
+async function requireOwnerAuth(req: AuthenticatedRequest, res: Response, next: NextFunction) {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Cache-Control', 'private, no-store');
+
+  const authResult = await verifyFirebaseRequestAuth(req.headers.authorization, {
+    AUTHORIZED_EMAIL: process.env.AUTHORIZED_EMAIL,
+    FIREBASE_PROJECT_ID: process.env.FIREBASE_PROJECT_ID
+  });
+
+  if (!authResult.ok) {
+    res.setHeader('Cache-Control', 'no-store');
+    if (authResult.status === 401) {
+      res.setHeader('WWW-Authenticate', 'Bearer realm="MarketPulse India"');
+    }
+    return res.status(authResult.status).json({
+      success: false,
+      code: authResult.code,
+      error: authResult.error
+    });
+  }
+
+  req.authenticatedOwner = authResult.user;
+  next();
+}
+
+app.use('/api/market', requireOwnerAuth);
+
 // ==================== API ROUTES ====================
+
+// GET /api/market/auth/verify - Confirm server-side owner authorization
+app.get('/api/market/auth/verify', (req: AuthenticatedRequest, res: Response) => {
+  const owner = req.authenticatedOwner;
+  if (!owner) {
+    return res.status(401).json({
+      success: false,
+      code: 'MISSING_AUTH_TOKEN',
+      error: 'Authentication required.'
+    });
+  }
+  res.json({
+    success: true,
+    data: {
+      authorized: true,
+      uid: owner.uid,
+      email: owner.email,
+      emailVerified: owner.emailVerified,
+      provider: owner.provider
+    }
+  });
+});
 
 // GET /api/market/status - Current provider status, cache metrics, and feed health
 app.get('/api/market/status', (_req: Request, res: Response) => {
@@ -133,6 +192,13 @@ function isConnectRateLimited(ip: string): boolean {
 // POST /api/market/upstox/connect - Connect & verify Upstox Analytics Token in server memory
 app.post('/api/market/upstox/connect', async (req: Request, res: Response) => {
   try {
+    if (isProduction && process.env.UPSTOX_ACCESS_TOKEN) {
+      return res.status(403).json({
+        success: false,
+        error: 'Dynamic session configuration is disabled in production. Upstox credentials are configured via server environment secrets (UPSTOX_ACCESS_TOKEN).'
+      });
+    }
+
     // 1. Abuse / brute-force protection
     const clientIp = req.ip || req.socket.remoteAddress || 'unknown';
     if (isConnectRateLimited(clientIp)) {
@@ -203,6 +269,12 @@ app.post('/api/market/upstox/connect', async (req: Request, res: Response) => {
 // POST /api/market/upstox/disconnect - Discard in-memory token and return to Demonstration Mode
 app.post('/api/market/upstox/disconnect', (_req: Request, res: Response) => {
   try {
+    if (isProduction && process.env.UPSTOX_ACCESS_TOKEN) {
+      return res.status(403).json({
+        success: false,
+        error: 'Dynamic session disconnection is disabled. Server is configured with a persistent environment secret.'
+      });
+    }
     UpstoxSessionManager.clearToken();
     res.json({
       success: true,

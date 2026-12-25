@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect, useCallback, useRef } from 'react';
 import type { NavSection } from './components/layout/Sidebar.js';
 import { Navbar } from './components/layout/Navbar.js';
 import { Sidebar } from './components/layout/Sidebar.js';
@@ -16,20 +16,16 @@ import { SettingsDataSources } from './components/settings/SettingsDataSources.j
 import { CsvImporterModal } from './components/importer/CsvImporterModal.js';
 import { PublicOverviewModal } from './components/common/PublicOverviewModal.js';
 import { AuthModal } from './components/auth/AuthModal.js';
+import { LoginGate, type AuthGateStatus } from './components/auth/LoginGate.js';
 
-import {
-  MOCK_STOCKS,
-  MOCK_INDICES,
-  MOCK_SECTORS,
-  INITIAL_WATCHLISTS,
-  INITIAL_JOURNAL_TRADES
-} from './data/mockMarketData.js';
+import { MOCK_SECTORS } from './data/mockMarketData.js';
 import type {
   StockQuote,
   Watchlist,
   JournalTrade,
   DataSourceType,
-  OHLCVCandle
+  OHLCVCandle,
+  MarketIndexSummary
 } from './types/market.js';
 import {
   detectOrderBlocks,
@@ -41,6 +37,7 @@ import {
 import {
   initializeAuth,
   subscribeAuth,
+  signOutUser,
   type AppUser
 } from './services/authService.ts';
 import {
@@ -55,24 +52,36 @@ import {
   type UserChartPreferences
 } from './services/persistenceService.ts';
 import { testConnection } from './services/firebase.ts';
-import { fetchMarketQuotes, fetchMarketIndices, fetchProviderStatus } from './services/marketDataClient.ts';
-import type { MarketIndexSummary } from './types/market.js';
+import {
+  fetchMarketQuotes,
+  fetchMarketIndices,
+  fetchProviderStatus,
+  verifyOwnerAccess,
+  setOnAuthFailureHandler,
+  ApiAuthError
+} from './services/marketDataClient.ts';
 
 export default function App() {
   const [theme, setTheme] = useState<'dark' | 'light'>('dark');
   const [currentSection, setCurrentSection] = useState<NavSection>('overview');
   const [activeSymbol, setActiveSymbol] = useState<string>('RELIANCE');
-  const [stocks, setStocks] = useState<StockQuote[]>(MOCK_STOCKS);
-  const [indices, setIndices] = useState<MarketIndexSummary[]>(MOCK_INDICES);
+  const [stocks, setStocks] = useState<StockQuote[]>([]);
+  const [indices, setIndices] = useState<MarketIndexSummary[]>([]);
   const [dataSource, setDataSource] = useState<DataSourceType>('DEMO_SYNTHETIC');
   const [lastTickTime, setLastTickTime] = useState<string | undefined>(undefined);
 
-  // Authentication & Persistence State
+  // Authentication & Persistence State (fail closed until server verifies Google ID token)
   const [currentUser, setCurrentUser] = useState<AppUser | null>(null);
-  const [isCloudConnected, setIsCloudConnected] = useState<boolean>(true);
-  const [watchlists, setWatchlists] = useState<Watchlist[]>(INITIAL_WATCHLISTS);
-  const [trades, setTrades] = useState<JournalTrade[]>(INITIAL_JOURNAL_TRADES);
+  const [authGateStatus, setAuthGateStatus] = useState<AuthGateStatus>('initializing');
+  const [authErrorMessage, setAuthErrorMessage] = useState<string | null>(null);
+  const [isCloudConnected, setIsCloudConnected] = useState<boolean>(false);
+  const [watchlists, setWatchlists] = useState<Watchlist[]>([]);
+  const [trades, setTrades] = useState<JournalTrade[]>([]);
   const [chartPreferences, setChartPreferences] = useState<UserChartPreferences | undefined>(undefined);
+
+  // Track which UID has been verified to avoid duplicate verification calls
+  const verifiedUidRef = useRef<string | null>(null);
+  const activeVerifyIdRef = useRef<number>(0);
 
   // Modals
   const [isMobileMenuOpen, setIsMobileMenuOpen] = useState(false);
@@ -80,89 +89,184 @@ export default function App() {
   const [isGuideOpen, setIsGuideOpen] = useState(false);
   const [isAuthModalOpen, setIsAuthModalOpen] = useState(false);
 
-  // Check Firestore connection and fetch initial market quotes & indices via server proxy
-  useEffect(() => {
-    testConnection().then(status => {
-      setIsCloudConnected(status);
-    });
-
-    fetchProviderStatus().then(status => {
-      if (status.lastTickTime) {
-        setLastTickTime(status.lastTickTime);
-      }
-      if (status.isRealTime) {
-        setDataSource('LIVE_UPSTOX');
-      }
-    });
-
-    fetchMarketIndices().then(latestIndices => {
-      if (latestIndices && latestIndices.length > 0) {
-        setIndices(latestIndices);
-        if (latestIndices.some(idx => idx.feedStatus === 'LIVE' || idx.isDemoData === false)) {
-          setDataSource('LIVE_UPSTOX');
-        }
-      }
-    });
-
-    fetchMarketQuotes().then(latestQuotes => {
-      if (latestQuotes && latestQuotes.length > 0) {
-        setStocks(latestQuotes);
-        if (latestQuotes.some(q => q.feedStatus === 'LIVE' || q.isDemoData === false)) {
-          setDataSource('LIVE_UPSTOX');
-        }
-      }
-    });
+  // Immediately clear all private state when signed out or unauthorized
+  const clearPrivateState = useCallback(() => {
+    setStocks([]);
+    setIndices([]);
+    setWatchlists([]);
+    setTrades([]);
+    setChartPreferences(undefined);
+    setLastTickTime(undefined);
+    setDataSource('DEMO_SYNTHETIC');
+    setIsCloudConnected(false);
+    setIsAuthModalOpen(false);
+    setIsImporterOpen(false);
+    verifiedUidRef.current = null;
   }, []);
 
-  // Initialize and subscribe to Auth changes
-  useEffect(() => {
-    const unsubInit = initializeAuth();
-    const unsubSub = subscribeAuth((user) => {
-      setCurrentUser(user);
-    });
-    return () => {
-      unsubInit();
-      unsubSub();
-    };
-  }, []);
-
-  // Load user data whenever currentUser changes
-  const loadUserData = useCallback(async (user: AppUser | null) => {
-    const uid = user ? user.uid : 'guest_default';
-    const isCloud = user?.provider === 'firebase-google';
+  // Load partitioned user data from Cloud Firestore only after authorization succeeds
+  const loadUserData = useCallback(async (user: AppUser) => {
+    const uid = user.uid;
+    const isCloud = user.provider === 'firebase-google';
 
     try {
       const userWls = await getUserWatchlists(uid, isCloud);
-      if (userWls && userWls.length > 0) {
-        setWatchlists(userWls);
-      } else {
-        setWatchlists(INITIAL_WATCHLISTS);
-      }
+      setWatchlists(userWls || []);
 
       const userTrades = await getUserTrades(uid, isCloud);
-      if (userTrades && userTrades.length > 0) {
-        setTrades(userTrades);
-      } else if (!user) {
-        setTrades(INITIAL_JOURNAL_TRADES);
-      } else {
-        setTrades([]);
-      }
+      setTrades(userTrades || []);
 
       const prefs = await getUserChartPreferences(uid, isCloud);
       if (prefs) {
         setChartPreferences(prefs);
-        if (prefs.defaultSymbol && stocks.some(s => s.symbol === prefs.defaultSymbol)) {
+        if (prefs.defaultSymbol) {
           setActiveSymbol(prefs.defaultSymbol);
         }
       }
     } catch (err) {
       console.error('Error loading partitioned user records:', err);
     }
-  }, [stocks]);
+  }, []);
 
+  // Fetch protected market data from backend after authorization succeeds
+  const loadProtectedMarketData = useCallback(async () => {
+    try {
+      const [status, latestIndices, latestQuotes] = await Promise.all([
+        fetchProviderStatus(),
+        fetchMarketIndices(),
+        fetchMarketQuotes()
+      ]);
+
+      if (status?.lastTickTime) {
+        setLastTickTime(status.lastTickTime);
+      }
+      if (status?.isRealTime) {
+        setDataSource('LIVE_UPSTOX');
+      } else {
+        setDataSource('DEMO_SYNTHETIC');
+      }
+
+      if (latestIndices && latestIndices.length > 0) {
+        setIndices(latestIndices);
+        if (latestIndices.some(idx => idx.feedStatus === 'LIVE' || idx.isDemoData === false)) {
+          setDataSource('LIVE_UPSTOX');
+        }
+      }
+
+      if (latestQuotes && latestQuotes.length > 0) {
+        setStocks(latestQuotes);
+        if (latestQuotes.some(q => q.feedStatus === 'LIVE' || q.isDemoData === false)) {
+          setDataSource('LIVE_UPSTOX');
+        }
+      }
+    } catch (err) {
+      if (err instanceof ApiAuthError) {
+        return; // Global auth failure handler locks the screen
+      }
+      console.error('Failed to load market data:', err);
+    }
+  }, []);
+
+  // Verify signed-in Google user against backend /api/market/auth/verify
+  const runServerAuthorization = useCallback(async (user: AppUser) => {
+    const verifyId = ++activeVerifyIdRef.current;
+    setAuthGateStatus('verifying');
+    setAuthErrorMessage(null);
+
+    try {
+      await verifyOwnerAccess();
+      if (verifyId !== activeVerifyIdRef.current) return;
+
+      verifiedUidRef.current = user.uid;
+      setAuthGateStatus('authorized');
+      setAuthErrorMessage(null);
+
+      // Load Firestore connectivity, protected market data, and user records in parallel
+      testConnection().then(status => {
+        if (verifyId === activeVerifyIdRef.current) {
+          setIsCloudConnected(status);
+        }
+      });
+      await Promise.all([
+        loadProtectedMarketData(),
+        loadUserData(user)
+      ]);
+    } catch (err) {
+      if (verifyId !== activeVerifyIdRef.current) return;
+
+      clearPrivateState();
+      if (err instanceof ApiAuthError) {
+        if (err.status === 401) {
+          await signOutUser();
+          setAuthGateStatus('signed_out');
+          setAuthErrorMessage(err.message);
+        } else if (err.status === 403) {
+          setAuthGateStatus('unauthorized');
+          setAuthErrorMessage(err.message);
+        } else {
+          setAuthGateStatus('error');
+          setAuthErrorMessage(err.message);
+        }
+      } else {
+        setAuthGateStatus('error');
+        setAuthErrorMessage(
+          err instanceof Error ? err.message : 'Unable to verify authorization with the server.'
+        );
+      }
+    }
+  }, [clearPrivateState, loadProtectedMarketData, loadUserData]);
+
+  // Register global API auth-failure handler (locks UI on any 401/403/503)
   useEffect(() => {
-    loadUserData(currentUser);
-  }, [currentUser, loadUserData]);
+    setOnAuthFailureHandler((status, message) => {
+      clearPrivateState();
+      if (status === 401) {
+        signOutUser().finally(() => {
+          setAuthGateStatus('signed_out');
+          setAuthErrorMessage(message);
+        });
+      } else if (status === 403) {
+        setAuthGateStatus('unauthorized');
+        setAuthErrorMessage(message);
+      } else {
+        setAuthGateStatus('error');
+        setAuthErrorMessage(message);
+      }
+    });
+
+    return () => {
+      setOnAuthFailureHandler(null);
+    };
+  }, [clearPrivateState]);
+
+  // Initialize and subscribe to Firebase Auth state changes
+  useEffect(() => {
+    const unsubInit = initializeAuth();
+    const unsubSub = subscribeAuth((user, isReady) => {
+      if (!isReady) {
+        setAuthGateStatus('initializing');
+        return;
+      }
+
+      setCurrentUser(user);
+
+      if (!user) {
+        activeVerifyIdRef.current += 1;
+        clearPrivateState();
+        setAuthGateStatus('signed_out');
+        return;
+      }
+
+      if (verifiedUidRef.current !== user.uid) {
+        runServerAuthorization(user);
+      }
+    });
+
+    return () => {
+      unsubInit();
+      unsubSub();
+    };
+  }, [clearPrivateState, runServerAuthorization]);
 
   // Sync theme with HTML root class
   useEffect(() => {
@@ -179,8 +283,9 @@ export default function App() {
     setCurrentSection('chart');
   };
 
-  // Watchlist handlers with user persistence
+  // Watchlist handlers with authenticated user persistence
   const handleCreateWatchlist = async (name: string) => {
+    if (!currentUser || authGateStatus !== 'authorized') return;
     const newWl: Watchlist = {
       id: `wl-${Date.now()}`,
       name,
@@ -189,22 +294,18 @@ export default function App() {
     };
     const updated = [...watchlists, newWl];
     setWatchlists(updated);
-
-    const uid = currentUser ? currentUser.uid : 'guest_default';
-    const isCloud = currentUser?.provider === 'firebase-google';
-    await saveUserWatchlists(uid, updated, isCloud);
+    await saveUserWatchlists(currentUser.uid, updated, true);
   };
 
   const handleDeleteWatchlist = async (id: string) => {
+    if (!currentUser || authGateStatus !== 'authorized') return;
     const updated = watchlists.filter(w => w.id !== id);
     setWatchlists(updated);
-
-    const uid = currentUser ? currentUser.uid : 'guest_default';
-    const isCloud = currentUser?.provider === 'firebase-google';
-    await deleteUserWatchlist(uid, id, isCloud);
+    await deleteUserWatchlist(currentUser.uid, id, true);
   };
 
   const handleAddSymbolToWatchlist = async (watchlistId: string, symbol: string) => {
+    if (!currentUser || authGateStatus !== 'authorized') return;
     const updated = watchlists.map(w => {
       if (w.id === watchlistId && !w.symbols.includes(symbol)) {
         return { ...w, symbols: [...w.symbols, symbol] };
@@ -212,13 +313,11 @@ export default function App() {
       return w;
     });
     setWatchlists(updated);
-
-    const uid = currentUser ? currentUser.uid : 'guest_default';
-    const isCloud = currentUser?.provider === 'firebase-google';
-    await saveUserWatchlists(uid, updated, isCloud);
+    await saveUserWatchlists(currentUser.uid, updated, true);
   };
 
   const handleRemoveSymbolFromWatchlist = async (watchlistId: string, symbol: string) => {
+    if (!currentUser || authGateStatus !== 'authorized') return;
     const updated = watchlists.map(w => {
       if (w.id === watchlistId) {
         return { ...w, symbols: w.symbols.filter(s => s !== symbol) };
@@ -226,19 +325,14 @@ export default function App() {
       return w;
     });
     setWatchlists(updated);
-
-    const uid = currentUser ? currentUser.uid : 'guest_default';
-    const isCloud = currentUser?.provider === 'firebase-google';
-    await saveUserWatchlists(uid, updated, isCloud);
+    await saveUserWatchlists(currentUser.uid, updated, true);
   };
 
-  // Journal handlers with user persistence and calculations
+  // Journal handlers with authenticated user persistence and calculations
   const handleAddTrade = async (newTrade: JournalTrade) => {
-    const uid = currentUser ? currentUser.uid : 'guest_default';
-    const isCloud = currentUser?.provider === 'firebase-google';
-
+    if (!currentUser || authGateStatus !== 'authorized') return;
     try {
-      const persisted = await saveUserTrade(uid, newTrade, isCloud);
+      const persisted = await saveUserTrade(currentUser.uid, newTrade, true);
       setTrades(prev => [persisted, ...prev]);
     } catch (err) {
       console.error('Failed to persist trade:', err);
@@ -247,11 +341,9 @@ export default function App() {
   };
 
   const handleDeleteTrade = async (id: string) => {
-    const uid = currentUser ? currentUser.uid : 'guest_default';
-    const isCloud = currentUser?.provider === 'firebase-google';
-
+    if (!currentUser || authGateStatus !== 'authorized') return;
     try {
-      await deleteUserTrade(uid, id, isCloud);
+      await deleteUserTrade(currentUser.uid, id, true);
     } catch (err) {
       console.error('Failed to delete trade from database:', err);
     }
@@ -260,11 +352,9 @@ export default function App() {
 
   // Chart Preferences persistence
   const handleSavePreferences = async (partialPrefs: Partial<UserChartPreferences>) => {
-    const uid = currentUser ? currentUser.uid : 'guest_default';
-    const isCloud = currentUser?.provider === 'firebase-google';
-
+    if (!currentUser || authGateStatus !== 'authorized') return;
     try {
-      const saved = await saveUserChartPreferences(uid, partialPrefs, isCloud);
+      const saved = await saveUserChartPreferences(currentUser.uid, partialPrefs, true);
       setChartPreferences(saved);
     } catch (err) {
       console.error('Failed to save chart preferences:', err);
@@ -327,12 +417,30 @@ export default function App() {
   };
 
   const handleResetData = () => {
-    setStocks(MOCK_STOCKS);
-    setDataSource('DEMO_SYNTHETIC');
     setActiveSymbol('RELIANCE');
-    setWatchlists(INITIAL_WATCHLISTS);
-    setTrades(INITIAL_JOURNAL_TRADES);
+    setDataSource('DEMO_SYNTHETIC');
+    if (currentUser && authGateStatus === 'authorized') {
+      loadProtectedMarketData();
+      loadUserData(currentUser);
+    }
   };
+
+  // ==================== OWNER-ONLY ACCESS GATE ====================
+  // Never render dashboard, market data, analytics, watchlists, or journal prior to server verification.
+  if (authGateStatus !== 'authorized' || !currentUser) {
+    return (
+      <LoginGate
+        status={authGateStatus}
+        errorMessage={authErrorMessage}
+        currentUser={currentUser}
+        onRetryVerification={() => {
+          if (currentUser) {
+            runServerAuthorization(currentUser);
+          }
+        }}
+      />
+    );
+  }
 
   return (
     <div className={`min-h-screen ${theme === 'dark' ? 'bg-slate-950 text-slate-100' : 'bg-slate-50 text-slate-900'} flex flex-col font-sans selection:bg-sky-500 selection:text-white`}>
@@ -470,8 +578,14 @@ export default function App() {
         currentUser={currentUser}
         isCloudConnected={isCloudConnected}
         onUserChanged={(user) => {
-          setCurrentUser(user);
-          loadUserData(user);
+          if (!user) {
+            clearPrivateState();
+            setCurrentUser(null);
+            setAuthGateStatus('signed_out');
+          } else {
+            setCurrentUser(user);
+            runServerAuthorization(user);
+          }
         }}
       />
 
