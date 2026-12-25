@@ -8,6 +8,8 @@ import type { TimeFrame } from './types/market.ts';
 export interface Env {
   UPSTOX_ACCESS_TOKEN?: string;
   MARKET_DATA_PROVIDER?: string;
+  ALLOWED_ORIGINS?: string;
+  ADMIN_API_KEY?: string;
   ASSETS?: {
     fetch: (request: Request | string) => Promise<Response>;
   };
@@ -29,39 +31,112 @@ function isConnectRateLimited(ip: string): boolean {
   return false;
 }
 
-function jsonResponse(body: unknown, status = 200, extraHeaders: Record<string, string> = {}): Response {
+/**
+ * Validates request origin against allowed origins (same-origin, localhost dev, or env.ALLOWED_ORIGINS).
+ * Never uses wildcard '*' in production or treats CORS as an authentication substitute.
+ */
+function isOriginAllowed(origin: string, requestUrl: string, env: Env): boolean {
+  try {
+    const url = new URL(requestUrl);
+    const configuredOrigins = (env.ALLOWED_ORIGINS || '')
+      .split(',')
+      .map(o => o.trim())
+      .filter(Boolean);
+
+    const allowed = new Set([
+      url.origin,
+      'http://localhost:3000',
+      'http://localhost:5173',
+      'http://127.0.0.1:3000',
+      'http://127.0.0.1:5173',
+      ...configuredOrigins
+    ]);
+
+    return allowed.has(origin);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Returns restricted CORS headers matching the verified origin.
+ */
+function getCorsHeaders(request: Request, env: Env): Record<string, string> {
+  const origin = request.headers.get('Origin');
+  if (!origin) {
+    return {};
+  }
+
+  if (isOriginAllowed(origin, request.url, env)) {
+    return {
+      'Access-Control-Allow-Origin': origin,
+      'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+      'Access-Control-Allow-Headers': 'Content-Type, X-Requested-With, Authorization, x-admin-key',
+      'Vary': 'Origin'
+    };
+  }
+
+  // Cross-origin request not in allowed list
+  return {};
+}
+
+/**
+ * Standard JSON response helper with restricted CORS and security headers.
+ */
+function jsonResponse(request: Request, env: Env, body: unknown, status = 200, extraHeaders: Record<string, string> = {}): Response {
+  const corsHeaders = getCorsHeaders(request, env);
   return new Response(JSON.stringify(body), {
     status,
     headers: {
       'Content-Type': 'application/json',
-      'Access-Control-Allow-Origin': '*',
-      'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
-      'Access-Control-Allow-Headers': 'Content-Type, X-Requested-With',
+      'X-Content-Type-Options': 'nosniff',
+      ...corsHeaders,
       ...extraHeaders
     }
   });
 }
 
-function corsPreflightResponse(): Response {
-  return new Response(null, {
-    status: 204,
-    headers: {
-      'Access-Control-Allow-Origin': '*',
-      'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
-      'Access-Control-Allow-Headers': 'Content-Type, X-Requested-With',
-      'Access-Control-Max-Age': '86400'
-    }
-  });
+/**
+ * Checks whether the request carries administrative authorization to perform dynamic session updates.
+ */
+function isAuthorizedAdmin(request: Request, env: Env): boolean {
+  if (!env.ADMIN_API_KEY) {
+    return false;
+  }
+  const authHeader = request.headers.get('Authorization') || '';
+  const adminKeyHeader = request.headers.get('x-admin-key') || '';
+  if (authHeader === `Bearer ${env.ADMIN_API_KEY}` || adminKeyHeader === env.ADMIN_API_KEY) {
+    return true;
+  }
+  return false;
 }
 
 export default {
   async fetch(request: Request, env: Env, _ctx?: unknown): Promise<Response> {
     const url = new URL(request.url);
     const { pathname, searchParams } = url;
+    const origin = request.headers.get('Origin');
 
     // Handle CORS preflight options request
     if (request.method === 'OPTIONS') {
-      return corsPreflightResponse();
+      if (origin && !isOriginAllowed(origin, request.url, env)) {
+        return new Response('Cross-Origin Request Blocked: Origin Not Allowed', { status: 403 });
+      }
+
+      const corsHeaders = origin ? getCorsHeaders(request, env) : {
+        'Access-Control-Allow-Origin': url.origin,
+        'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+        'Access-Control-Allow-Headers': 'Content-Type, X-Requested-With, Authorization, x-admin-key',
+        'Vary': 'Origin'
+      };
+
+      return new Response(null, {
+        status: 204,
+        headers: {
+          ...corsHeaders,
+          'Access-Control-Max-Age': '86400'
+        }
+      });
     }
 
     // ==================== MARKET DATA API ROUTES ====================
@@ -73,7 +148,7 @@ export default {
         const status = provider.getStatus();
         const upstoxStatus = UpstoxSessionManager.getStatusInfo(env.UPSTOX_ACCESS_TOKEN);
 
-        return jsonResponse({
+        return jsonResponse(request, env, {
           success: true,
           data: {
             ...status,
@@ -82,7 +157,7 @@ export default {
         });
       } catch (error) {
         const msg = error instanceof Error ? error.message : 'Failed to retrieve provider status';
-        return jsonResponse({ success: false, error: msg }, 500);
+        return jsonResponse(request, env, { success: false, error: msg }, 500);
       }
     }
 
@@ -96,14 +171,14 @@ export default {
           : [];
 
         const quotes = await provider.getQuotes(symbols);
-        return jsonResponse({
+        return jsonResponse(request, env, {
           success: true,
           count: quotes.length,
           data: quotes
         });
       } catch (error) {
         const msg = error instanceof Error ? error.message : 'Failed to fetch quotes';
-        return jsonResponse({ success: false, error: msg }, 500);
+        return jsonResponse(request, env, { success: false, error: msg }, 500);
       }
     }
 
@@ -116,7 +191,7 @@ export default {
         const count = parseInt(searchParams.get('count') || '60', 10);
 
         const candles = await provider.getCandles(symbol, timeframe, count);
-        return jsonResponse({
+        return jsonResponse(request, env, {
           success: true,
           symbol,
           timeframe,
@@ -125,7 +200,7 @@ export default {
         });
       } catch (error) {
         const msg = error instanceof Error ? error.message : 'Failed to fetch candles';
-        return jsonResponse({ success: false, error: msg }, 500);
+        return jsonResponse(request, env, { success: false, error: msg }, 500);
       }
     }
 
@@ -134,26 +209,58 @@ export default {
       try {
         const provider = getMarketDataProvider(env);
         const indices = await provider.getIndices();
-        return jsonResponse({
+        return jsonResponse(request, env, {
           success: true,
           data: indices
         });
       } catch (error) {
         const msg = error instanceof Error ? error.message : 'Failed to fetch indices';
-        return jsonResponse({ success: false, error: msg }, 500);
+        return jsonResponse(request, env, { success: false, error: msg }, 500);
       }
     }
 
-    // POST /api/market/upstox/connect - Connect & verify Upstox Analytics Token in server memory
+    // GET /api/market/upstox/status - Get current Upstox session status (Never returns token)
+    if (pathname === '/api/market/upstox/status' && request.method === 'GET') {
+      try {
+        const info = UpstoxSessionManager.getStatusInfo(env.UPSTOX_ACCESS_TOKEN);
+        return jsonResponse(request, env, {
+          success: true,
+          data: info
+        });
+      } catch (error) {
+        const msg = error instanceof Error ? error.message : 'Failed to retrieve connection status';
+        return jsonResponse(request, env, { success: false, error: msg }, 500);
+      }
+    }
+
+    // POST /api/market/upstox/connect - Connect & verify Upstox Analytics Token
     if (pathname === '/api/market/upstox/connect' && request.method === 'POST') {
       try {
+        // Security Rule 1: If UPSTOX_ACCESS_TOKEN is provisioned as an encrypted secret,
+        // dynamic modification is completely disabled to protect the shared session.
+        if (env.UPSTOX_ACCESS_TOKEN) {
+          return jsonResponse(request, env, {
+            success: false,
+            error: 'Dynamic session configuration is disabled in production. Upstox credentials are configured via Cloudflare encrypted secrets (UPSTOX_ACCESS_TOKEN).'
+          }, 403);
+        }
+
+        // Security Rule 2: Unauthenticated visitors must not inject or replace tokens.
+        // Requires administrative authorization key.
+        if (!isAuthorizedAdmin(request, env)) {
+          return jsonResponse(request, env, {
+            success: false,
+            error: 'Forbidden: Unauthenticated session modification is disabled on Cloudflare Workers. Upstox credentials must be configured via Cloudflare encrypted secrets (UPSTOX_ACCESS_TOKEN) or authorized via admin credentials.'
+          }, 403);
+        }
+
         // 1. Abuse / brute-force protection
         const clientIp = request.headers.get('cf-connecting-ip')
           || request.headers.get('x-forwarded-for')
           || 'unknown';
 
         if (isConnectRateLimited(clientIp)) {
-          return jsonResponse({
+          return jsonResponse(request, env, {
             success: false,
             error: 'Too many connection attempts. Please wait 1 minute before trying again.'
           }, 429);
@@ -162,7 +269,7 @@ export default {
         // 2. Content-Type validation
         const contentType = request.headers.get('content-type') || '';
         if (!contentType.toLowerCase().includes('application/json')) {
-          return jsonResponse({
+          return jsonResponse(request, env, {
             success: false,
             error: 'Unsupported Media Type: Request must be application/json.'
           }, 415);
@@ -172,7 +279,7 @@ export default {
         try {
           body = await request.json() as { token?: string };
         } catch {
-          return jsonResponse({
+          return jsonResponse(request, env, {
             success: false,
             error: 'Invalid JSON payload received.'
           }, 400);
@@ -180,7 +287,7 @@ export default {
 
         const { token } = body;
         if (!token || typeof token !== 'string' || token.trim().length < 10) {
-          return jsonResponse({
+          return jsonResponse(request, env, {
             success: false,
             error: 'Invalid token: Upstox access token must be a non-empty string of at least 10 characters.'
           }, 400);
@@ -191,7 +298,7 @@ export default {
         // 3. Structure & character validation
         const TOKEN_FORMAT = /^[A-Za-z0-9_\-+=./]{10,2048}$/;
         if (!TOKEN_FORMAT.test(cleanToken)) {
-          return jsonResponse({
+          return jsonResponse(request, env, {
             success: false,
             error: 'Invalid token format: Token contains unsupported characters or exceeds safe length.'
           }, 400);
@@ -201,7 +308,7 @@ export default {
         const verification = await verifyUpstoxToken(cleanToken);
         if (!verification.success) {
           UpstoxSessionManager.setVerificationError(verification.message);
-          return jsonResponse({
+          return jsonResponse(request, env, {
             success: false,
             error: verification.message
           }, 400);
@@ -212,7 +319,7 @@ export default {
         UpstoxSessionManager.setToken(cleanToken, 'RELIANCE', samplePrice);
 
         // 6. Return sanitized confirmation without exposing token
-        return jsonResponse({
+        return jsonResponse(request, env, {
           success: true,
           message: verification.message,
           verifiedSymbol: 'RELIANCE',
@@ -221,35 +328,35 @@ export default {
         });
       } catch (error) {
         const rawError = error instanceof Error ? error.message : 'Failed to connect Upstox account';
-        return jsonResponse({ success: false, error: rawError }, 500);
+        return jsonResponse(request, env, { success: false, error: rawError }, 500);
       }
     }
 
     // POST /api/market/upstox/disconnect - Discard in-memory token and return to Demonstration Mode
     if (pathname === '/api/market/upstox/disconnect' && request.method === 'POST') {
       try {
+        if (env.UPSTOX_ACCESS_TOKEN) {
+          return jsonResponse(request, env, {
+            success: false,
+            error: 'Dynamic session disconnection is disabled. Server is configured with a persistent Cloudflare encrypted secret.'
+          }, 403);
+        }
+
+        if (!isAuthorizedAdmin(request, env)) {
+          return jsonResponse(request, env, {
+            success: false,
+            error: 'Forbidden: Unauthenticated session modification is disabled on Cloudflare Workers.'
+          }, 403);
+        }
+
         UpstoxSessionManager.clearToken();
-        return jsonResponse({
+        return jsonResponse(request, env, {
           success: true,
           message: 'Upstox session disconnected successfully. Reverted to Demonstration Mode.'
         });
       } catch (error) {
         const msg = error instanceof Error ? error.message : 'Failed to disconnect Upstox account';
-        return jsonResponse({ success: false, error: msg }, 500);
-      }
-    }
-
-    // GET /api/market/upstox/status - Get current Upstox session status (Never returns token)
-    if (pathname === '/api/market/upstox/status' && request.method === 'GET') {
-      try {
-        const info = UpstoxSessionManager.getStatusInfo(env.UPSTOX_ACCESS_TOKEN);
-        return jsonResponse({
-          success: true,
-          data: info
-        });
-      } catch (error) {
-        const msg = error instanceof Error ? error.message : 'Failed to retrieve connection status';
-        return jsonResponse({ success: false, error: msg }, 500);
+        return jsonResponse(request, env, { success: false, error: msg }, 500);
       }
     }
 

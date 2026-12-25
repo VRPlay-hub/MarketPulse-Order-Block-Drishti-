@@ -2,14 +2,39 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import worker from './worker.ts';
 
-test('Cloudflare Worker handles CORS OPTIONS preflight', async () => {
-  const req = new Request('http://localhost/api/market/status', {
-    method: 'OPTIONS'
+test('Cloudflare Worker handles CORS OPTIONS preflight for allowed origin', async () => {
+  const req = new Request('http://localhost:3000/api/market/status', {
+    method: 'OPTIONS',
+    headers: {
+      'Origin': 'http://localhost:3000'
+    }
   });
   const res = await worker.fetch(req, {});
   assert.equal(res.status, 204);
-  assert.equal(res.headers.get('Access-Control-Allow-Origin'), '*');
+  assert.equal(res.headers.get('Access-Control-Allow-Origin'), 'http://localhost:3000');
   assert.equal(res.headers.get('Access-Control-Allow-Methods'), 'GET, POST, OPTIONS');
+  assert.equal(res.headers.get('Vary'), 'Origin');
+});
+
+test('Cloudflare Worker rejects CORS OPTIONS preflight from unauthorized origin with 403', async () => {
+  const req = new Request('http://localhost:3000/api/market/status', {
+    method: 'OPTIONS',
+    headers: {
+      'Origin': 'https://malicious-third-party.com'
+    }
+  });
+  const res = await worker.fetch(req, {});
+  assert.equal(res.status, 403);
+});
+
+test('Cloudflare Worker does not emit CORS headers on direct requests without Origin header', async () => {
+  const req = new Request('http://localhost:3000/api/market/status', {
+    method: 'GET'
+  });
+  const res = await worker.fetch(req, {});
+  assert.equal(res.status, 200);
+  assert.equal(res.headers.get('Access-Control-Allow-Origin'), null);
+  assert.equal(res.headers.get('X-Content-Type-Options'), 'nosniff');
 });
 
 test('Cloudflare Worker serves GET /api/market/status', async () => {
@@ -70,46 +95,75 @@ test('Cloudflare Worker serves GET /api/market/indices', async () => {
   assert.ok(json.data.some(idx => idx.symbol === 'NIFTY'));
 });
 
-test('Cloudflare Worker serves GET /api/market/upstox/status', async () => {
+test('Cloudflare Worker serves GET /api/market/upstox/status safely as read-only', async () => {
   const req = new Request('http://localhost/api/market/upstox/status', {
     method: 'GET'
   });
-  const res = await worker.fetch(req, {});
+  const res = await worker.fetch(req, {
+    UPSTOX_ACCESS_TOKEN: 'mock-secret-encrypted-token'
+  });
   assert.equal(res.status, 200);
 
-  const json = await res.json() as { success: boolean; data: { isConnected: boolean; source: string } };
+  const json = await res.json() as { success: boolean; data: { isConnected: boolean; source: string; tokenPreview?: string } };
   assert.equal(json.success, true);
-  assert.ok(typeof json.data.isConnected === 'boolean');
+  assert.equal(json.data.isConnected, true);
+  assert.equal(json.data.source, 'env_variable');
+  // Confirm raw token is never exposed in response
+  assert.notEqual(json.data.tokenPreview, 'mock-secret-encrypted-token');
 });
 
-test('Cloudflare Worker validates POST /api/market/upstox/connect safely', async () => {
-  // Test invalid content type
-  const badContentReq = new Request('http://localhost/api/market/upstox/connect', {
-    method: 'POST',
-    headers: { 'Content-Type': 'text/plain' },
-    body: 'token'
-  });
-  const badContentRes = await worker.fetch(badContentReq, {});
-  assert.equal(badContentRes.status, 415);
-
-  // Test invalid short token
-  const badTokenReq = new Request('http://localhost/api/market/upstox/connect', {
+test('Cloudflare Worker blocks unauthenticated visitors on POST /api/market/upstox/connect with 403', async () => {
+  const req = new Request('http://localhost/api/market/upstox/connect', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ token: 'short' })
+    body: JSON.stringify({ token: 'injected_token_attempt' })
   });
-  const badTokenRes = await worker.fetch(badTokenReq, {});
-  assert.equal(badTokenRes.status, 400);
-  const badTokenJson = await badTokenRes.json() as { success: boolean; error: string };
-  assert.equal(badTokenJson.success, false);
-  assert.ok(badTokenJson.error.includes('at least 10 characters'));
+  const res = await worker.fetch(req, {});
+  assert.equal(res.status, 403);
+  const json = await res.json() as { success: boolean; error: string };
+  assert.equal(json.success, false);
+  assert.ok(json.error.includes('Unauthenticated session modification is disabled'));
 });
 
-test('Cloudflare Worker handles POST /api/market/upstox/disconnect cleanly', async () => {
+test('Cloudflare Worker disables dynamic POST /api/market/upstox/connect when UPSTOX_ACCESS_TOKEN secret is present', async () => {
+  const req = new Request('http://localhost/api/market/upstox/connect', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'x-admin-key': 'admin123'
+    },
+    body: JSON.stringify({ token: 'some_other_token' })
+  });
+  const res = await worker.fetch(req, {
+    UPSTOX_ACCESS_TOKEN: 'production-secret-token',
+    ADMIN_API_KEY: 'admin123'
+  });
+  assert.equal(res.status, 403);
+  const json = await res.json() as { success: boolean; error: string };
+  assert.equal(json.success, false);
+  assert.ok(json.error.includes('configured via Cloudflare encrypted secrets'));
+});
+
+test('Cloudflare Worker blocks unauthenticated POST /api/market/upstox/disconnect with 403', async () => {
   const req = new Request('http://localhost/api/market/upstox/disconnect', {
     method: 'POST'
   });
   const res = await worker.fetch(req, {});
+  assert.equal(res.status, 403);
+  const json = await res.json() as { success: boolean; error: string };
+  assert.equal(json.success, false);
+});
+
+test('Cloudflare Worker allows authorized POST /api/market/upstox/disconnect with admin key', async () => {
+  const req = new Request('http://localhost/api/market/upstox/disconnect', {
+    method: 'POST',
+    headers: {
+      'x-admin-key': 'secret-admin-pass'
+    }
+  });
+  const res = await worker.fetch(req, {
+    ADMIN_API_KEY: 'secret-admin-pass'
+  });
   assert.equal(res.status, 200);
   const json = await res.json() as { success: boolean; message: string };
   assert.equal(json.success, true);
@@ -119,7 +173,7 @@ test('Cloudflare Worker handles POST /api/market/upstox/disconnect cleanly', asy
 test('Cloudflare Worker delegates static assets to env.ASSETS', async () => {
   let assetFetchCalled = false;
   const mockAssets = {
-    fetch: async (r: Request | string) => {
+    fetch: async () => {
       assetFetchCalled = true;
       return new Response('<html>Mock Index</html>', {
         status: 200,
