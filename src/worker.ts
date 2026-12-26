@@ -286,6 +286,21 @@ export function createWorkerHandler(authOptions?: VerifyAuthOptions) {
           }
         }
 
+        // GET /api/market/diagnostics - Protected genuine server-side feed diagnostics (never exposes secrets)
+        if (pathname === '/api/market/diagnostics' && request.method === 'GET') {
+          try {
+            const provider = getMarketDataProvider(env);
+            const report = await provider.runDiagnostics();
+            return jsonResponse(request, env, {
+              success: true,
+              data: report
+            }, 200, { 'Cache-Control': 'no-store' });
+          } catch (error) {
+            const msg = error instanceof Error ? error.message : 'Failed to run feed diagnostics';
+            return jsonResponse(request, env, { success: false, error: msg }, 500, { 'Cache-Control': 'no-store' });
+          }
+        }
+
         // GET /api/market/upstox/status - Get current Upstox session status (Never returns token)
         if (pathname === '/api/market/upstox/status' && request.method === 'GET') {
           try {

@@ -7,28 +7,33 @@ import {
   ColorType,
   LineStyle,
   type IChartApi,
-  type ISeriesApi
+  type Time,
+  type UTCTimestamp
 } from 'lightweight-charts';
 import {
   Box,
   Layers,
   Search,
   Camera,
-  Maximize2,
-  Sliders,
-  TrendingUp,
-  TrendingDown,
-  Info,
   Clock
 } from 'lucide-react';
-import type { StockQuote, TimeFrame, OrderBlockZone, LiquidityLevel, OHLCVCandle } from '../../types/market.js';
-import { aggregateCandlesToTimeframe, detectOrderBlocks } from '../../utils/calculations.js';
+import type { StockQuote, TimeFrame, OHLCVCandle } from '../../types/market.js';
+import {
+  aggregateCandlesToTimeframe,
+  detectLiquidityLevels,
+  detectOrderBlocks
+} from '../../utils/calculations.js';
+import { resolveCanonicalSymbol } from '../../data/trackedUniverse.ts';
 import type { UserChartPreferences } from '../../services/persistenceService.ts';
 import { fetchMarketCandles } from '../../services/marketDataClient.ts';
 import {
+  buildLightweightChartSeries,
+  formatISTChartCrosshairTime,
+  formatISTChartTickMark,
   formatPriceINR,
   formatSignedPercent,
-  getPriceChangeColorClass
+  getPriceChangeColorClass,
+  isIntradayTimeframe
 } from '../../utils/marketFormat.js';
 
 interface StockChartWorkspaceProps {
@@ -101,14 +106,20 @@ export function StockChartWorkspace({
   };
 
   const currentStock = useMemo(() => {
-    return stocks.find(s => s.symbol === selectedSymbol) || stocks[0];
+    const canonical = resolveCanonicalSymbol(selectedSymbol);
+    return (
+      stocks.find(s => resolveCanonicalSymbol(s.symbol) === canonical) ||
+      stocks[0]
+    );
   }, [stocks, selectedSymbol]);
 
   const [liveCandles, setLiveCandles] = useState<OHLCVCandle[] | null>(null);
   const [isLoadingCandles, setIsLoadingCandles] = useState(false);
   const [candleFetchError, setCandleFetchError] = useState<string | null>(null);
+  const candleFetchReqRef = useRef<number>(0);
 
   useEffect(() => {
+    const reqId = ++candleFetchReqRef.current;
     let isCancelled = false;
     setCandleFetchError(null);
     if (currentStock && currentStock.isDemoData === false) {
@@ -116,18 +127,18 @@ export function StockChartWorkspace({
       setLiveCandles(null);
       fetchMarketCandles(currentStock.symbol, timeframe, 80)
         .then((fetched) => {
-          if (!isCancelled) {
+          if (!isCancelled && reqId === candleFetchReqRef.current) {
             setLiveCandles(Array.isArray(fetched) ? fetched : []);
           }
         })
         .catch((err) => {
-          if (!isCancelled) {
+          if (!isCancelled && reqId === candleFetchReqRef.current) {
             setLiveCandles([]);
             setCandleFetchError(err instanceof Error ? err.message : 'Unable to retrieve genuine candles');
           }
         })
         .finally(() => {
-          if (!isCancelled) {
+          if (!isCancelled && reqId === candleFetchReqRef.current) {
             setIsLoadingCandles(false);
           }
         });
@@ -155,7 +166,14 @@ export function StockChartWorkspace({
     return aggregateCandlesToTimeframe(currentStock.candles1D, timeframe);
   }, [liveCandles, currentStock, timeframe]);
 
-  // Dynamically compute Order Blocks on the active timeframe
+  const isIntraday = isIntradayTimeframe(timeframe);
+
+  // Normalized strictly ascending chart series payload (UTCTimestamp seconds for intraday, YYYY-MM-DD for 1D/1W)
+  const chartSeries = useMemo(() => {
+    return buildLightweightChartSeries(activeCandles, timeframe, [20, 50]);
+  }, [activeCandles, timeframe]);
+
+  // Dynamically compute Order Blocks strictly on the active timeframe
   const activeOBs = useMemo(() => {
     if (!currentStock || activeCandles.length === 0) return [];
     return detectOrderBlocks(activeCandles, {
@@ -167,26 +185,24 @@ export function StockChartWorkspace({
     });
   }, [activeCandles, currentStock, timeframe, zoneBasis]);
 
-  // Compute SMA series on activeCandles
-  const computeSMA = (period: number) => {
-    const candles = activeCandles;
-    const result: { time: string; value: number }[] = [];
-    for (let i = period - 1; i < candles.length; i++) {
-      let sum = 0;
-      for (let j = 0; j < period; j++) {
-        sum += candles[i - j].close;
-      }
-      result.push({
-        time: candles[i].timestamp,
-        value: Number((sum / period).toFixed(2))
-      });
-    }
-    return result;
-  };
+  // Separate daily reference PDH/PDL levels from timeframe-specific intraday analytical swings
+  const dailyReferenceLevels = useMemo(() => {
+    if (!currentStock) return [];
+    return currentStock.liquidityLevels.filter(
+      l => l.levelType === 'PREV_DAY_HIGH' || l.levelType === 'PREV_DAY_LOW'
+    );
+  }, [currentStock]);
+
+  const activeLiquidityLevels = useMemo(() => {
+    if (!currentStock || activeCandles.length < 3) return [];
+    return detectLiquidityLevels(activeCandles, currentStock.symbol, 0.15, {
+      includePrevBarAsPD: !isIntraday
+    });
+  }, [activeCandles, currentStock, isIntraday]);
 
   // Mount lightweight-chart
   useEffect(() => {
-    if (!chartContainerRef.current || !currentStock || activeCandles.length === 0) return;
+    if (!chartContainerRef.current || !currentStock || chartSeries.candles.length === 0) return;
 
     // Clear previous chart container children
     chartContainerRef.current.innerHTML = '';
@@ -208,10 +224,24 @@ export function StockChartWorkspace({
         vertLine: { color: '#38bdf8', width: 1, style: LineStyle.Dashed },
         horzLine: { color: '#38bdf8', width: 1, style: LineStyle.Dashed },
       },
+      localization: {
+        timeFormatter: (time: Time) => {
+          if (typeof time === 'number' || typeof time === 'string') {
+            return formatISTChartCrosshairTime(time, timeframe);
+          }
+          return '';
+        }
+      },
       timeScale: {
         borderColor: '#1e293b',
-        timeVisible: true,
+        timeVisible: isIntraday,
         secondsVisible: false,
+        tickMarkFormatter: (time: Time) => {
+          if (typeof time === 'number' || typeof time === 'string') {
+            return formatISTChartTickMark(time, timeframe);
+          }
+          return '';
+        }
       },
       rightPriceScale: {
         borderColor: '#1e293b',
@@ -220,6 +250,8 @@ export function StockChartWorkspace({
     });
 
     chartInstanceRef.current = chart;
+
+    const toChartTime = (t: string | number): Time => (typeof t === 'number' ? (t as UTCTimestamp) : t);
 
     // 1. Candlestick Series
     const candleSeries = chart.addSeries(CandlestickSeries, {
@@ -230,9 +262,8 @@ export function StockChartWorkspace({
       wickDownColor: '#f43f5e',
     });
 
-    // Format candle data for lightweight-charts
-    const candleData = activeCandles.map(c => ({
-      time: c.timestamp,
+    const candleData = chartSeries.candles.map(c => ({
+      time: toChartTime(c.time),
       open: c.open,
       high: c.high,
       low: c.low,
@@ -250,32 +281,34 @@ export function StockChartWorkspace({
         scaleMargins: { top: 0.82, bottom: 0 },
       });
 
-      const volumeData = activeCandles.map(c => ({
-        time: c.timestamp,
-        value: c.volume,
-        color: c.close >= c.open ? 'rgba(16, 185, 129, 0.35)' : 'rgba(244, 63, 94, 0.35)',
+      const volumeData = chartSeries.volumes.map(v => ({
+        time: toChartTime(v.time),
+        value: v.value,
+        color: v.color,
       }));
       volumeSeries.setData(volumeData);
     }
 
     // 3. SMA 20
-    if (showSMA20) {
+    const sma20Data = chartSeries.smas[20] || [];
+    if (showSMA20 && sma20Data.length > 0) {
       const sma20Series = chart.addSeries(LineSeries, {
         color: '#38bdf8',
         lineWidth: 2,
         title: 'SMA 20',
       });
-      sma20Series.setData(computeSMA(20));
+      sma20Series.setData(sma20Data.map(pt => ({ time: toChartTime(pt.time), value: pt.value })));
     }
 
     // 4. SMA 50
-    if (showSMA50) {
+    const sma50Data = chartSeries.smas[50] || [];
+    if (showSMA50 && sma50Data.length > 0) {
       const sma50Series = chart.addSeries(LineSeries, {
         color: '#f59e0b',
         lineWidth: 2,
         title: 'SMA 50',
       });
-      sma50Series.setData(computeSMA(50));
+      sma50Series.setData(sma50Data.map(pt => ({ time: toChartTime(pt.time), value: pt.value })));
     }
 
     // 5. Order Block Zone Price Lines (Upper, Mean 50%, Lower)
@@ -337,22 +370,37 @@ export function StockChartWorkspace({
       });
     }
 
-    // 7. Liquidity Levels (PDH, PDL)
-    if (showLiquidityLevels && currentStock.liquidityLevels.length > 0) {
-      currentStock.liquidityLevels.slice(0, 3).forEach(liq => {
+    // 7. Liquidity Levels — clearly distinguish Daily Reference (PDH/PDL) vs intraday swings
+    if (showLiquidityLevels) {
+      dailyReferenceLevels.slice(0, 2).forEach(liq => {
         candleSeries.createPriceLine({
           price: liq.price,
           color: liq.isSwept ? '#fbbf24' : '#94a3b8',
           lineWidth: 1,
           lineStyle: LineStyle.Dashed,
           axisLabelVisible: true,
-          title: `${liq.levelType === 'PREV_DAY_HIGH' ? 'PDH' : liq.levelType === 'PREV_DAY_LOW' ? 'PDL' : 'SWING'} Rs.${liq.price.toFixed(2)}${liq.isSwept ? ' (SWEPT)' : ''}`,
+          title: `Daily ${liq.levelType === 'PREV_DAY_HIGH' ? 'PDH' : 'PDL'} Rs.${liq.price.toFixed(2)}${liq.isSwept ? ' (SWEPT)' : ''}`,
         });
       });
+
+      if (isIntraday && activeLiquidityLevels.length > 0) {
+        activeLiquidityLevels.slice(0, 2).forEach(liq => {
+          candleSeries.createPriceLine({
+            price: liq.price,
+            color: liq.isSwept ? '#f59e0b' : '#38bdf8',
+            lineWidth: 1,
+            lineStyle: LineStyle.Dotted,
+            axisLabelVisible: true,
+            title: `${timeframe} ${liq.levelType === 'SWING_HIGH' ? 'SH' : 'SL'} Rs.${liq.price.toFixed(2)}${liq.isSwept ? ' (SWEPT)' : ''}`,
+          });
+        });
+      }
     }
 
-    // Fit content
-    chart.timeScale().fitContent();
+    // Fit content strictly after valid series data is applied
+    if (candleData.length > 0) {
+      chart.timeScale().fitContent();
+    }
 
     // Resize handler
     const handleResize = () => {
@@ -366,7 +414,7 @@ export function StockChartWorkspace({
       window.removeEventListener('resize', handleResize);
       chart.remove();
     };
-  }, [currentStock, activeCandles, activeOBs, showOrderBlocks, showLiquidityLevels, showFVG, showSMA20, showSMA50, showVolume, timeframe, zoneBasis]);
+  }, [currentStock, chartSeries, activeOBs, activeLiquidityLevels, dailyReferenceLevels, showOrderBlocks, showLiquidityLevels, showFVG, showSMA20, showSMA50, showVolume, timeframe, isIntraday]);
 
   const handleCaptureChart = () => {
     if (!chartContainerRef.current) return;
@@ -593,7 +641,7 @@ export function StockChartWorkspace({
           </div>
           <span className="font-mono text-amber-400 hidden sm:inline text-[10px]">DEMO MODE</span>
         </div>
-      ) : activeCandles.length === 0 ? (
+      ) : chartSeries.candles.length === 0 ? (
         <div className="flex items-center justify-between px-3 py-1.5 rounded bg-rose-950/40 border border-rose-600/40 text-[11px] text-rose-200">
           <div className="flex items-center gap-2">
             <span className="px-1.5 py-0.5 rounded text-[10px] font-bold bg-rose-500 text-white uppercase shrink-0">
@@ -601,8 +649,8 @@ export function StockChartWorkspace({
             </span>
             <span className="text-slate-300">
               {isLoadingCandles
-                ? `Fetching genuine ${timeframe} OHLCV candles for ${currentStock.symbol} from Upstox API v2...`
-                : candleFetchError || `No genuine ${timeframe} OHLCV candles returned by Upstox API v2 for ${currentStock.symbol}. Synthetic candles are disabled.`}
+                ? `Fetching genuine ${timeframe} OHLCV candles for ${currentStock.symbol} from Upstox API v3...`
+                : candleFetchError || `No genuine ${timeframe} OHLCV candles returned by Upstox API v3 for ${currentStock.symbol}. Synthetic candles are disabled.`}
             </span>
           </div>
           <span className="font-mono text-rose-400 hidden sm:inline text-[10px]">NO SYNTHETIC FALLBACK</span>
@@ -617,21 +665,21 @@ export function StockChartWorkspace({
             <span className={`px-1.5 py-0.5 rounded text-[10px] font-bold uppercase shrink-0 ${
               currentStock.feedStatus === 'MARKET_CLOSED' ? 'bg-sky-500 text-slate-950' : 'bg-emerald-500 text-slate-950'
             }`}>
-              {currentStock.feedStatus === 'MARKET_CLOSED' ? 'MARKET CLOSED — UPSTOX' : 'UPSTOX API v2'}
+              {currentStock.feedStatus === 'MARKET_CLOSED' ? 'MARKET CLOSED — UPSTOX v3' : 'UPSTOX API v3'}
             </span>
             <span className="text-slate-300">
-              Genuine {timeframe} candlestick bars ({activeCandles.length} bars) and rule-based order blocks for {currentStock.symbol}.
+              Genuine {timeframe} candlestick bars ({chartSeries.candles.length} plotted{isIntraday ? ', IST axis' : ''}) and rule-based order blocks for {currentStock.symbol}.
             </span>
           </div>
           <span className={`font-mono hidden sm:inline text-[10px] ${currentStock.feedStatus === 'MARKET_CLOSED' ? 'text-sky-400' : 'text-emerald-400'}`}>
-            CACHED OHLCV
+            {isIntraday ? 'UNIX IST SERIES' : 'DAILY/WEEKLY OHLCV'}
           </span>
         </div>
       )}
 
       {/* Chart Canvas Area */}
       <div className="bg-slate-950 border border-slate-800 rounded p-2 relative">
-        {activeCandles.length === 0 ? (
+        {chartSeries.candles.length === 0 ? (
           <div className="w-full h-[480px] flex flex-col items-center justify-center text-center px-6 space-y-2">
             <Clock className="w-6 h-6 text-slate-600" />
             <div className="text-sm font-semibold text-slate-300">
@@ -641,7 +689,7 @@ export function StockChartWorkspace({
             </div>
             <p className="text-xs text-slate-500 max-w-md">
               {isLoadingCandles
-                ? 'Querying Upstox API v2 historical candle endpoint.'
+                ? 'Querying Upstox API v3 historical candle endpoint.'
                 : 'Synthetic or daily-approximated intraday candles are never fabricated in production mode. Try selecting 1D/1W or refresh during/after NSE market hours.'}
             </p>
           </div>
@@ -658,23 +706,23 @@ export function StockChartWorkspace({
 
       {/* Active Symbol Analytical Drawer / Overlays Summary */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-        {/* Detected Order Block Details for this symbol */}
+        {/* Detected Order Block Details for the selected timeframe */}
         <div className="bg-slate-900/60 border border-slate-800 rounded p-4 space-y-3">
           <div className="flex items-center justify-between">
             <h3 className="text-xs font-semibold text-slate-200 uppercase tracking-wide flex items-center gap-1.5">
               <Box className="w-4 h-4 text-sky-400" />
-              Detected Order Block Zones ({currentStock.activeOrderBlocks.length})
+              Order Block Zones — {timeframe} ({activeOBs.length})
             </h3>
-            <span className="text-[11px] font-mono text-slate-400">Rule Engine v1.2</span>
+            <span className="text-[11px] font-mono text-slate-400">{zoneBasis === 'FULL_RANGE' ? 'Full Wick' : 'Body Only'}</span>
           </div>
 
-          {currentStock.activeOrderBlocks.length === 0 ? (
+          {activeOBs.length === 0 ? (
             <div className="text-xs text-slate-500 py-4 font-sans">
-              No qualifying order blocks currently identified within this lookback window.
+              No qualifying {timeframe} order blocks currently identified within this lookback window.
             </div>
           ) : (
             <div className="space-y-2.5">
-              {currentStock.activeOrderBlocks.map(ob => {
+              {activeOBs.slice(0, 6).map(ob => {
                 const isBull = ob.direction === 'BULLISH_DEMAND';
                 return (
                   <div key={ob.id} className="p-2.5 bg-slate-950/80 border border-slate-800 rounded text-xs space-y-1 font-mono">
@@ -700,22 +748,26 @@ export function StockChartWorkspace({
           )}
         </div>
 
-        {/* Liquidity Reference Levels for this symbol */}
+        {/* Liquidity Reference Levels: distinguish Daily PDH/PDL from intraday swing levels */}
         <div className="bg-slate-900/60 border border-slate-800 rounded p-4 space-y-3">
           <div className="flex items-center justify-between">
             <h3 className="text-xs font-semibold text-slate-200 uppercase tracking-wide flex items-center gap-1.5">
               <Layers className="w-4 h-4 text-amber-400" />
-              Key Liquidity Levels & Sweeps
+              Liquidity Levels &amp; Sweeps
             </h3>
-            <span className="text-[11px] font-mono text-slate-400">PDH / PDL / Swings</span>
+            <span className="text-[11px] font-mono text-slate-400">
+              {isIntraday ? `Daily Ref + ${timeframe} Swings` : 'PDH / PDL / Swings'}
+            </span>
           </div>
 
           <div className="space-y-2 font-mono text-xs">
-            {currentStock.liquidityLevels.slice(0, 4).map(liq => (
-              <div key={liq.id} className="p-2.5 bg-slate-950/80 border border-slate-800 rounded flex justify-between items-center">
+            {dailyReferenceLevels.slice(0, 2).map(liq => (
+              <div key={`ref-${liq.id}`} className="p-2.5 bg-slate-950/80 border border-slate-700 rounded flex justify-between items-center">
                 <div>
-                  <span className="font-semibold text-slate-200">{liq.levelType.replace(/_/g, ' ')}</span>
-                  <div className="text-[11px] text-slate-400">{liq.description}</div>
+                  <span className="font-semibold text-slate-200">
+                    DAILY {liq.levelType.replace(/_/g, ' ')}
+                  </span>
+                  <div className="text-[11px] text-slate-400">Daily Reference • {liq.description}</div>
                 </div>
                 <div className="text-right">
                   <div className="text-white font-bold tabular-nums">Rs. {liq.price.toFixed(2)}</div>
@@ -725,6 +777,31 @@ export function StockChartWorkspace({
                 </div>
               </div>
             ))}
+
+            {(isIntraday ? activeLiquidityLevels : activeLiquidityLevels.filter(l => l.levelType !== 'PREV_DAY_HIGH' && l.levelType !== 'PREV_DAY_LOW'))
+              .slice(0, 3)
+              .map(liq => (
+                <div key={`tf-${liq.id}`} className="p-2.5 bg-slate-950/80 border border-slate-800 rounded flex justify-between items-center">
+                  <div>
+                    <span className="font-semibold text-sky-300">
+                      {timeframe} {liq.levelType.replace(/_/g, ' ')}
+                    </span>
+                    <div className="text-[11px] text-slate-400">{liq.description}</div>
+                  </div>
+                  <div className="text-right">
+                    <div className="text-white font-bold tabular-nums">Rs. {liq.price.toFixed(2)}</div>
+                    <div className={`text-[10px] font-semibold ${liq.isSwept ? 'text-amber-400' : 'text-slate-500'}`}>
+                      {liq.isSwept ? 'SWEPT' : 'UNSWEPT'}
+                    </div>
+                  </div>
+                </div>
+              ))}
+
+            {dailyReferenceLevels.length === 0 && activeLiquidityLevels.length === 0 && (
+              <div className="text-xs text-slate-500 py-4 font-sans">
+                No liquidity reference levels available yet for {currentStock.symbol} ({timeframe}).
+              </div>
+            )}
           </div>
         </div>
       </div>

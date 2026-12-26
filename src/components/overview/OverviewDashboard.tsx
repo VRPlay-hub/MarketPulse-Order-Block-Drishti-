@@ -35,6 +35,14 @@ interface OverviewDashboardProps {
   lastMarketTimestamp?: string;
   serverCheckedAt?: string;
   isRefreshing?: boolean;
+  candleLoadState?: {
+    isHydrating: boolean;
+    total: number;
+    loaded: number;
+    failed: number;
+    failedSymbols: string[];
+  };
+  onRetryCandles?: () => void;
   onManualRefresh?: () => void;
   onSelectStock: (symbol: string) => void;
   onNavigate: (section: any) => void;
@@ -52,6 +60,8 @@ export function OverviewDashboard({
   lastMarketTimestamp,
   serverCheckedAt,
   isRefreshing = false,
+  candleLoadState,
+  onRetryCandles,
   onManualRefresh,
   onSelectStock,
   onNavigate,
@@ -158,9 +168,21 @@ export function OverviewDashboard({
           <span className="text-slate-300">{feedDisplay.description}</span>
         </div>
         {effectiveFeedState !== 'DEMO_MODE' && (
-          <span className="hidden sm:inline font-mono text-[10px] text-slate-400">
-            Candles cached: {stocks.filter(s => s.candlesAvailable).length}/{stocks.length}
-          </span>
+          <div className="flex items-center gap-2 font-mono text-[10px] text-slate-400">
+            <span>
+              Candles loaded: {stocks.filter(s => s.candlesAvailable).length}/{stocks.length}
+              {candleLoadState?.isHydrating ? ' (loading...)' : candleLoadState && candleLoadState.failed > 0 ? ` (${candleLoadState.failed} failed)` : ''}
+            </span>
+            {onRetryCandles && candleLoadState && candleLoadState.failed > 0 && !candleLoadState.isHydrating && (
+              <button
+                type="button"
+                onClick={onRetryCandles}
+                className="text-sky-400 hover:text-sky-300 underline cursor-pointer"
+              >
+                Retry failed
+              </button>
+            )}
+          </div>
         )}
       </div>
 

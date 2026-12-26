@@ -21,10 +21,12 @@ import type { DataSourceType } from '../../types/market.ts';
 import {
   fetchProviderStatus,
   fetchUpstoxConnectionStatus,
+  fetchFeedDiagnostics,
   connectUpstoxAccount,
   disconnectUpstoxAccount,
   type ProviderClientStatus,
-  type UpstoxClientSessionStatus
+  type UpstoxClientSessionStatus,
+  type FeedDiagnosticsClientReport
 } from '../../services/marketDataClient.ts';
 import { formatISTTimestamp } from '../../utils/marketFormat.ts';
 
@@ -35,6 +37,15 @@ interface SettingsDataSourcesProps {
   refreshIntervalSec?: number;
   onChangeRefreshInterval?: (sec: number) => void;
   isPollingActive?: boolean;
+  lastMarketTimestamp?: string;
+  candleLoadState?: {
+    isHydrating: boolean;
+    total: number;
+    loaded: number;
+    failed: number;
+    failedSymbols: string[];
+  };
+  onRetryCandles?: () => void;
 }
 
 export function SettingsDataSources({
@@ -43,11 +54,15 @@ export function SettingsDataSources({
   onResetData,
   refreshIntervalSec = 30,
   onChangeRefreshInterval,
-  isPollingActive = false
+  isPollingActive = false,
+  lastMarketTimestamp,
+  candleLoadState,
+  onRetryCandles
 }: SettingsDataSourcesProps) {
   const [providerStatus, setProviderStatus] = useState<ProviderClientStatus | null>(null);
   const [isPinging, setIsPinging] = useState(false);
   const [diagnosticsLog, setDiagnosticsLog] = useState<string | null>(null);
+  const [diagnosticsReport, setDiagnosticsReport] = useState<FeedDiagnosticsClientReport | null>(null);
 
   // Upstox Session Connection State
   const [upstoxStatus, setUpstoxStatus] = useState<UpstoxClientSessionStatus | null>(null);
@@ -129,14 +144,18 @@ export function SettingsDataSources({
 
   const handleRunDiagnostics = async () => {
     setIsPinging(true);
-    setDiagnosticsLog('Testing server-side proxy route /api/market/status and quote endpoints...');
-    const startTime = performance.now();
+    setDiagnosticsLog('Running protected server-side Upstox diagnostics (auth, RELIANCE quote, indices, 1D/15M v3 candles, 24-equity mappings)...');
+    setDiagnosticsReport(null);
     try {
-      const status = await fetchProviderStatus();
-      const elapsed = Math.round(performance.now() - startTime);
+      const [status, report] = await Promise.all([
+        fetchProviderStatus(),
+        fetchFeedDiagnostics()
+      ]);
       setProviderStatus(status);
+      setDiagnosticsReport(report);
+      const passedCount = report.checks.filter(c => c.status === 'PASS').length;
       setDiagnosticsLog(
-        `SUCCESS: Proxy response received in ${elapsed}ms. Active Provider: ${status.providerName} | Feed Health: ${status.feedHealth} | Cache Hit Rate: ${status.cacheHitRatePercent}%.`
+        `DIAGNOSTICS ${report.overallStatus}: ${passedCount}/${report.checks.length} checks passed in ${report.totalLatencyMs}ms • Provider: ${report.providerName} • Session: ${report.marketSessionState}`
       );
     } catch (err) {
       setDiagnosticsLog(`ERROR: Diagnostics failed: ${err instanceof Error ? err.message : String(err)}`);
@@ -144,6 +163,17 @@ export function SettingsDataSources({
       setIsPinging(false);
     }
   };
+
+  const isUpstoxMode = Boolean(upstoxStatus?.isConnected || (providerStatus?.providerId === 'upstox' && providerStatus?.isConfigured));
+  const displayedLastTick =
+    (diagnosticsReport?.lastMarketTimestampIST) ||
+    (providerStatus?.lastTickTime && providerStatus.lastTickTime !== 'Awaiting first quote' && providerStatus.lastTickTime !== 'Unavailable'
+      ? providerStatus.lastTickTime
+      : null) ||
+    (lastMarketTimestamp && lastMarketTimestamp !== 'Awaiting first quote' && lastMarketTimestamp !== 'Unavailable'
+      ? lastMarketTimestamp
+      : null) ||
+    (isUpstoxMode ? 'Unavailable' : 'Simulated Session');
 
   return (
     <div className="space-y-6 max-w-4xl">
@@ -233,44 +263,137 @@ export function SettingsDataSources({
           <div className="p-3 bg-slate-950 border border-slate-800 rounded font-mono">
             <span className="text-[10px] text-slate-500 uppercase block">Provider</span>
             <div className="text-xs font-bold text-white mt-0.5 line-clamp-1" title={providerStatus?.providerName}>
-              {providerStatus?.providerName || 'Synthetic Demonstration Provider'}
+              {providerStatus?.providerName || (isUpstoxMode ? 'Upstox Developer API' : 'Synthetic Demonstration Provider')}
             </div>
-            <div className="text-[10px] text-emerald-400 mt-0.5 flex items-center gap-1">
-              <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 shrink-0"></span>
-              <span className="truncate">{providerStatus?.isRealTime ? 'Live Broker Feed' : 'Zero-Cost Demo'}</span>
+            <div className={`text-[10px] mt-0.5 flex items-center gap-1 ${
+              isUpstoxMode
+                ? providerStatus?.feedState === 'MARKET_CLOSED'
+                  ? 'text-sky-400'
+                  : providerStatus?.feedState === 'DATA_UNAVAILABLE'
+                  ? 'text-rose-400'
+                  : 'text-emerald-400'
+                : 'text-amber-400'
+            }`}>
+              <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                isUpstoxMode
+                  ? providerStatus?.feedState === 'MARKET_CLOSED'
+                    ? 'bg-sky-400'
+                    : providerStatus?.feedState === 'DATA_UNAVAILABLE'
+                    ? 'bg-rose-400'
+                    : 'bg-emerald-400'
+                  : 'bg-amber-400'
+              }`}></span>
+              <span className="truncate">
+                {isUpstoxMode
+                  ? providerStatus?.feedState === 'MARKET_CLOSED'
+                    ? 'Upstox (Market Closed)'
+                    : providerStatus?.feedState === 'DATA_UNAVAILABLE'
+                    ? 'Upstox (Unavailable)'
+                    : 'Upstox (v2 Quotes / v3 Candles)'
+                  : 'Demonstration Mode'}
+              </span>
             </div>
           </div>
 
           <div className="p-3 bg-slate-950 border border-slate-800 rounded font-mono">
             <span className="text-[10px] text-slate-500 uppercase block">Feed Health</span>
-            <div className="text-xs font-bold text-sky-400 mt-0.5">
-              {providerStatus?.feedHealth || 'HEALTHY'}
+            <div className={`text-xs font-bold mt-0.5 ${
+              providerStatus?.feedHealth === 'OFFLINE'
+                ? 'text-rose-400'
+                : providerStatus?.feedHealth === 'STALE'
+                ? 'text-amber-400'
+                : 'text-sky-400'
+            }`}>
+              {providerStatus?.feedHealth || 'CHECKING'}
             </div>
             <div className="text-[10px] text-slate-400 mt-0.5">
-              Latency: {providerStatus?.latencyMs ?? 14}ms
+              {diagnosticsReport
+                ? `Diagnostics: ${diagnosticsReport.totalLatencyMs}ms`
+                : providerStatus
+                ? `Age/Latency: ${providerStatus.latencyMs}ms`
+                : 'Run diagnostics for latency'}
             </div>
           </div>
 
           <div className="p-3 bg-slate-950 border border-slate-800 rounded font-mono">
-            <span className="text-[10px] text-slate-500 uppercase block">Cache Hit Rate</span>
+            <span className="text-[10px] text-slate-500 uppercase block">Candle Analytics</span>
             <div className="text-xs font-bold text-white mt-0.5 tabular-nums">
-              {providerStatus?.cacheHitRatePercent ?? 85.0}%
+              {candleLoadState && candleLoadState.total > 0
+                ? `${candleLoadState.loaded}/${candleLoadState.total} Loaded`
+                : `${providerStatus?.candlesCachedCount ?? 0}/${providerStatus?.trackedUniverseCount ?? 24} Cached`}
             </div>
-            <div className="text-[10px] text-slate-400 mt-0.5">30s TTL Buffer</div>
+            <div className="text-[10px] text-slate-400 mt-0.5 flex items-center justify-between gap-2">
+              <span>
+                {candleLoadState?.isHydrating
+                  ? 'Hydrating batches...'
+                  : candleLoadState && candleLoadState.failed > 0
+                  ? `${candleLoadState.failed} failed`
+                  : `Cache hit: ${providerStatus?.cacheHitRatePercent ?? 0}%`}
+              </span>
+              {onRetryCandles && candleLoadState && candleLoadState.failed > 0 && !candleLoadState.isHydrating && (
+                <button
+                  type="button"
+                  onClick={onRetryCandles}
+                  className="text-sky-400 hover:text-sky-300 underline cursor-pointer"
+                >
+                  Retry
+                </button>
+              )}
+            </div>
           </div>
 
           <div className="p-3 bg-slate-950 border border-slate-800 rounded font-mono">
-            <span className="text-[10px] text-slate-500 uppercase block">Last Market Tick</span>
-            <div className="text-xs font-semibold text-slate-200 mt-0.5 line-clamp-1" title={providerStatus?.lastTickTime}>
-              {providerStatus?.lastTickTime || 'Live Session'}
+            <span className="text-[10px] text-slate-500 uppercase block">Last Market Timestamp</span>
+            <div className="text-xs font-semibold text-slate-200 mt-0.5 line-clamp-1" title={displayedLastTick}>
+              {displayedLastTick}
             </div>
             <div className="text-[10px] text-slate-400 mt-0.5">IST Timezone</div>
           </div>
         </div>
 
         {diagnosticsLog && (
-          <div className="p-2.5 rounded bg-slate-950/80 border border-slate-800 font-mono text-[11px] text-sky-300">
+          <div className={`p-2.5 rounded bg-slate-950/80 border font-mono text-[11px] ${
+            diagnosticsReport?.overallStatus === 'FAILED'
+              ? 'border-rose-700/70 text-rose-300'
+              : diagnosticsReport?.overallStatus === 'DEGRADED'
+              ? 'border-amber-700/70 text-amber-300'
+              : 'border-slate-800 text-sky-300'
+          }`}>
             {diagnosticsLog}
+          </div>
+        )}
+
+        {diagnosticsReport && diagnosticsReport.checks.length > 0 && (
+          <div className="rounded bg-slate-950 border border-slate-800 divide-y divide-slate-800/80 text-[11px] font-mono">
+            {diagnosticsReport.checks.map(check => (
+              <div key={check.id} className="px-3 py-2 flex flex-col sm:flex-row sm:items-center justify-between gap-1.5">
+                <div className="flex items-center gap-2">
+                  <span className={`px-1.5 py-0.5 rounded text-[9px] font-bold uppercase shrink-0 ${
+                    check.status === 'PASS'
+                      ? 'bg-emerald-950 text-emerald-300 border border-emerald-700'
+                      : check.status === 'WARN'
+                      ? 'bg-amber-950 text-amber-300 border border-amber-700'
+                      : 'bg-rose-950 text-rose-300 border border-rose-700'
+                  }`}>
+                    {check.status}
+                  </span>
+                  <span className="text-slate-200 font-semibold">{check.label}</span>
+                  {check.code && (
+                    <span className="text-[10px] text-slate-400">[{check.code}]</span>
+                  )}
+                </div>
+                <div className="flex items-center gap-3 text-slate-400">
+                  <span className="text-slate-300">{check.detail}</span>
+                  <span className="tabular-nums text-slate-500 shrink-0">{check.latencyMs}ms</span>
+                </div>
+              </div>
+            ))}
+            {diagnosticsReport.unavailableInstruments.length > 0 && (
+              <div className="px-3 py-2 bg-amber-950/20 text-amber-200 text-[11px]">
+                <span className="font-semibold">Unavailable instruments:</span>{' '}
+                {diagnosticsReport.unavailableInstruments.map(u => `${u.symbol} (${u.instrumentKey})`).join(', ')}
+              </div>
+            )}
           </div>
         )}
 
@@ -369,9 +492,15 @@ export function SettingsDataSources({
           <div className="p-4 rounded bg-slate-950 border border-emerald-800/50 space-y-3">
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
               <div className="space-y-1">
-                <div className="text-xs font-semibold text-emerald-300 flex items-center gap-1.5">
-                  <CheckCircle2 className="w-4 h-4 text-emerald-400" />
-                  Live Broker Feed Active (NSE Real-Time Quotes)
+                <div className={`text-xs font-semibold flex items-center gap-1.5 ${
+                  providerStatus?.feedState === 'MARKET_CLOSED' ? 'text-sky-300' : 'text-emerald-300'
+                }`}>
+                  <CheckCircle2 className={`w-4 h-4 ${
+                    providerStatus?.feedState === 'MARKET_CLOSED' ? 'text-sky-400' : 'text-emerald-400'
+                  }`} />
+                  {providerStatus?.feedState === 'MARKET_CLOSED'
+                    ? 'Upstox Connected — NSE Market Closed (Last Available Quotes)'
+                    : 'Upstox Connected (v2 Quotes / v3 Historical Candles)'}
                 </div>
                 <div className="text-[11px] text-slate-400 font-mono">
                   Session Type:{' '}

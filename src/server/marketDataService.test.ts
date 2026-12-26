@@ -212,12 +212,15 @@ test('getMarketDataProvider cleanly defaults to demonstration mode when external
 test('getUpstoxInstrumentKey accurately resolves symbols to canonical Upstox ISIN keys', async () => {
   const { getUpstoxInstrumentKey } = await import('./marketDataService.ts');
 
-  // Known NIFTY Equities
+  // Known NIFTY Equities & updated post-split/demerger ISINs
   assert.equal(getUpstoxInstrumentKey('RELIANCE'), 'NSE_EQ|INE002A01018');
   assert.equal(getUpstoxInstrumentKey('TCS'), 'NSE_EQ|INE467B01029');
   assert.equal(getUpstoxInstrumentKey('HDFCBANK'), 'NSE_EQ|INE040A01034');
   assert.equal(getUpstoxInstrumentKey('INFY'), 'NSE_EQ|INE009A01021');
-  assert.equal(getUpstoxInstrumentKey('TATAMOTORS'), 'NSE_EQ|INE155A01022');
+  assert.equal(getUpstoxInstrumentKey('TMPV'), 'NSE_EQ|INE155A01022');
+  assert.equal(getUpstoxInstrumentKey('TATAMOTORS'), 'NSE_EQ|INE155A01022'); // Legacy alias
+  assert.equal(getUpstoxInstrumentKey('BAJFINANCE'), 'NSE_EQ|INE296A01032');
+  assert.equal(getUpstoxInstrumentKey('KOTAKBANK'), 'NSE_EQ|INE237A01036');
 
   // Indices
   assert.equal(getUpstoxInstrumentKey('NIFTY'), 'NSE_INDEX|Nifty 50');
@@ -393,7 +396,7 @@ test('Phase 10: UpstoxMarketProvider never inherits synthetic mock fields and de
     assert.equal(qDown.analyticsAvailable, true);
     assert.ok(qDown.score.totalScore < qUp.score.totalScore);
     assert.ok(qDown.activeOrderBlocks.some(ob => ob.direction === 'BEARISH_SUPPLY'));
-    assert.ok(requestedUrls.some(u => u.includes('/historical-candle/NSE_EQ%7CINE002A01018/day/')));
+    assert.ok(requestedUrls.some(u => u.includes('/v3/historical-candle/NSE_EQ%7CINE002A01018/days/1/')));
   } finally {
     globalThis.fetch = originalFetch;
     resetProviderTelemetryForTests();
@@ -457,45 +460,209 @@ test('Phase 10: getIndices queries genuine INDIA VIX and marks missing VIX unava
   }
 });
 
-test('Phase 10: getCandles aggregates genuine intraday Upstox bars and returns [] when unavailable', async () => {
+test('Phase 10.1: getCandles uses Upstox v3 endpoints, returns identical counts cached vs uncached, and returns [] on failure', async () => {
   const { UpstoxMarketProvider, resetProviderTelemetryForTests, UpstoxSessionManager } = await import('./marketDataService.ts');
   UpstoxSessionManager.clearToken();
   resetProviderTelemetryForTests();
-  process.env.UPSTOX_ACCESS_TOKEN = 'valid_mock_test_token_intraday';
+  process.env.UPSTOX_ACCESS_TOKEN = 'valid_mock_test_token_v3_intraday';
 
   const originalFetch = globalThis.fetch;
   let shouldFail = false;
+  const calledUrls: string[] = [];
 
-  globalThis.fetch = (async () => {
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const url = String(input);
+    calledUrls.push(url);
     if (shouldFail) {
       return new Response(JSON.stringify({ message: 'Not Found' }), { status: 404 });
     }
-    return new Response(JSON.stringify({
-      status: 'success',
-      data: {
-        candles: [
-          ['2026-03-10T09:30:00+05:30', 104, 106, 102, 105, 400, 0],
-          ['2026-03-10T09:20:00+05:30', 101, 105, 100, 104, 700, 0],
-          ['2026-03-10T09:15:00+05:30', 100, 102, 99, 101, 500, 0]
-        ]
-      }
-    }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    if (url.includes('/minutes/15')) {
+      return new Response(JSON.stringify({
+        status: 'success',
+        data: {
+          candles: [
+            ['2026-03-10T09:45:00+05:30', 105, 108, 104, 107, 600, 0],
+            ['2026-03-10T09:30:00+05:30', 104, 106, 102, 105, 400, 0],
+            ['2026-03-10T09:15:00+05:30', 100, 105, 99, 104, 1200, 0]
+          ]
+        }
+      }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }
+    if (url.includes('/hours/1')) {
+      return new Response(JSON.stringify({
+        status: 'success',
+        data: {
+          candles: [
+            ['2026-03-10T15:15:00+05:30', 110, 112, 109, 111, 200, 0],
+            ['2026-03-10T14:15:00+05:30', 108, 111, 107, 110, 500, 0],
+            ['2026-03-10T10:15:00+05:30', 104, 109, 103, 108, 700, 0],
+            ['2026-03-10T09:15:00+05:30', 100, 105, 99, 104, 1200, 0]
+          ]
+        }
+      }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }
+    return new Response(JSON.stringify({ status: 'success', data: { candles: [] } }), { status: 200 });
   }) as typeof fetch;
 
   try {
     const provider = new UpstoxMarketProvider();
-    const bars15M = await provider.getCandles('RELIANCE', '15M', 20);
-    assert.equal(bars15M.length, 2);
-    assert.equal(bars15M[0].open, 100);
-    assert.equal(bars15M[0].high, 105);
-    assert.equal(bars15M[0].volume, 1200);
-    assert.equal(bars15M[1].open, 104);
+    // Fresh fetch (uncached) with count = 2
+    const bars15MFresh = await provider.getCandles('RELIANCE', '15M', 2);
+    // Repeat fetch (cached) with count = 2 -> exact same count!
+    const bars15MCached = await provider.getCandles('RELIANCE', '15M', 2);
+    assert.equal(bars15MFresh.length, 2);
+    assert.equal(bars15MCached.length, 2);
+    assert.deepEqual(bars15MCached, bars15MFresh);
+    assert.ok(calledUrls.some(u => u.includes('/v3/historical-candle/NSE_EQ%7CINE002A01018/minutes/15/')));
+
+    // 4H aggregates 1-hour bars strictly within IST trading day and keeps shortened final bar
+    const bars4H = await provider.getCandles('RELIANCE', '4H', 10);
+    assert.equal(bars4H.length, 2);
+    assert.equal(bars4H[0].open, 100);
+    assert.equal(bars4H[0].close, 108);
+    assert.equal(bars4H[0].volume, 1900);
+    assert.equal(bars4H[1].open, 108);
+    assert.equal(bars4H[1].close, 111);
+    assert.equal(bars4H[1].volume, 700);
+    assert.ok(calledUrls.some(u => u.includes('/v3/historical-candle/NSE_EQ%7CINE002A01018/hours/1/')));
 
     // On failure, returns [] instead of fabricating intraday candles from daily data
     shouldFail = true;
     resetProviderTelemetryForTests();
     const emptyBars = await provider.getCandles('RELIANCE', '1H', 20);
     assert.deepEqual(emptyBars, []);
+  } finally {
+    globalThis.fetch = originalFetch;
+    resetProviderTelemetryForTests();
+    delete process.env.UPSTOX_ACCESS_TOKEN;
+  }
+});
+
+test('Phase 10.1: UpstoxMarketProvider matches quotes by instrument_token and resolves TATAMOTORS alias to TMPV', async () => {
+  const { UpstoxMarketProvider, resetProviderTelemetryForTests, UpstoxSessionManager } = await import('./marketDataService.ts');
+  UpstoxSessionManager.clearToken();
+  resetProviderTelemetryForTests();
+  process.env.UPSTOX_ACCESS_TOKEN = 'valid_mock_token_match_by_token';
+
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async () =>
+    new Response(JSON.stringify({
+      status: 'success',
+      data: {
+        // Deliberately use unexpected object keys to confirm instrument_token matching works
+        'NSE_EQ:BAJFINANCE': {
+          instrument_token: 'NSE_EQ|INE296A01032',
+          last_price: 895.25,
+          net_change: 10.25,
+          ohlc: { open: 886, high: 900, low: 882, close: 885 },
+          volume: 1200000,
+          last_trade_time: '1773124200000'
+        },
+        'NSE_EQ:KOTAKBANK': {
+          instrument_token: 'NSE_EQ|INE237A01036',
+          last_price: 420.5,
+          net_change: -3.5,
+          ohlc: { open: 425, high: 427, low: 419, close: 424 },
+          volume: 950000,
+          last_trade_time: '1773124200000'
+        },
+        'NSE_EQ:TMPV': {
+          instrument_token: 'NSE_EQ|INE155A01022',
+          last_price: 710.0,
+          net_change: 5.0,
+          ohlc: { open: 705, high: 714, low: 703, close: 705 },
+          volume: 800000,
+          last_trade_time: '1773124200000'
+        }
+      }
+    }), { status: 200, headers: { 'Content-Type': 'application/json' } })) as typeof fetch;
+
+  try {
+    const provider = new UpstoxMarketProvider();
+    const quotes = await provider.getQuotes(['BAJFINANCE', 'KOTAKBANK', 'TATAMOTORS']);
+    assert.equal(quotes.length, 3);
+    assert.equal(quotes[0].symbol, 'BAJFINANCE');
+    assert.equal(quotes[0].dataAvailable, true);
+    assert.equal(quotes[0].lastPrice, 895.25);
+
+    assert.equal(quotes[1].symbol, 'KOTAKBANK');
+    assert.equal(quotes[1].dataAvailable, true);
+    assert.equal(quotes[1].lastPrice, 420.5);
+
+    // TATAMOTORS resolves to canonical TMPV
+    assert.equal(quotes[2].symbol, 'TMPV');
+    assert.equal(quotes[2].dataAvailable, true);
+    assert.equal(quotes[2].lastPrice, 710.0);
+  } finally {
+    globalThis.fetch = originalFetch;
+    resetProviderTelemetryForTests();
+    delete process.env.UPSTOX_ACCESS_TOKEN;
+  }
+});
+
+test('Phase 10.1: runDiagnostics reports genuine checks, partial unavailable instruments, and 403 without secret leakage', async () => {
+  const { UpstoxMarketProvider, resetProviderTelemetryForTests, UpstoxSessionManager } = await import('./marketDataService.ts');
+  const secretToken = 'SUPER_SECRET_UPSTOX_DIAG_TOKEN_12345';
+  UpstoxSessionManager.clearToken();
+  resetProviderTelemetryForTests();
+  process.env.UPSTOX_ACCESS_TOKEN = secretToken;
+
+  const originalFetch = globalThis.fetch;
+  let force403 = false;
+
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    if (force403) {
+      return new Response(JSON.stringify({ message: `Forbidden ${secretToken}` }), { status: 403 });
+    }
+    const url = String(input);
+    if (url.includes('/market-quote/quotes')) {
+      return new Response(JSON.stringify({
+        status: 'success',
+        data: {
+          'NSE_EQ:INE002A01018': {
+            instrument_token: 'NSE_EQ|INE002A01018',
+            last_price: 1320.0,
+            last_trade_time: '1773124200000'
+          },
+          'NSE_INDEX:Nifty 50': { last_price: 24500, last_trade_time: '1773124200000' },
+          'NSE_INDEX:Nifty Bank': { last_price: 52000, last_trade_time: '1773124200000' },
+          'NSE_INDEX:India VIX': { last_price: 14.2, last_trade_time: '1773124200000' }
+        }
+      }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }
+    if (url.includes('/v3/historical-candle/')) {
+      return new Response(JSON.stringify({
+        status: 'success',
+        data: {
+          candles: [
+            ['2026-03-10T09:30:00+05:30', 1310, 1325, 1305, 1320, 50000, 0],
+            ['2026-03-10T09:15:00+05:30', 1300, 1315, 1295, 1310, 60000, 0]
+          ]
+        }
+      }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }
+    return new Response('{}', { status: 404 });
+  }) as typeof fetch;
+
+  try {
+    const provider = new UpstoxMarketProvider();
+    const report = await provider.runDiagnostics();
+    assert.equal(report.overallStatus, 'DEGRADED'); // partial instruments unavailable in mock
+    assert.equal(report.availableInstruments.includes('RELIANCE'), true);
+    assert.ok(report.unavailableInstruments.length > 0);
+    assert.equal(report.checks.find(c => c.id === 'quote_reliance')?.status, 'PASS');
+    assert.equal(report.checks.find(c => c.id === 'indices_snapshot')?.status, 'PASS');
+    assert.equal(report.checks.find(c => c.id === 'candle_1d_reliance')?.status, 'PASS');
+    assert.equal(report.checks.find(c => c.id === 'candle_15m_reliance')?.status, 'PASS');
+    assert.ok(report.lastMarketTimestampIST);
+    assert.equal(JSON.stringify(report).includes(secretToken), false);
+
+    // 403 Forbidden classified explicitly without exposing token
+    force403 = true;
+    const failedReport = await provider.runDiagnostics();
+    assert.equal(failedReport.overallStatus, 'FAILED');
+    assert.equal(failedReport.checks.find(c => c.id === 'quote_reliance')?.code, 'HTTP_403');
+    assert.equal(JSON.stringify(failedReport).includes(secretToken), false);
   } finally {
     globalThis.fetch = originalFetch;
     resetProviderTelemetryForTests();

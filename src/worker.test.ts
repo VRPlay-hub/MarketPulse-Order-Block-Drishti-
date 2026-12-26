@@ -92,6 +92,7 @@ test('Cloudflare Worker blocks direct unauthenticated access to every /api/marke
     { method: 'GET', path: '/api/market/quotes?symbols=RELIANCE' },
     { method: 'GET', path: '/api/market/candles?symbol=RELIANCE' },
     { method: 'GET', path: '/api/market/indices' },
+    { method: 'GET', path: '/api/market/diagnostics' },
     { method: 'GET', path: '/api/market/upstox/status' },
     { method: 'POST', path: '/api/market/upstox/connect' },
     { method: 'POST', path: '/api/market/upstox/disconnect' },
@@ -226,6 +227,22 @@ test('Cloudflare Worker serves GET /api/market/indices for authorized owner', as
   assert.equal(json.success, true);
   assert.ok(json.data.length >= 2);
   assert.ok(json.data.some(idx => idx.symbol === 'NIFTY'));
+});
+
+test('Cloudflare Worker serves GET /api/market/diagnostics for authorized owner with no-store caching', async () => {
+  const { worker, makeToken, baseEnv } = await setupAuthenticatedWorker();
+  const token = await makeToken();
+  const req = new Request('http://localhost/api/market/diagnostics', {
+    method: 'GET',
+    headers: { Authorization: `Bearer ${token}` }
+  });
+  const res = await worker.fetch(req, baseEnv);
+  assert.equal(res.status, 200);
+  assert.equal(res.headers.get('Cache-Control'), 'no-store');
+  const json = await res.json() as { success: boolean; data: { overallStatus: string; checks: unknown[] } };
+  assert.equal(json.success, true);
+  assert.equal(json.data.overallStatus, 'DEMO_MODE');
+  assert.ok(Array.isArray(json.data.checks) && json.data.checks.length > 0);
 });
 
 test('Cloudflare Worker serves GET /api/market/upstox/status safely as read-only for authorized owner', async () => {

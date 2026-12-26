@@ -8,7 +8,9 @@ import { MOCK_STOCKS, MOCK_INDICES } from '../data/mockMarketData.ts';
 import {
   TRACKED_UNIVERSE_METADATA,
   TRACKED_UNIVERSE_BY_SYMBOL,
-  TRACKED_INDEX_METADATA
+  TRACKED_INDEX_METADATA,
+  LEGACY_SYMBOL_ALIASES,
+  resolveCanonicalSymbol
 } from '../data/trackedUniverse.ts';
 import { deriveStockAnalyticsFromCandles } from '../utils/calculations.ts';
 import {
@@ -235,13 +237,57 @@ export interface ProviderStatus {
   trackedUniverseCount?: number;
 }
 
+export type UpstoxErrorCode =
+  | 'HTTP_401'
+  | 'HTTP_403'
+  | 'HTTP_429'
+  | 'INVALID_INSTRUMENT'
+  | 'EMPTY_RESPONSE'
+  | 'NETWORK_ERROR'
+  | 'VALIDATION_ERROR'
+  | 'UPSTREAM_ERROR';
+
+export interface FeedDiagnosticCheck {
+  id: string;
+  label: string;
+  status: 'PASS' | 'WARN' | 'FAIL';
+  latencyMs: number;
+  code?: UpstoxErrorCode | 'DEMO_MODE';
+  detail: string;
+  count?: number;
+}
+
+export interface FeedDiagnosticsReport {
+  overallStatus: 'HEALTHY' | 'DEGRADED' | 'FAILED' | 'DEMO_MODE';
+  providerId: string;
+  providerName: string;
+  marketSessionState: 'OPEN' | 'PRE_OPEN' | 'CLOSED' | 'WEEKEND';
+  checkedAtIST: string;
+  totalLatencyMs: number;
+  lastMarketTimestampIST: string | null;
+  lastMarketTimestampISO: string | null;
+  candlesCachedCount: number;
+  trackedUniverseCount: number;
+  availableInstruments: string[];
+  unavailableInstruments: Array<{ symbol: string; instrumentKey: string; reason: string }>;
+  checks: FeedDiagnosticCheck[];
+}
+
 /**
  * Canonical Upstox Instrument Key mapping for NSE Equities and Benchmarks.
- * Upstox API v2 requires 'EXCHANGE|ISIN' format for equities and 'NSE_INDEX|IndexName' for indices.
+ * Upstox APIs require 'EXCHANGE|ISIN' format for equities and 'NSE_INDEX|IndexName' for indices.
+ * Includes legacy aliases (e.g. TATAMOTORS -> TMPV) for backwards compatibility with saved watchlists/journal entries.
  */
 export const NSE_INSTRUMENT_MAP: Record<string, string> = {
   ...Object.fromEntries(TRACKED_UNIVERSE_METADATA.map(m => [m.symbol, m.instrumentKey])),
-  MM: 'NSE_EQ|INE101A01026',
+  ...Object.fromEntries(
+    Object.entries(LEGACY_SYMBOL_ALIASES)
+      .map(([alias, canonical]) => {
+        const meta = TRACKED_UNIVERSE_BY_SYMBOL[canonical];
+        return meta ? [alias, meta.instrumentKey] : null;
+      })
+      .filter((entry): entry is [string, string] => entry !== null)
+  ),
   NIFTY: 'NSE_INDEX|Nifty 50',
   BANKNIFTY: 'NSE_INDEX|Nifty Bank',
   VIX: 'NSE_INDEX|India VIX',
@@ -249,11 +295,12 @@ export const NSE_INSTRUMENT_MAP: Record<string, string> = {
 };
 
 export function getUpstoxInstrumentKey(symbol: string): string {
-  const clean = symbol.toUpperCase().trim();
+  const clean = (symbol || '').toUpperCase().trim();
   if (clean.startsWith('NSE_EQ|') || clean.startsWith('NSE_INDEX|')) {
     return clean;
   }
-  return NSE_INSTRUMENT_MAP[clean] || `NSE_EQ|${clean}`;
+  const canonical = resolveCanonicalSymbol(clean);
+  return NSE_INSTRUMENT_MAP[canonical] || NSE_INSTRUMENT_MAP[clean] || `NSE_EQ|${canonical}`;
 }
 
 export interface GetQuotesOptions {
@@ -271,6 +318,7 @@ export interface IMarketDataProvider {
   getQuotes(symbols: string[], options?: GetQuotesOptions): Promise<StockQuote[]>;
   getCandles(symbol: string, timeframe: TimeFrame, count?: number): Promise<OHLCVCandle[]>;
   getIndices(): Promise<MarketIndexSummary[]>;
+  runDiagnostics(): Promise<FeedDiagnosticsReport>;
 }
 
 /**
@@ -299,14 +347,70 @@ async function mapWithConcurrency<T, R>(
 function getCachedDailyCandlesCount(): number {
   let count = 0;
   for (const meta of TRACKED_UNIVERSE_METADATA) {
-    const cached = globalMarketCache.peek<OHLCVCandle[]>(`upstox_daily_candles_${meta.symbol}`);
+    const cached = globalMarketCache.peek<OHLCVCandle[]>(`upstox_v3_daily_candles_${meta.symbol}`);
     if (cached && cached.length > 0) count++;
   }
   return count;
 }
 
+/**
+ * Indexes an Upstox market-quote response map by response key, normalized pipe/colon key,
+ * and returned item.instrument_token so quotes match reliably regardless of Upstox key format.
+ */
+function buildQuoteLookupIndex(quotesData: Record<string, any>): Map<string, any> {
+  const index = new Map<string, any>();
+  for (const [key, item] of Object.entries(quotesData || {})) {
+    if (!item || typeof item !== 'object') continue;
+    const upperKey = key.toUpperCase();
+    index.set(upperKey, item);
+    index.set(upperKey.replace('|', ':'), item);
+    index.set(upperKey.replace(':', '|'), item);
+    if (typeof item.instrument_token === 'string' && item.instrument_token.trim() !== '') {
+      const tok = item.instrument_token.toUpperCase().trim();
+      index.set(tok, item);
+      index.set(tok.replace('|', ':'), item);
+      index.set(tok.replace(':', '|'), item);
+    }
+  }
+  return index;
+}
+
+function lookupQuoteItem(index: Map<string, any>, symbol: string): any {
+  const canonical = resolveCanonicalSymbol(symbol);
+  const instrumentKey = getUpstoxInstrumentKey(canonical).toUpperCase();
+  const candidates = [
+    instrumentKey,
+    instrumentKey.replace('|', ':'),
+    `NSE_EQ:${canonical}`,
+    `NSE_EQ|${canonical}`,
+    `NSE_EQ:${symbol.toUpperCase().trim()}`,
+    `NSE_EQ|${symbol.toUpperCase().trim()}`
+  ];
+  for (const key of candidates) {
+    const found = index.get(key);
+    if (found) return found;
+  }
+  return undefined;
+}
+
+function redactSecret(text: string, secret?: string): string {
+  if (!secret || secret.trim().length < 4) return text;
+  return text.split(secret.trim()).join('[REDACTED]');
+}
+
+function classifyUpstoxStatusCode(status: number, details: string): UpstoxErrorCode {
+  if (status === 401) return 'HTTP_401';
+  if (status === 403) return 'HTTP_403';
+  if (status === 429) return 'HTTP_429';
+  if (status === 400 && /invalid.*instrument|not found|udapi/i.test(details)) {
+    return 'INVALID_INSTRUMENT';
+  }
+  return 'UPSTREAM_ERROR';
+}
+
 function buildUnavailableQuote(symbol: string, reason: string, serverCheckedAt: string): StockQuote {
-  const meta = TRACKED_UNIVERSE_BY_SYMBOL[symbol];
+  const canonical = resolveCanonicalSymbol(symbol);
+  const meta = TRACKED_UNIVERSE_BY_SYMBOL[canonical];
   return {
     symbol,
     companyName: meta?.companyName || symbol,
@@ -414,7 +518,11 @@ function parseUpstoxCandleRow(
 }
 
 /**
- * Computes date range in Asia/Kolkata calendar dates with sufficient weekend/holiday buffer.
+ * Computes date range in Asia/Kolkata calendar dates adhering strictly to Upstox API v3 limits:
+ * - minutes (1..15): max 1 month (clamped to 28 calendar days)
+ * - hours (1..5): max 1 quarter (clamped to 85 calendar days)
+ * - days (1): max 1 decade (sufficient buffer for requested bars across weekends/holidays)
+ * - weeks (1): unlimited
  */
 function buildISTDateRange(timeframe: TimeFrame, count: number, now: Date = new Date()): {
   toDate: string;
@@ -423,12 +531,18 @@ function buildISTDateRange(timeframe: TimeFrame, count: number, now: Date = new 
   const safeCount = Math.max(5, Math.min(365, count));
   let calendarDaysBack = 90;
   if (timeframe === '1D') {
-    calendarDaysBack = Math.max(90, Math.ceil(safeCount * 1.65) + 14);
+    calendarDaysBack = Math.max(120, Math.ceil(safeCount * 1.65) + 21);
   } else if (timeframe === '1W') {
-    calendarDaysBack = Math.max(180, safeCount * 7 + 28);
+    calendarDaysBack = Math.max(240, safeCount * 7 + 35);
+  } else if (timeframe === '15M') {
+    // Upstox v3 limits 15-minute historical lookups to 1 month
+    calendarDaysBack = Math.min(28, Math.max(10, Math.ceil(safeCount / 18) + 6));
+  } else if (timeframe === '1H') {
+    // Upstox v3 limits hourly historical lookups to 1 quarter
+    calendarDaysBack = Math.min(85, Math.max(21, Math.ceil(safeCount / 5) + 10));
   } else {
-    // Intraday lookback bounded for Upstox v2 minute endpoints
-    calendarDaysBack = Math.min(30, Math.max(7, Math.ceil(safeCount / 10) + 5));
+    // 4H aggregates 1-hour bars strictly per IST day (2 bars/day); use generous quarterly window
+    calendarDaysBack = Math.min(85, Math.max(45, Math.ceil(safeCount / 1.5) + 14));
   }
 
   const toDate = formatISTDateISO(now);
@@ -532,6 +646,34 @@ export class DemonstrationMarketProvider implements IMarketDataProvider {
       dataSource: 'Synthetic Demonstration Provider'
     }));
   }
+
+  async runDiagnostics(): Promise<FeedDiagnosticsReport> {
+    const session = getMarketSessionInfo();
+    return {
+      overallStatus: 'DEMO_MODE',
+      providerId: this.providerId,
+      providerName: this.providerName,
+      marketSessionState: session.sessionState,
+      checkedAtIST: formatISTTimestamp(Date.now()),
+      totalLatencyMs: 0,
+      lastMarketTimestampIST: null,
+      lastMarketTimestampISO: null,
+      candlesCachedCount: 0,
+      trackedUniverseCount: MOCK_STOCKS.length,
+      availableInstruments: MOCK_STOCKS.map(s => s.symbol),
+      unavailableInstruments: [],
+      checks: [
+        {
+          id: 'token_config',
+          label: 'Upstox Credentials',
+          status: 'WARN',
+          latencyMs: 0,
+          code: 'DEMO_MODE',
+          detail: 'UPSTOX_ACCESS_TOKEN is not configured; running isolated Synthetic Demonstration Mode.'
+        }
+      ]
+    };
+  }
 }
 
 /**
@@ -632,48 +774,69 @@ export class UpstoxMarketProvider implements IMarketDataProvider {
     };
   }
 
-  private async fetchJsonWithHandling(url: string): Promise<{ ok: true; json: any } | { ok: false; status: number; error: string }> {
-    const res = await fetch(url, {
-      headers: {
-        'Accept': 'application/json',
-        'Authorization': `Bearer ${this.accessToken}`
+  private async fetchJsonWithHandling(url: string): Promise<
+    | { ok: true; json: any; latencyMs: number }
+    | { ok: false; status: number; code: UpstoxErrorCode; error: string; latencyMs: number }
+  > {
+    const startedAt = Date.now();
+    try {
+      const res = await fetch(url, {
+        headers: {
+          'Accept': 'application/json',
+          'Authorization': `Bearer ${this.accessToken}`
+        }
+      });
+      const latencyMs = Math.max(0, Date.now() - startedAt);
+
+      if (res.status === 401) {
+        const error = 'HTTP 401: Invalid or expired Upstox access token';
+        lastUpstreamError = error;
+        return { ok: false, status: 401, code: 'HTTP_401', error, latencyMs };
       }
-    });
 
-    if (res.status === 401) {
-      const error = 'HTTP 401: Invalid or expired Upstox access token';
-      lastUpstreamError = error;
-      return { ok: false, status: 401, error };
-    }
-
-    if (res.status === 429) {
-      const error = 'HTTP 429: Upstox API rate limit reached';
-      lastUpstreamError = error;
-      return { ok: false, status: 429, error };
-    }
-
-    if (!res.ok) {
-      let details = '';
-      try {
-        const errBody = await res.json();
-        details = errBody.message || (errBody.errors && JSON.stringify(errBody.errors)) || '';
-      } catch {
-        details = res.statusText;
+      if (res.status === 403) {
+        const error = 'HTTP 403: Upstox API access forbidden (check token permissions or API plan)';
+        lastUpstreamError = error;
+        return { ok: false, status: 403, code: 'HTTP_403', error, latencyMs };
       }
-      const error = `Upstox API returned status ${res.status}: ${details || res.statusText}`;
-      return { ok: false, status: res.status, error };
-    }
 
-    const json = await res.json();
-    return { ok: true, json };
+      if (res.status === 429) {
+        const error = 'HTTP 429: Upstox API rate limit reached';
+        lastUpstreamError = error;
+        return { ok: false, status: 429, code: 'HTTP_429', error, latencyMs };
+      }
+
+      if (!res.ok) {
+        let details = '';
+        try {
+          const errBody = await res.json();
+          details = errBody.message || (errBody.errors && JSON.stringify(errBody.errors)) || '';
+        } catch {
+          details = res.statusText;
+        }
+        const safeDetails = redactSecret(details || res.statusText, this.accessToken);
+        const code = classifyUpstoxStatusCode(res.status, safeDetails);
+        const error = `Upstox API returned status ${res.status}: ${safeDetails}`;
+        return { ok: false, status: res.status, code, error, latencyMs };
+      }
+
+      const json = await res.json();
+      return { ok: true, json, latencyMs };
+    } catch (err) {
+      const latencyMs = Math.max(0, Date.now() - startedAt);
+      const raw = err instanceof Error ? err.message : 'Network error contacting Upstox API';
+      const safeMsg = redactSecret(raw, this.accessToken);
+      return { ok: false, status: 0, code: 'NETWORK_ERROR', error: safeMsg, latencyMs };
+    }
   }
 
   /**
-   * Fetches and caches genuine Upstox daily OHLCV candles for a single symbol.
+   * Fetches and caches genuine Upstox API v3 daily OHLCV candles for a single symbol.
    * Returns empty array if unavailable (never substitutes synthetic demo candles).
    */
   private async fetchDailyCandlesForSymbol(symbol: string, count = 80): Promise<OHLCVCandle[]> {
-    const cacheKey = `upstox_daily_candles_${symbol}`;
+    const canonical = resolveCanonicalSymbol(symbol);
+    const cacheKey = `upstox_v3_daily_candles_${canonical}`;
     const cached = globalMarketCache.get<OHLCVCandle[]>(cacheKey);
     if (cached && cached.length > 0) {
       return cached.slice(-count);
@@ -682,14 +845,15 @@ export class UpstoxMarketProvider implements IMarketDataProvider {
     const session = getMarketSessionInfo();
     const ttlSeconds = session.isOpen ? 1800 : 21600; // 30m during session, 6h when closed
 
-    const instrumentKey = getUpstoxInstrumentKey(symbol);
-    const { toDate, fromDate } = buildISTDateRange('1D', count);
-    const url = `https://api.upstox.com/v2/historical-candle/${encodeURIComponent(instrumentKey)}/day/${toDate}/${fromDate}`;
+    const instrumentKey = getUpstoxInstrumentKey(canonical);
+    const fetchCount = Math.max(count, 80);
+    const { toDate, fromDate } = buildISTDateRange('1D', fetchCount);
+    const url = `https://api.upstox.com/v3/historical-candle/${encodeURIComponent(instrumentKey)}/days/1/${toDate}/${fromDate}`;
 
     try {
       const resp = await this.fetchJsonWithHandling(url);
       if (!resp.ok) {
-        if (resp.status === 401 || resp.status === 429) {
+        if (resp.status === 401 || resp.status === 403 || resp.status === 429) {
           throw new Error(resp.error);
         }
         return [];
@@ -699,7 +863,7 @@ export class UpstoxMarketProvider implements IMarketDataProvider {
       const parsed = rawCandles
         .map(row => parseUpstoxCandleRow(row, false))
         .filter((c): c is OHLCVCandle => c !== null)
-        .reverse();
+        .sort((a, b) => a.timeUnix - b.timeUnix);
 
       const validation = validateMarketCandles(parsed);
       if (validation.sanitized.length > 0) {
@@ -708,7 +872,8 @@ export class UpstoxMarketProvider implements IMarketDataProvider {
       }
       return [];
     } catch (err) {
-      console.warn(`Upstox daily candle fetch failed for ${symbol}:`, err instanceof Error ? err.message : String(err));
+      const msg = err instanceof Error ? redactSecret(err.message, this.accessToken) : String(err);
+      console.warn(`Upstox v3 daily candle fetch failed for ${canonical}:`, msg);
       return [];
     }
   }
@@ -777,7 +942,10 @@ export class UpstoxMarketProvider implements IMarketDataProvider {
       const offset = Math.max(0, options.batchOffset ?? 0);
       const limit = Math.max(1, Math.min(12, options.batchLimit ?? 8));
       const slice = targetSymbols.slice(offset, offset + limit);
-      const uncachedSlice = slice.filter(sym => !globalMarketCache.peek(`upstox_daily_candles_${sym}`));
+      const uncachedSlice = slice.filter(sym => {
+        const canonical = resolveCanonicalSymbol(sym);
+        return !globalMarketCache.peek(`upstox_v3_daily_candles_${canonical}`);
+      });
 
       if (uncachedSlice.length > 0) {
         await mapWithConcurrency(uncachedSlice, 4, async sym => {
@@ -787,14 +955,14 @@ export class UpstoxMarketProvider implements IMarketDataProvider {
     }
 
     const quotesData: Record<string, any> = rawDataObj || {};
+    const quoteIndex = buildQuoteLookupIndex(quotesData);
     let newestUpstreamMs: number | null = null;
     const results: StockQuote[] = [];
 
-    for (const symbol of targetSymbols) {
+    for (const rawSymbol of targetSymbols) {
+      const symbol = resolveCanonicalSymbol(rawSymbol);
       const meta = TRACKED_UNIVERSE_BY_SYMBOL[symbol];
-      const isinKey = getUpstoxInstrumentKey(symbol).replace('|', ':');
-      const symKey = `NSE_EQ:${symbol}`;
-      const item = quotesData[isinKey] || quotesData[symKey];
+      const item = lookupQuoteItem(quoteIndex, rawSymbol);
 
       if (!item || typeof item.last_price !== 'number' || !Number.isFinite(item.last_price) || item.last_price <= 0) {
         results.push(
@@ -838,7 +1006,7 @@ export class UpstoxMarketProvider implements IMarketDataProvider {
       }
 
       // Compute ALL analytical fields strictly from genuine cached historical candles
-      const cachedCandles = globalMarketCache.peek<OHLCVCandle[]>(`upstox_daily_candles_${symbol}`) || [];
+      const cachedCandles = globalMarketCache.peek<OHLCVCandle[]>(`upstox_v3_daily_candles_${symbol}`) || [];
       const analytics = deriveStockAnalyticsFromCandles({
         symbol,
         currentVolume: volume,
@@ -895,22 +1063,26 @@ export class UpstoxMarketProvider implements IMarketDataProvider {
       return demoProvider.getCandles(symbol, timeframe, count);
     }
 
-    const cleanSym = symbol.toUpperCase().trim();
+    const safeCount = Math.max(1, Math.min(365, Math.floor(count) || 60));
+    const canonical = resolveCanonicalSymbol(symbol);
     if (timeframe === '1D') {
-      return this.fetchDailyCandlesForSymbol(cleanSym, count);
+      return this.fetchDailyCandlesForSymbol(canonical, safeCount);
     }
 
-    const cacheKey = `upstox_candles_${cleanSym}_${timeframe}_${count}`;
+    const cacheKey = `upstox_v3_candles_${canonical}_${timeframe}`;
     const cached = globalMarketCache.get<OHLCVCandle[]>(cacheKey);
-    if (cached) return cached;
+    if (cached && cached.length > 0) {
+      // Always apply identical trailing slice on cache hits and fresh fetches
+      return cached.slice(-safeCount);
+    }
 
     const session = getMarketSessionInfo();
-    const instrumentKey = getUpstoxInstrumentKey(cleanSym);
+    const instrumentKey = getUpstoxInstrumentKey(canonical);
 
     try {
       if (timeframe === '1W') {
-        const { toDate, fromDate } = buildISTDateRange('1W', count);
-        const url = `https://api.upstox.com/v2/historical-candle/${encodeURIComponent(instrumentKey)}/week/${toDate}/${fromDate}`;
+        const { toDate, fromDate } = buildISTDateRange('1W', Math.max(safeCount, 80));
+        const url = `https://api.upstox.com/v3/historical-candle/${encodeURIComponent(instrumentKey)}/weeks/1/${toDate}/${fromDate}`;
         const resp = await this.fetchJsonWithHandling(url);
         if (!resp.ok) return [];
 
@@ -918,21 +1090,24 @@ export class UpstoxMarketProvider implements IMarketDataProvider {
         const parsed = raw
           .map(row => parseUpstoxCandleRow(row, false))
           .filter((c): c is OHLCVCandle => c !== null)
-          .reverse();
+          .sort((a, b) => a.timeUnix - b.timeUnix);
         const validation = validateMarketCandles(parsed);
         if (validation.sanitized.length > 0) {
           const ttl = session.isOpen ? 1800 : 21600;
           globalMarketCache.set(cacheKey, validation.sanitized, ttl);
-          return validation.sanitized.slice(-count);
+          return validation.sanitized.slice(-safeCount);
         }
         return [];
       }
 
-      // Sub-daily genuine intervals (15M, 1H, 4H) from Upstox v2 supported intervals ('1minute' / '30minute')
-      const baseInterval = timeframe === '15M' ? '1minute' : '30minute';
-      const { toDate, fromDate } = buildISTDateRange(timeframe, count);
-      const histUrl = `https://api.upstox.com/v2/historical-candle/${encodeURIComponent(instrumentKey)}/${baseInterval}/${toDate}/${fromDate}`;
-      const intradayUrl = `https://api.upstox.com/v2/historical-candle/intraday/${encodeURIComponent(instrumentKey)}/${baseInterval}`;
+      // Upstox API v3 native intraday endpoints:
+      // - 15M -> minutes/15 (max 1 month historical)
+      // - 1H  -> hours/1    (max 1 quarter historical)
+      // - 4H  -> hours/1 aggregated per IST trading day anchored to 09:15 IST (never crosses day boundaries)
+      const unitPath = timeframe === '15M' ? 'minutes/15' : 'hours/1';
+      const { toDate, fromDate } = buildISTDateRange(timeframe, Math.max(safeCount, 80));
+      const histUrl = `https://api.upstox.com/v3/historical-candle/${encodeURIComponent(instrumentKey)}/${unitPath}/${toDate}/${fromDate}`;
+      const intradayUrl = `https://api.upstox.com/v3/historical-candle/intraday/${encodeURIComponent(instrumentKey)}/${unitPath}`;
 
       const [histResp, intradayResp] = await Promise.all([
         this.fetchJsonWithHandling(histUrl),
@@ -940,7 +1115,11 @@ export class UpstoxMarketProvider implements IMarketDataProvider {
       ]);
 
       const combinedMap = new Map<number, OHLCVCandle>();
-      const ingest = (resp: { ok: true; json: any } | { ok: false; status: number; error: string }) => {
+      const ingest = (
+        resp:
+          | { ok: true; json: any; latencyMs: number }
+          | { ok: false; status: number; code: UpstoxErrorCode; error: string; latencyMs: number }
+      ) => {
         if (!resp.ok) return;
         const rows: [string, number, number, number, number, number][] = resp.json?.data?.candles || [];
         for (const row of rows) {
@@ -959,19 +1138,21 @@ export class UpstoxMarketProvider implements IMarketDataProvider {
         return [];
       }
 
-      const bucketMinutes: 15 | 60 | 240 = timeframe === '15M' ? 15 : timeframe === '1H' ? 60 : 240;
-      const aggregated = aggregateIntradayCandles(baseBars, bucketMinutes);
-      const validation = validateMarketCandles(aggregated);
+      const finalBars = timeframe === '4H'
+        ? aggregateIntradayCandles(baseBars, 240)
+        : baseBars;
+      const validation = validateMarketCandles(finalBars);
 
       if (validation.sanitized.length > 0) {
         const ttl = session.isOpen ? 300 : 3600;
         globalMarketCache.set(cacheKey, validation.sanitized, ttl);
-        return validation.sanitized.slice(-count);
+        return validation.sanitized.slice(-safeCount);
       }
 
       return [];
     } catch (err) {
-      console.warn(`Upstox candle fetch failed for ${cleanSym} (${timeframe}):`, err instanceof Error ? err.message : String(err));
+      const msg = err instanceof Error ? redactSecret(err.message, this.accessToken) : String(err);
+      console.warn(`Upstox v3 candle fetch failed for ${canonical} (${timeframe}):`, msg);
       return [];
     }
   }
@@ -1069,10 +1250,284 @@ export class UpstoxMarketProvider implements IMarketDataProvider {
       globalMarketCache.set(cacheKey, results, ttl);
       return results;
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Network error contacting Upstox API';
+      const msg = err instanceof Error ? redactSecret(err.message, this.accessToken) : 'Network error contacting Upstox API';
       lastUpstreamError = msg;
       return TRACKED_INDEX_METADATA.map(meta => buildUnavailableIndex(meta, msg, serverCheckedAt));
     }
+  }
+
+  /**
+   * Executes genuine server-side Upstox API checks (6 subrequests total — Cloudflare Free safe).
+   * Never exposes tokens, Authorization headers, or raw secret values.
+   */
+  async runDiagnostics(): Promise<FeedDiagnosticsReport> {
+    const overallStart = Date.now();
+    const session = getMarketSessionInfo();
+    const checks: FeedDiagnosticCheck[] = [];
+    const availableInstruments: string[] = [];
+    const unavailableInstruments: Array<{ symbol: string; instrumentKey: string; reason: string }> = [];
+    let newestUpstreamMs: number | null = lastUpstreamTickMs;
+
+    if (!this.isConfigured) {
+      return {
+        overallStatus: 'DEMO_MODE',
+        providerId: this.providerId,
+        providerName: this.providerName,
+        marketSessionState: session.sessionState,
+        checkedAtIST: formatISTTimestamp(Date.now()),
+        totalLatencyMs: 0,
+        lastMarketTimestampIST: null,
+        lastMarketTimestampISO: null,
+        candlesCachedCount: 0,
+        trackedUniverseCount: TRACKED_UNIVERSE_METADATA.length,
+        availableInstruments: [],
+        unavailableInstruments: [],
+        checks: [
+          {
+            id: 'token_config',
+            label: 'Upstox Credentials',
+            status: 'WARN',
+            latencyMs: 0,
+            code: 'DEMO_MODE',
+            detail: 'UPSTOX_ACCESS_TOKEN is not configured.'
+          }
+        ]
+      };
+    }
+
+    checks.push({
+      id: 'token_config',
+      label: 'Upstox Credentials',
+      status: 'PASS',
+      latencyMs: 0,
+      detail: 'Server-side Upstox token is configured (value redacted).'
+    });
+
+    // 1. RELIANCE quote check
+    const relianceKey = getUpstoxInstrumentKey('RELIANCE');
+    const relQuoteResp = await this.fetchJsonWithHandling(
+      `https://api.upstox.com/v2/market-quote/quotes?instrument_key=${encodeURIComponent(relianceKey)}`
+    );
+    if (!relQuoteResp.ok) {
+      checks.push({
+        id: 'quote_reliance',
+        label: 'RELIANCE Quote (v2)',
+        status: 'FAIL',
+        latencyMs: relQuoteResp.latencyMs,
+        code: relQuoteResp.code,
+        detail: relQuoteResp.error
+      });
+    } else {
+      const idx = buildQuoteLookupIndex(relQuoteResp.json?.data || {});
+      const item = lookupQuoteItem(idx, 'RELIANCE');
+      if (item && typeof item.last_price === 'number' && Number.isFinite(item.last_price) && item.last_price > 0) {
+        const tsMs = parseUpstreamTimestampMs(item.last_trade_time) ?? parseUpstreamTimestampMs(item.timestamp);
+        if (tsMs && (newestUpstreamMs === null || tsMs > newestUpstreamMs)) newestUpstreamMs = tsMs;
+        checks.push({
+          id: 'quote_reliance',
+          label: 'RELIANCE Quote (v2)',
+          status: 'PASS',
+          latencyMs: relQuoteResp.latencyMs,
+          detail: `LTP Rs. ${item.last_price.toFixed(2)}${tsMs ? ` • ${formatISTTimestamp(tsMs)}` : ''}`,
+          count: 1
+        });
+      } else {
+        checks.push({
+          id: 'quote_reliance',
+          label: 'RELIANCE Quote (v2)',
+          status: 'FAIL',
+          latencyMs: relQuoteResp.latencyMs,
+          code: 'EMPTY_RESPONSE',
+          detail: 'HTTP 200 received, but RELIANCE quote payload is missing or invalid.'
+        });
+      }
+    }
+
+    // 2. Indices snapshot check
+    const encodedIdxKeys = TRACKED_INDEX_METADATA.map(i => encodeURIComponent(i.instrumentKey)).join(',');
+    const idxResp = await this.fetchJsonWithHandling(
+      `https://api.upstox.com/v2/market-quote/quotes?instrument_key=${encodedIdxKeys}`
+    );
+    if (!idxResp.ok) {
+      checks.push({
+        id: 'indices_snapshot',
+        label: 'Benchmark Indices (v2)',
+        status: 'FAIL',
+        latencyMs: idxResp.latencyMs,
+        code: idxResp.code,
+        detail: idxResp.error
+      });
+    } else {
+      const dataObj = idxResp.json?.data || {};
+      let found = 0;
+      for (const meta of TRACKED_INDEX_METADATA) {
+        const colonKey = meta.instrumentKey.replace('|', ':');
+        const item =
+          dataObj[colonKey] ||
+          Object.entries(dataObj).find(([k]) => k.toLowerCase() === colonKey.toLowerCase())?.[1];
+        if (item && typeof item.last_price === 'number' && Number.isFinite(item.last_price) && item.last_price > 0) {
+          found++;
+          const tsMs = parseUpstreamTimestampMs(item.last_trade_time) ?? parseUpstreamTimestampMs(item.timestamp);
+          if (tsMs && (newestUpstreamMs === null || tsMs > newestUpstreamMs)) newestUpstreamMs = tsMs;
+        }
+      }
+      checks.push({
+        id: 'indices_snapshot',
+        label: 'Benchmark Indices (v2)',
+        status: found === TRACKED_INDEX_METADATA.length ? 'PASS' : found > 0 ? 'WARN' : 'FAIL',
+        latencyMs: idxResp.latencyMs,
+        code: found === 0 ? 'EMPTY_RESPONSE' : undefined,
+        detail: `${found}/${TRACKED_INDEX_METADATA.length} NSE indices returned valid prices.`,
+        count: found
+      });
+    }
+
+    // 3. RELIANCE 1D historical candle check (Upstox v3)
+    const range1D = buildISTDateRange('1D', 80);
+    const d1Resp = await this.fetchJsonWithHandling(
+      `https://api.upstox.com/v3/historical-candle/${encodeURIComponent(relianceKey)}/days/1/${range1D.toDate}/${range1D.fromDate}`
+    );
+    if (!d1Resp.ok) {
+      checks.push({
+        id: 'candle_1d_reliance',
+        label: 'RELIANCE 1D Candles (v3)',
+        status: 'FAIL',
+        latencyMs: d1Resp.latencyMs,
+        code: d1Resp.code,
+        detail: d1Resp.error
+      });
+    } else {
+      const raw: [string, number, number, number, number, number][] = d1Resp.json?.data?.candles || [];
+      const parsed = raw.map(r => parseUpstoxCandleRow(r, false)).filter((c): c is OHLCVCandle => c !== null).sort((a, b) => a.timeUnix - b.timeUnix);
+      const val = validateMarketCandles(parsed);
+      checks.push({
+        id: 'candle_1d_reliance',
+        label: 'RELIANCE 1D Candles (v3)',
+        status: val.sanitized.length > 0 ? (val.isValid ? 'PASS' : 'WARN') : 'FAIL',
+        latencyMs: d1Resp.latencyMs,
+        code: val.sanitized.length === 0 ? 'EMPTY_RESPONSE' : !val.isValid ? 'VALIDATION_ERROR' : undefined,
+        detail: val.sanitized.length > 0
+          ? `${val.sanitized.length} valid daily bars (latest: ${val.sanitized[val.sanitized.length - 1].timestamp})${val.errors.length > 0 ? ` • ${val.errors.length} skipped` : ''}`
+          : 'No valid daily candles returned by Upstox v3.',
+        count: val.sanitized.length
+      });
+    }
+
+    // 4. RELIANCE 15M intraday + historical candle check (Upstox v3)
+    const range15M = buildISTDateRange('15M', 80);
+    const [m15Hist, m15Intra] = await Promise.all([
+      this.fetchJsonWithHandling(
+        `https://api.upstox.com/v3/historical-candle/${encodeURIComponent(relianceKey)}/minutes/15/${range15M.toDate}/${range15M.fromDate}`
+      ),
+      this.fetchJsonWithHandling(
+        `https://api.upstox.com/v3/historical-candle/intraday/${encodeURIComponent(relianceKey)}/minutes/15`
+      )
+    ]);
+    const m15Latency = Math.max(m15Hist.latencyMs, m15Intra.latencyMs);
+    if (!m15Hist.ok && !m15Intra.ok) {
+      checks.push({
+        id: 'candle_15m_reliance',
+        label: 'RELIANCE 15M Candles (v3)',
+        status: 'FAIL',
+        latencyMs: m15Latency,
+        code: m15Hist.code,
+        detail: `${m15Hist.error}`
+      });
+    } else {
+      const merged = new Map<number, OHLCVCandle>();
+      for (const r of [m15Hist, m15Intra]) {
+        if (!r.ok) continue;
+        const rows: [string, number, number, number, number, number][] = r.json?.data?.candles || [];
+        for (const row of rows) {
+          const p = parseUpstoxCandleRow(row, true);
+          if (p) merged.set(p.timeUnix, p);
+        }
+      }
+      const val = validateMarketCandles(Array.from(merged.values()).sort((a, b) => a.timeUnix - b.timeUnix));
+      checks.push({
+        id: 'candle_15m_reliance',
+        label: 'RELIANCE 15M Candles (v3)',
+        status: val.sanitized.length > 0 ? (val.isValid ? 'PASS' : 'WARN') : 'FAIL',
+        latencyMs: m15Latency,
+        code: val.sanitized.length === 0 ? 'EMPTY_RESPONSE' : !val.isValid ? 'VALIDATION_ERROR' : undefined,
+        detail: val.sanitized.length > 0
+          ? `${val.sanitized.length} valid 15M bars (latest: ${val.sanitized[val.sanitized.length - 1].timestamp} IST)`
+          : 'No valid 15M intraday/historical candles returned by Upstox v3.',
+        count: val.sanitized.length
+      });
+    }
+
+    // 5. Universe mapping check (1 batched quote call for all 24 tracked symbols)
+    const allKeysEncoded = TRACKED_UNIVERSE_METADATA.map(m => encodeURIComponent(m.instrumentKey)).join(',');
+    const uniResp = await this.fetchJsonWithHandling(
+      `https://api.upstox.com/v2/market-quote/quotes?instrument_key=${allKeysEncoded}`
+    );
+    if (!uniResp.ok) {
+      checks.push({
+        id: 'universe_mappings',
+        label: '24-Equity Instrument Mappings',
+        status: 'FAIL',
+        latencyMs: uniResp.latencyMs,
+        code: uniResp.code,
+        detail: uniResp.error
+      });
+    } else {
+      const idx = buildQuoteLookupIndex(uniResp.json?.data || {});
+      for (const meta of TRACKED_UNIVERSE_METADATA) {
+        const item = lookupQuoteItem(idx, meta.symbol);
+        if (item && typeof item.last_price === 'number' && Number.isFinite(item.last_price) && item.last_price > 0) {
+          availableInstruments.push(meta.symbol);
+          const tsMs = parseUpstreamTimestampMs(item.last_trade_time) ?? parseUpstreamTimestampMs(item.timestamp);
+          if (tsMs && (newestUpstreamMs === null || tsMs > newestUpstreamMs)) newestUpstreamMs = tsMs;
+        } else {
+          unavailableInstruments.push({
+            symbol: meta.symbol,
+            instrumentKey: meta.instrumentKey,
+            reason: 'Missing or invalid quote in Upstox response (verify ISIN / trading status)'
+          });
+        }
+      }
+      checks.push({
+        id: 'universe_mappings',
+        label: '24-Equity Instrument Mappings',
+        status: unavailableInstruments.length === 0 ? 'PASS' : availableInstruments.length > 0 ? 'WARN' : 'FAIL',
+        latencyMs: uniResp.latencyMs,
+        code: availableInstruments.length === 0 ? 'INVALID_INSTRUMENT' : undefined,
+        detail: unavailableInstruments.length === 0
+          ? `All ${availableInstruments.length}/${TRACKED_UNIVERSE_METADATA.length} NSE instruments returned valid quotes.`
+          : `${availableInstruments.length}/${TRACKED_UNIVERSE_METADATA.length} quoted • Unavailable: ${unavailableInstruments.map(u => u.symbol).join(', ')}`,
+        count: availableInstruments.length
+      });
+    }
+
+    if (newestUpstreamMs !== null) {
+      lastUpstreamTickMs = newestUpstreamMs;
+    }
+    lastServerCheckMs = Date.now();
+
+    const hasFail = checks.some(c => c.status === 'FAIL');
+    const hasWarn = checks.some(c => c.status === 'WARN');
+    const overallStatus: FeedDiagnosticsReport['overallStatus'] = hasFail
+      ? 'FAILED'
+      : hasWarn
+      ? 'DEGRADED'
+      : 'HEALTHY';
+
+    return {
+      overallStatus,
+      providerId: this.providerId,
+      providerName: this.providerName,
+      marketSessionState: session.sessionState,
+      checkedAtIST: formatISTTimestamp(Date.now()),
+      totalLatencyMs: Math.max(0, Date.now() - overallStart),
+      lastMarketTimestampIST: newestUpstreamMs ? formatISTTimestamp(newestUpstreamMs) : null,
+      lastMarketTimestampISO: newestUpstreamMs ? new Date(newestUpstreamMs).toISOString() : null,
+      candlesCachedCount: getCachedDailyCandlesCount(),
+      trackedUniverseCount: TRACKED_UNIVERSE_METADATA.length,
+      availableInstruments,
+      unavailableInstruments,
+      checks
+    };
   }
 }
 
@@ -1202,6 +1657,13 @@ export async function verifyUpstoxToken(token: string): Promise<{
       };
     }
 
+    if (res.status === 403) {
+      return {
+        success: false,
+        message: 'Upstox verification failed (HTTP 403 Forbidden): Access denied by Upstox API.'
+      };
+    }
+
     if (res.status === 429) {
       return {
         success: false,
@@ -1217,8 +1679,8 @@ export async function verifyUpstoxToken(token: string): Promise<{
     }
 
     const json = await res.json();
-    const dataObj = json.data || {};
-    const item = dataObj['NSE_EQ:INE002A01018'] || dataObj['NSE_EQ:RELIANCE'];
+    const quoteIdx = buildQuoteLookupIndex(json.data || {});
+    const item = lookupQuoteItem(quoteIdx, 'RELIANCE');
 
     if (!item || typeof item.last_price !== 'number') {
       return {

@@ -203,6 +203,39 @@ export async function fetchMarketIndices(): Promise<MarketIndexSummary[]> {
   return json.data;
 }
 
+export interface FeedDiagnosticClientCheck {
+  id: string;
+  label: string;
+  status: 'PASS' | 'WARN' | 'FAIL';
+  latencyMs: number;
+  code?: string;
+  detail: string;
+  count?: number;
+}
+
+export interface FeedDiagnosticsClientReport {
+  overallStatus: 'HEALTHY' | 'DEGRADED' | 'FAILED' | 'DEMO_MODE';
+  providerId: string;
+  providerName: string;
+  marketSessionState: 'OPEN' | 'PRE_OPEN' | 'CLOSED' | 'WEEKEND';
+  checkedAtIST: string;
+  totalLatencyMs: number;
+  lastMarketTimestampIST: string | null;
+  lastMarketTimestampISO: string | null;
+  candlesCachedCount: number;
+  trackedUniverseCount: number;
+  availableInstruments: string[];
+  unavailableInstruments: Array<{ symbol: string; instrumentKey: string; reason: string }>;
+  checks: FeedDiagnosticClientCheck[];
+}
+
+export async function fetchFeedDiagnostics(): Promise<FeedDiagnosticsClientReport> {
+  const res = await authenticatedFetch('/api/market/diagnostics');
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  const json = await res.json();
+  return json.data;
+}
+
 export interface UpstoxClientSessionStatus {
   isConnected: boolean;
   source: 'memory_session' | 'env_variable' | 'none';

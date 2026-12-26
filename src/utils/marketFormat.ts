@@ -3,8 +3,10 @@ import type {
   MarketIndexSummary,
   OHLCVCandle,
   SectorSummary,
-  StockQuote
+  StockQuote,
+  TimeFrame
 } from '../types/market.ts';
+import { resolveCanonicalSymbol } from '../data/trackedUniverse.ts';
 
 export type MarketFeedState =
   | 'CONNECTED_UPSTOX'
@@ -526,8 +528,342 @@ export function resolveCollectionFeedState(params: {
 }
 
 /**
- * Aggregates genuine lower-timeframe intraday OHLCV candles (e.g. 1minute or 30minute)
- * into higher intraday buckets (15M, 1H, 4H) anchored to IST trading session boundaries.
+ * Returns true for sub-daily timeframes where Lightweight Charts requires numeric Unix epoch seconds.
+ */
+export function isIntradayTimeframe(timeframe: TimeFrame): boolean {
+  return timeframe === '15M' || timeframe === '1H' || timeframe === '4H';
+}
+
+const istShortDateFormatter = new Intl.DateTimeFormat('en-IN', {
+  timeZone: IST_TIMEZONE,
+  day: '2-digit',
+  month: 'short'
+});
+
+const istTimeHMFormatter = new Intl.DateTimeFormat('en-IN', {
+  timeZone: IST_TIMEZONE,
+  hour: '2-digit',
+  minute: '2-digit',
+  hour12: false
+});
+
+const istDateTimeShortFormatter = new Intl.DateTimeFormat('en-IN', {
+  timeZone: IST_TIMEZONE,
+  day: '2-digit',
+  month: 'short',
+  hour: '2-digit',
+  minute: '2-digit',
+  hour12: false
+});
+
+/**
+ * Formats a Lightweight Charts time value strictly in Asia/Kolkata without shifting Unix epoch seconds.
+ */
+export function formatISTChartCrosshairTime(time: string | number, timeframe: TimeFrame): string {
+  if (typeof time === 'string') {
+    return time;
+  }
+  if (!Number.isFinite(time) || time <= 0) return '';
+  const date = new Date(time * 1000);
+  if (Number.isNaN(date.getTime())) return '';
+  if (isIntradayTimeframe(timeframe)) {
+    return `${istDateTimeShortFormatter.format(date)} IST`;
+  }
+  return formatISTDateISO(date);
+}
+
+/**
+ * Formats a Lightweight Charts timeScale tick mark strictly in Asia/Kolkata.
+ */
+export function formatISTChartTickMark(time: string | number, timeframe: TimeFrame): string {
+  if (typeof time === 'string') {
+    return time;
+  }
+  if (!Number.isFinite(time) || time <= 0) return '';
+  const date = new Date(time * 1000);
+  if (Number.isNaN(date.getTime())) return '';
+  if (isIntradayTimeframe(timeframe)) {
+    const hm = istTimeHMFormatter.format(date);
+    // Highlight session open with date so multi-day intraday ranges remain easy to scan
+    if (hm === '09:15') {
+      return `${istShortDateFormatter.format(date)} ${hm}`;
+    }
+    return hm;
+  }
+  return istShortDateFormatter.format(date);
+}
+
+export interface NormalizedChartCandle {
+  time: string | number;
+  open: number;
+  high: number;
+  low: number;
+  close: number;
+  volume: number;
+}
+
+export interface LightweightChartSeriesPayload {
+  isIntraday: boolean;
+  candles: Array<{ time: string | number; open: number; high: number; low: number; close: number }>;
+  volumes: Array<{ time: string | number; value: number; color: string }>;
+  smas: Record<number, Array<{ time: string | number; value: number }>>;
+}
+
+/**
+ * Normalizes OHLCV candles into strictly ascending, unique-timestamp Lightweight Charts series.
+ * - Intraday (15M, 1H, 4H): validated numeric Unix epoch seconds (never human-readable strings).
+ * - Daily / Weekly (1D, 1W): ISO business date strings ("YYYY-MM-DD").
+ * Keeps candlesticks, volume histogram, and SMA overlays aligned to identical time keys.
+ */
+export function buildLightweightChartSeries(
+  rawCandles: OHLCVCandle[],
+  timeframe: TimeFrame,
+  smaPeriods: number[] = [20, 50]
+): LightweightChartSeriesPayload {
+  const intraday = isIntradayTimeframe(timeframe);
+  if (!rawCandles || rawCandles.length === 0) {
+    const emptySmas: Record<number, Array<{ time: string | number; value: number }>> = {};
+    for (const p of smaPeriods) emptySmas[p] = [];
+    return { isIntraday: intraday, candles: [], volumes: [], smas: emptySmas };
+  }
+
+  // Deduplicate by canonical sort key and validate finite positive OHLC values
+  const dedupMap = new Map<string | number, NormalizedChartCandle & { sortKey: number }>();
+
+  for (const c of rawCandles) {
+    if (!c) continue;
+    const { open, high, low, close, volume } = c;
+    if (![open, high, low, close].every(v => typeof v === 'number' && Number.isFinite(v) && v > 0)) {
+      continue;
+    }
+    if (high < low) continue;
+
+    let timeUnix = typeof c.timeUnix === 'number' && Number.isFinite(c.timeUnix) && c.timeUnix > 0
+      ? Math.floor(c.timeUnix)
+      : 0;
+
+    if (timeUnix === 0 && typeof c.timestamp === 'string' && c.timestamp.trim() !== '') {
+      const parsed = Date.parse(c.timestamp);
+      if (Number.isFinite(parsed) && parsed > 0) {
+        timeUnix = Math.floor(parsed / 1000);
+      }
+    }
+
+    if (intraday) {
+      if (timeUnix <= 0) continue;
+      dedupMap.set(timeUnix, {
+        time: timeUnix,
+        sortKey: timeUnix,
+        open,
+        high,
+        low,
+        close,
+        volume: Number.isFinite(volume) && volume >= 0 ? volume : 0
+      });
+    } else {
+      let businessDate = '';
+      if (typeof c.timestamp === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(c.timestamp.trim())) {
+        businessDate = c.timestamp.trim();
+      } else if (timeUnix > 0) {
+        businessDate = formatISTDateISO(timeUnix * 1000);
+      }
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(businessDate)) continue;
+      const sortKey = timeUnix > 0 ? timeUnix : Date.parse(`${businessDate}T00:00:00Z`) / 1000;
+      dedupMap.set(businessDate, {
+        time: businessDate,
+        sortKey,
+        open,
+        high,
+        low,
+        close,
+        volume: Number.isFinite(volume) && volume >= 0 ? volume : 0
+      });
+    }
+  }
+
+  const ordered = Array.from(dedupMap.values()).sort((a, b) => a.sortKey - b.sortKey);
+
+  // Guarantee strictly ascending keys (guards against equal businessDate or integer seconds)
+  const strict: NormalizedChartCandle[] = [];
+  for (const row of ordered) {
+    const prev = strict[strict.length - 1];
+    if (prev && prev.time === row.time) continue;
+    if (intraday && prev && typeof prev.time === 'number' && typeof row.time === 'number' && row.time <= prev.time) {
+      continue;
+    }
+    strict.push({
+      time: row.time,
+      open: row.open,
+      high: row.high,
+      low: row.low,
+      close: row.close,
+      volume: row.volume
+    });
+  }
+
+  const candles = strict.map(c => ({
+    time: c.time,
+    open: c.open,
+    high: c.high,
+    low: c.low,
+    close: c.close
+  }));
+
+  const volumes = strict.map(c => ({
+    time: c.time,
+    value: c.volume,
+    color: c.close >= c.open ? 'rgba(16, 185, 129, 0.35)' : 'rgba(244, 63, 94, 0.35)'
+  }));
+
+  const smas: Record<number, Array<{ time: string | number; value: number }>> = {};
+  for (const period of smaPeriods) {
+    const pts: Array<{ time: string | number; value: number }> = [];
+    if (period > 0 && strict.length >= period) {
+      for (let i = period - 1; i < strict.length; i++) {
+        let sum = 0;
+        for (let j = 0; j < period; j++) {
+          sum += strict[i - j].close;
+        }
+        pts.push({
+          time: strict[i].time,
+          value: Number((sum / period).toFixed(2))
+        });
+      }
+    }
+    smas[period] = pts;
+  }
+
+  return { isIntraday: intraday, candles, volumes, smas };
+}
+
+/**
+ * Merges incoming quotes into previous state per-symbol immutably so progressive candle hydration
+ * across stateless/isolated Cloudflare Worker requests (and regular quote refreshes) never wipes out
+ * previously loaded genuine historical candles or derived analytics.
+ *
+ * Strictly prevents cross-provider contamination (e.g. never merges demo candles into Upstox quotes).
+ */
+export function mergeStockQuotesPreservingCandles(
+  prev: StockQuote[],
+  incoming: StockQuote[],
+  recomputeFromCandles?: (params: {
+    symbol: string;
+    currentVolume: number;
+    changePercent: number;
+    candles: OHLCVCandle[];
+  }) => {
+    avgVolume20D: number;
+    relativeVolume: number;
+    volatilityPercent: number;
+    trend: StockQuote['trend'];
+    bias: StockQuote['bias'];
+    score: StockQuote['score'];
+    activeOrderBlocks: StockQuote['activeOrderBlocks'];
+    liquidityLevels: StockQuote['liquidityLevels'];
+    analyticsAvailable: boolean;
+    candlesAvailable: boolean;
+    candleCount: number;
+    analyticsNotice?: string;
+  }
+): StockQuote[] {
+  if (!incoming || incoming.length === 0) return prev;
+  if (!prev || prev.length === 0) return incoming.map(q => ({ ...q }));
+
+  const prevBySymbol = new Map<string, StockQuote>();
+  for (const item of prev) {
+    prevBySymbol.set(resolveCanonicalSymbol(item.symbol), item);
+  }
+
+  const seen = new Set<string>();
+  const merged: StockQuote[] = [];
+
+  for (const next of incoming) {
+    const key = resolveCanonicalSymbol(next.symbol);
+    seen.add(key);
+    const old = prevBySymbol.get(key);
+
+    if (!old) {
+      merged.push({ ...next });
+      continue;
+    }
+
+    // Never mix demo candles with live Upstox quotes or vice versa
+    const sameMode = Boolean(old.isDemoData) === Boolean(next.isDemoData);
+    const incomingHasCandles = Boolean(next.candlesAvailable && next.candles1D && next.candles1D.length > 0);
+    const oldHasCandles = Boolean(old.candlesAvailable && old.candles1D && old.candles1D.length > 0);
+
+    // If quote refresh or another Worker isolate batch omits candles, preserve previously loaded valid candles
+    if (sameMode && !incomingHasCandles && oldHasCandles) {
+      const nextHasValidQuote = next.dataAvailable !== false && Number.isFinite(next.lastPrice) && next.lastPrice > 0;
+      const baseVolume = nextHasValidQuote ? next.volume : old.volume;
+      const baseChangePct = nextHasValidQuote ? next.changePercent : old.changePercent;
+
+      if (recomputeFromCandles && nextHasValidQuote) {
+        const analytics = recomputeFromCandles({
+          symbol: next.symbol,
+          currentVolume: baseVolume,
+          changePercent: baseChangePct,
+          candles: old.candles1D
+        });
+        merged.push({
+          ...next,
+          candles1D: old.candles1D,
+          avgVolume20D: analytics.avgVolume20D,
+          relativeVolume: analytics.relativeVolume,
+          volatilityPercent: analytics.volatilityPercent,
+          trend: analytics.trend,
+          bias: analytics.bias,
+          score: analytics.score,
+          activeOrderBlocks: analytics.activeOrderBlocks,
+          liquidityLevels: analytics.liquidityLevels,
+          analyticsAvailable: analytics.analyticsAvailable,
+          candlesAvailable: analytics.candlesAvailable,
+          candleCount: analytics.candleCount,
+          analyticsNotice: analytics.analyticsNotice
+        });
+      } else {
+        merged.push({
+          ...next,
+          candles1D: old.candles1D,
+          avgVolume20D: old.avgVolume20D,
+          relativeVolume: old.relativeVolume,
+          volatilityPercent: old.volatilityPercent,
+          trend: old.trend,
+          bias: old.bias,
+          score: old.score,
+          activeOrderBlocks: old.activeOrderBlocks,
+          liquidityLevels: old.liquidityLevels,
+          analyticsAvailable: old.analyticsAvailable,
+          candlesAvailable: old.candlesAvailable,
+          candleCount: old.candleCount,
+          analyticsNotice: old.analyticsNotice
+        });
+      }
+      continue;
+    }
+
+    // Incoming quote itself is a partial unavailable failure during refresh — retain previous valid quote fields?
+    // NO: keep genuine unavailability status honest, only preserve historical candles when sameMode & oldHasCandles (handled above).
+    merged.push({ ...next });
+  }
+
+  // Retain previously known symbols only when incoming was a partial subset (e.g. single-batch update)
+  if (incoming.length < prev.length) {
+    for (const old of prev) {
+      const key = resolveCanonicalSymbol(old.symbol);
+      if (!seen.has(key)) {
+        merged.push({ ...old });
+      }
+    }
+  }
+
+  return merged;
+}
+
+/**
+ * Aggregates genuine lower-timeframe intraday OHLCV candles (e.g. 1minute or 30minute or 1hour)
+ * into higher intraday buckets (15M, 1H, 4H) strictly within each IST trading day, anchored to 09:15 IST.
+ * Never aggregates across trading-day boundaries and retains shortened final session candles.
  * Never fabricates intraday bars from daily candles.
  */
 export function aggregateIntradayCandles(
@@ -535,13 +871,19 @@ export function aggregateIntradayCandles(
   bucketMinutes: 15 | 60 | 240
 ): OHLCVCandle[] {
   if (!candles || candles.length === 0) return [];
-  const buckets = new Map<string, OHLCVCandle[]>();
-
+  const deduped = new Map<number, OHLCVCandle>();
   for (const c of candles) {
+    if (Number.isFinite(c.timeUnix) && c.timeUnix > 0) {
+      deduped.set(Math.floor(c.timeUnix), c);
+    }
+  }
+
+  const buckets = new Map<string, OHLCVCandle[]>();
+  for (const c of deduped.values()) {
     const p = getISTParts(c.timeUnix * 1000);
     const dateKey = `${p.year}-${p.month}-${p.day}`;
     const totalMin = p.hour * 60 + p.minute;
-    // Align intraday buckets relative to NSE 09:15 IST (555 min)
+    // Align intraday buckets strictly relative to NSE 09:15 IST (555 min) within the same IST date
     const offset = Math.max(0, totalMin - 555);
     const bucketIdx = Math.floor(offset / bucketMinutes);
     const key = `${dateKey}_${bucketIdx}`;

@@ -291,17 +291,19 @@ export function detectOrderBlocks(
 export function detectLiquidityLevels(
   candles: OHLCVCandle[],
   symbol: string = 'SECURITY',
-  tolerancePct: number = 0.15
+  tolerancePct: number = 0.15,
+  options?: { includePrevBarAsPD?: boolean }
 ): LiquidityLevel[] {
   if (!candles || candles.length < 3) return [];
 
+  const includePrevBarAsPD = options?.includePrevBarAsPD ?? true;
   const levels: LiquidityLevel[] = [];
   const latestIndex = candles.length - 1;
   const currentCandle = candles[latestIndex];
   const prevDay = candles[latestIndex - 1];
 
-  // Previous Day High & Low
-  if (prevDay) {
+  // Previous Day High & Low (only on daily/weekly reference series)
+  if (includePrevBarAsPD && prevDay) {
     const isPdhSwept = currentCandle.high > prevDay.high && currentCandle.close <= prevDay.high;
     const isPdlSwept = currentCandle.low < prevDay.low && currentCandle.close >= prevDay.low;
 

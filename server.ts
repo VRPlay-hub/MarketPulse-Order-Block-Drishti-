@@ -184,6 +184,23 @@ app.get('/api/market/indices', async (_req: Request, res: Response) => {
   }
 });
 
+// GET /api/market/diagnostics - Protected genuine server-side feed diagnostics (never exposes secrets)
+app.get('/api/market/diagnostics', async (_req: Request, res: Response) => {
+  try {
+    const provider = getMarketDataProvider();
+    const report = await provider.runDiagnostics();
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      success: true,
+      data: report
+    });
+  } catch (error) {
+    const msg = error instanceof Error ? error.message : 'Failed to run feed diagnostics';
+    res.setHeader('Cache-Control', 'no-store');
+    res.status(500).json({ success: false, error: msg });
+  }
+});
+
 // Simple in-memory sliding window rate limiter for connect requests (per client IP)
 const connectRateLimitMap = new Map<string, number[]>();
 function isConnectRateLimited(ip: string): boolean {
