@@ -230,36 +230,277 @@ test('getUpstoxInstrumentKey accurately resolves symbols to canonical Upstox ISI
   assert.equal(getUpstoxInstrumentKey('CUSTOMSTOCK'), 'NSE_EQ|CUSTOMSTOCK');
 });
 
-test('UpstoxMarketProvider handles simulated 401 unauthorized and 429 rate limit responses gracefully', async () => {
-  // Test with invalid token
+test('UpstoxMarketProvider returns unavailable (never synthetic fallback) on 401 unauthorized and 429 rate limit', async () => {
+  const { UpstoxMarketProvider, resetProviderTelemetryForTests, UpstoxSessionManager } = await import('./marketDataService.ts');
+  UpstoxSessionManager.clearToken();
+  resetProviderTelemetryForTests();
   process.env.UPSTOX_ACCESS_TOKEN = 'expired_mock_token_12345';
-  const { UpstoxMarketProvider } = await import('./marketDataService.ts');
-  const provider = new UpstoxMarketProvider();
 
-  assert.equal(provider.isConfigured, true);
+  const originalFetch = globalThis.fetch;
+  let mockStatus = 401;
+  globalThis.fetch = (async () =>
+    new Response(JSON.stringify({ message: 'Unauthorized' }), {
+      status: mockStatus,
+      headers: { 'Content-Type': 'application/json' }
+    })) as typeof fetch;
 
-  // When unmocked external fetch fails (e.g. invalid token), it falls back to demo without throwing uncaught exceptions
-  const quotes = await provider.getQuotes(['RELIANCE']);
-  assert.ok(quotes.length > 0);
-  assert.equal(quotes[0].symbol, 'RELIANCE');
-  // Fallback data correctly flagged as demo
-  assert.equal(quotes[0].isDemoData, true);
+  try {
+    const provider = new UpstoxMarketProvider();
+    assert.equal(provider.isConfigured, true);
 
-  // Candles fallback without crashing
-  const candles = await provider.getCandles('RELIANCE', '1D', 10);
-  assert.ok(candles.length > 0);
+    // 401 Unauthorized: NEVER substitutes synthetic demo data
+    const quotes401 = await provider.getQuotes(['RELIANCE']);
+    assert.equal(quotes401.length, 1);
+    assert.equal(quotes401[0].symbol, 'RELIANCE');
+    assert.equal(quotes401[0].isDemoData, false);
+    assert.equal(quotes401[0].dataAvailable, false);
+    assert.equal(quotes401[0].analyticsAvailable, false);
+    assert.equal(quotes401[0].feedStatus, 'UNAVAILABLE');
+    assert.equal(quotes401[0].lastPrice, 0);
+    assert.equal(quotes401[0].activeOrderBlocks.length, 0);
+    assert.equal(quotes401[0].liquidityLevels.length, 0);
 
-  // Empty symbols parameter defaults to full constituent universe without sending empty instrument_key or throwing
-  const allQuotes = await provider.getQuotes([]);
-  assert.ok(allQuotes.length > 0);
-  assert.ok(allQuotes.some(q => q.symbol === 'RELIANCE'));
+    // Status surfaces upstream error for env_variable source without exposing token
+    const sessionStatus = UpstoxSessionManager.getStatusInfo();
+    assert.equal(sessionStatus.source, 'env_variable');
+    assert.ok(sessionStatus.error && sessionStatus.error.includes('401'));
+    assert.equal(sessionStatus.error.includes('expired_mock_token_12345'), false);
 
-  // Unmapped/custom symbols fall back cleanly to synthetic representation without sending invalid keys
-  const unmappedQuotes = await provider.getQuotes(['UNMAPPED_XYZ_STOCK']);
-  assert.ok(unmappedQuotes.length > 0);
-  assert.equal(unmappedQuotes[0].symbol, 'UNMAPPED_XYZ_STOCK');
+    // Candles return empty array instead of fake demo candles
+    const candles = await provider.getCandles('RELIANCE', '1D', 10);
+    assert.equal(candles.length, 0);
 
-  delete process.env.UPSTOX_ACCESS_TOKEN;
+    // 429 Rate Limit
+    mockStatus = 429;
+    resetProviderTelemetryForTests();
+    const allQuotes = await provider.getQuotes([]);
+    assert.equal(allQuotes.length, 24);
+    assert.ok(allQuotes.some(q => q.symbol === 'RELIANCE'));
+    assert.ok(allQuotes.every(q => q.isDemoData === false && q.dataAvailable === false && q.feedStatus === 'UNAVAILABLE'));
+
+    // Unmapped/custom symbols return unavailable cleanly
+    const unmappedQuotes = await provider.getQuotes(['UNMAPPED_XYZ_STOCK']);
+    assert.equal(unmappedQuotes.length, 1);
+    assert.equal(unmappedQuotes[0].symbol, 'UNMAPPED_XYZ_STOCK');
+    assert.equal(unmappedQuotes[0].isDemoData, false);
+    assert.equal(unmappedQuotes[0].dataAvailable, false);
+    assert.equal(unmappedQuotes[0].feedStatus, 'UNAVAILABLE');
+  } finally {
+    globalThis.fetch = originalFetch;
+    resetProviderTelemetryForTests();
+    delete process.env.UPSTOX_ACCESS_TOKEN;
+  }
+});
+
+test('Phase 10: UpstoxMarketProvider never inherits synthetic mock fields and derives analytics strictly from genuine candles', async () => {
+  const { UpstoxMarketProvider, resetProviderTelemetryForTests, UpstoxSessionManager } = await import('./marketDataService.ts');
+  const { MOCK_STOCKS } = await import('../data/mockMarketData.ts');
+  UpstoxSessionManager.clearToken();
+  resetProviderTelemetryForTests();
+  process.env.UPSTOX_ACCESS_TOKEN = 'valid_mock_test_token_abcdef';
+
+  const mockReliance = MOCK_STOCKS.find(s => s.symbol === 'RELIANCE')!;
+  const originalFetch = globalThis.fetch;
+
+  // Build two distinct candle series (downtrend vs strong bullish displacement)
+  const makeDailyCandles = (direction: 'up' | 'down') => {
+    const rows: [string, number, number, number, number, number, number][] = [];
+    const baseMs = Date.parse('2026-02-01T00:00:00+05:30');
+    for (let i = 0; i < 25; i++) {
+      const dateStr = new Date(baseMs + i * 86400000).toISOString();
+      if (direction === 'up') {
+        const base = 1000 + i * 10;
+        // Inject a clear bearish candle followed by strong bullish displacement at index 18-19
+        if (i === 18) rows.push([dateStr, base + 12, base + 15, base - 5, base - 2, 1000000, 0]);
+        else if (i === 19) rows.push([dateStr, base - 2, base + 75, base - 4, base + 72, 3500000, 0]);
+        else rows.push([dateStr, base, base + 12, base - 3, base + 8, 1200000, 0]);
+      } else {
+        const base = 1500 - i * 12;
+        if (i === 18) rows.push([dateStr, base - 10, base + 5, base - 12, base + 2, 1000000, 0]);
+        else if (i === 19) rows.push([dateStr, base + 2, base + 4, base - 95, base - 90, 4000000, 0]);
+        else rows.push([dateStr, base, base + 4, base - 14, base - 10, 1200000, 0]);
+      }
+    }
+    // Upstox returns newest-first
+    return rows.reverse();
+  };
+
+  let activeDirection: 'up' | 'down' = 'up';
+  let requestedUrls: string[] = [];
+
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const url = String(input);
+    requestedUrls.push(url);
+    if (url.includes('/market-quote/quotes')) {
+      return new Response(JSON.stringify({
+        status: 'success',
+        data: {
+          'NSE_EQ:INE002A01018': {
+            last_price: 1295.5,
+            net_change: 18.25,
+            ohlc: { open: 1280, high: 1300, low: 1275, close: 1277.25 },
+            volume: 2400000,
+            last_trade_time: '1773124200000'
+          }
+        }
+      }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }
+    if (url.includes('/historical-candle/')) {
+      return new Response(JSON.stringify({
+        status: 'success',
+        data: { candles: makeDailyCandles(activeDirection) }
+      }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }
+    return new Response(JSON.stringify({ status: 'error' }), { status: 404 });
+  }) as typeof fetch;
+
+  try {
+    const provider = new UpstoxMarketProvider();
+
+    // 1. Without candle hydration: quote has REAL price, NO synthetic mock inheritance
+    const rawQuotes = await provider.getQuotes(['RELIANCE'], { hydrateCandles: false });
+    assert.equal(rawQuotes.length, 1);
+    const q = rawQuotes[0];
+    assert.equal(q.isDemoData, false);
+    assert.equal(q.dataAvailable, true);
+    assert.equal(q.lastPrice, 1295.5);
+    assert.equal(q.marketCapCr, 0); // NOT inherited from mockReliance.marketCapCr
+    assert.notEqual(q.marketCapCr, mockReliance.marketCapCr);
+    assert.equal(q.analyticsAvailable, false);
+    assert.equal(q.candlesAvailable, false);
+    assert.equal(q.candles1D.length, 0);
+    assert.equal(q.activeOrderBlocks.length, 0);
+    assert.equal(q.liquidityLevels.length, 0);
+    assert.equal(q.score.dataCompleteness, 0);
+    assert.ok(q.marketTimestamp);
+
+    // 2. Hydrate UP candles -> derived bullish analytics
+    activeDirection = 'up';
+    const hydratedUp = await provider.getQuotes(['RELIANCE'], { hydrateCandles: true, batchOffset: 0, batchLimit: 8 });
+    const qUp = hydratedUp[0];
+    assert.equal(qUp.analyticsAvailable, true);
+    assert.equal(qUp.candlesAvailable, true);
+    assert.equal(qUp.candles1D.length, 25);
+    assert.equal(qUp.score.dataCompleteness, 100);
+    assert.ok(qUp.relativeVolume > 0);
+    assert.ok(qUp.activeOrderBlocks.some(ob => ob.direction === 'BULLISH_DEMAND'));
+
+    // 3. Clear cache and hydrate DOWN candles -> derived analytics genuinely change!
+    resetProviderTelemetryForTests();
+    activeDirection = 'down';
+    const hydratedDown = await provider.getQuotes(['RELIANCE'], { hydrateCandles: true, batchOffset: 0, batchLimit: 8, forceRefresh: true });
+    const qDown = hydratedDown[0];
+    assert.equal(qDown.analyticsAvailable, true);
+    assert.ok(qDown.score.totalScore < qUp.score.totalScore);
+    assert.ok(qDown.activeOrderBlocks.some(ob => ob.direction === 'BEARISH_SUPPLY'));
+    assert.ok(requestedUrls.some(u => u.includes('/historical-candle/NSE_EQ%7CINE002A01018/day/')));
+  } finally {
+    globalThis.fetch = originalFetch;
+    resetProviderTelemetryForTests();
+    delete process.env.UPSTOX_ACCESS_TOKEN;
+  }
+});
+
+test('Phase 10: getIndices queries genuine INDIA VIX and marks missing VIX unavailable without synthetic values', async () => {
+  const { UpstoxMarketProvider, resetProviderTelemetryForTests, UpstoxSessionManager } = await import('./marketDataService.ts');
+  UpstoxSessionManager.clearToken();
+  resetProviderTelemetryForTests();
+  process.env.UPSTOX_ACCESS_TOKEN = 'valid_mock_test_token_vix';
+
+  const originalFetch = globalThis.fetch;
+  let capturedUrl = '';
+
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    capturedUrl = String(input);
+    return new Response(JSON.stringify({
+      status: 'success',
+      data: {
+        'NSE_INDEX:Nifty 50': {
+          last_price: 24500.5,
+          net_change: -120.25,
+          ohlc: { open: 24610, high: 24620, low: 24480, close: 24620.75 },
+          last_trade_time: '1773124200000'
+        },
+        'NSE_INDEX:Nifty Bank': {
+          last_price: 52100.0,
+          net_change: 80.0,
+          ohlc: { open: 52000, high: 52200, low: 51950, close: 52020.0 },
+          last_trade_time: '1773124200000'
+        }
+        // Intentionally omit India VIX to verify NO synthetic VIX is invented
+      }
+    }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+  }) as typeof fetch;
+
+  try {
+    const provider = new UpstoxMarketProvider();
+    const indices = await provider.getIndices();
+    assert.ok(capturedUrl.includes(encodeURIComponent('NSE_INDEX|India VIX')));
+    assert.equal(indices.length, 3);
+
+    const nifty = indices.find(i => i.symbol === 'NIFTY')!;
+    assert.equal(nifty.dataAvailable, true);
+    assert.equal(nifty.isDemoData, false);
+    assert.equal(nifty.lastPrice, 24500.5);
+    assert.equal(nifty.advancingCount, 0); // never fabricated index A/D
+    assert.equal(nifty.decliningCount, 0);
+
+    const vix = indices.find(i => i.symbol === 'VIX')!;
+    assert.equal(vix.dataAvailable, false);
+    assert.equal(vix.isDemoData, false);
+    assert.equal(vix.feedStatus, 'UNAVAILABLE');
+    assert.equal(vix.lastPrice, 0);
+  } finally {
+    globalThis.fetch = originalFetch;
+    resetProviderTelemetryForTests();
+    delete process.env.UPSTOX_ACCESS_TOKEN;
+  }
+});
+
+test('Phase 10: getCandles aggregates genuine intraday Upstox bars and returns [] when unavailable', async () => {
+  const { UpstoxMarketProvider, resetProviderTelemetryForTests, UpstoxSessionManager } = await import('./marketDataService.ts');
+  UpstoxSessionManager.clearToken();
+  resetProviderTelemetryForTests();
+  process.env.UPSTOX_ACCESS_TOKEN = 'valid_mock_test_token_intraday';
+
+  const originalFetch = globalThis.fetch;
+  let shouldFail = false;
+
+  globalThis.fetch = (async () => {
+    if (shouldFail) {
+      return new Response(JSON.stringify({ message: 'Not Found' }), { status: 404 });
+    }
+    return new Response(JSON.stringify({
+      status: 'success',
+      data: {
+        candles: [
+          ['2026-03-10T09:30:00+05:30', 104, 106, 102, 105, 400, 0],
+          ['2026-03-10T09:20:00+05:30', 101, 105, 100, 104, 700, 0],
+          ['2026-03-10T09:15:00+05:30', 100, 102, 99, 101, 500, 0]
+        ]
+      }
+    }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+  }) as typeof fetch;
+
+  try {
+    const provider = new UpstoxMarketProvider();
+    const bars15M = await provider.getCandles('RELIANCE', '15M', 20);
+    assert.equal(bars15M.length, 2);
+    assert.equal(bars15M[0].open, 100);
+    assert.equal(bars15M[0].high, 105);
+    assert.equal(bars15M[0].volume, 1200);
+    assert.equal(bars15M[1].open, 104);
+
+    // On failure, returns [] instead of fabricating intraday candles from daily data
+    shouldFail = true;
+    resetProviderTelemetryForTests();
+    const emptyBars = await provider.getCandles('RELIANCE', '1H', 20);
+    assert.deepEqual(emptyBars, []);
+  } finally {
+    globalThis.fetch = originalFetch;
+    resetProviderTelemetryForTests();
+    delete process.env.UPSTOX_ACCESS_TOKEN;
+  }
 });
 
 test('Real vs synthetic data tagging: verifies feedStatus and demo notices are strictly segregated', async () => {

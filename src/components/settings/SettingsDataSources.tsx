@@ -26,17 +26,24 @@ import {
   type ProviderClientStatus,
   type UpstoxClientSessionStatus
 } from '../../services/marketDataClient.ts';
+import { formatISTTimestamp } from '../../utils/marketFormat.ts';
 
 interface SettingsDataSourcesProps {
   dataSource: DataSourceType;
   onOpenImporter: () => void;
   onResetData: () => void;
+  refreshIntervalSec?: number;
+  onChangeRefreshInterval?: (sec: number) => void;
+  isPollingActive?: boolean;
 }
 
 export function SettingsDataSources({
   dataSource,
   onOpenImporter,
-  onResetData
+  onResetData,
+  refreshIntervalSec = 30,
+  onChangeRefreshInterval,
+  isPollingActive = false
 }: SettingsDataSourcesProps) {
   const [providerStatus, setProviderStatus] = useState<ProviderClientStatus | null>(null);
   const [isPinging, setIsPinging] = useState(false);
@@ -148,20 +155,45 @@ export function SettingsDataSources({
         </p>
       </div>
 
-      {/* Live / Demo Notice Callout */}
-      {providerStatus?.isRealTime || upstoxStatus?.isConnected ? (
-        <div className="flex items-center justify-between px-3.5 py-2 rounded bg-emerald-950/40 border border-emerald-600/40 text-xs text-emerald-200">
+      {/* Accurate Feed Status Callout */}
+      {upstoxStatus?.isConnected ? (
+        <div className={`flex items-center justify-between px-3.5 py-2 rounded text-xs ${
+          providerStatus?.feedState === 'DATA_UNAVAILABLE'
+            ? 'bg-rose-950/40 border border-rose-600/40 text-rose-200'
+            : providerStatus?.feedState === 'MARKET_CLOSED'
+            ? 'bg-sky-950/40 border border-sky-600/40 text-sky-200'
+            : 'bg-emerald-950/40 border border-emerald-600/40 text-emerald-200'
+        }`}>
           <div className="flex items-center gap-2">
-            <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-emerald-500 text-slate-950 uppercase shrink-0">
-              LIVE UPSTOX BROKER CONNECTED
+            <span className={`px-2 py-0.5 rounded text-[10px] font-bold uppercase shrink-0 ${
+              providerStatus?.feedState === 'DATA_UNAVAILABLE'
+                ? 'bg-rose-500 text-white'
+                : providerStatus?.feedState === 'MARKET_CLOSED'
+                ? 'bg-sky-500 text-slate-950'
+                : 'bg-emerald-500 text-slate-950'
+            }`}>
+              {providerStatus?.feedState === 'DATA_UNAVAILABLE'
+                ? 'UPSTOX DATA UNAVAILABLE'
+                : providerStatus?.feedState === 'MARKET_CLOSED'
+                ? 'UPSTOX CONNECTED — MARKET CLOSED'
+                : 'UPSTOX CONNECTED (CACHED POLLING)'}
             </span>
             <span className="text-slate-300">
-              Authenticated session active. Server-side proxy is streaming real-time NSE market quotes and historical candles.
+              {providerStatus?.feedState === 'DATA_UNAVAILABLE'
+                ? 'Upstox token is configured, but upstream quote calls failed. Synthetic fallback is disabled.'
+                : providerStatus?.feedState === 'MARKET_CLOSED'
+                ? 'NSE regular session is closed (Mon–Fri, 09:15–15:30 IST). Showing last available Upstox prices.'
+                : 'Authenticated session active. Server-side proxy periodically refreshes NSE quotes and caches historical candles.'}
             </span>
           </div>
-          <span className="font-mono text-emerald-400 text-[10px] hidden sm:inline flex items-center gap-1.5">
-            <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse"></span>
-            ACTIVE FEED
+          <span className={`font-mono text-[10px] hidden sm:inline ${
+            providerStatus?.feedState === 'DATA_UNAVAILABLE'
+              ? 'text-rose-400'
+              : providerStatus?.feedState === 'MARKET_CLOSED'
+              ? 'text-sky-400'
+              : 'text-emerald-400'
+          }`}>
+            {isPollingActive ? 'POLLING ACTIVE' : 'CACHED PROXY'}
           </span>
         </div>
       ) : (
@@ -171,7 +203,7 @@ export function SettingsDataSources({
               DEMO DATA — NOT LIVE MARKET DATA
             </span>
             <span className="text-slate-300">
-              Operating in zero-configuration Demonstration Mode. Broker credentials (Upstox / Zerodha) are optional adapters and not required.
+              Operating in zero-configuration Demonstration Mode. Broker credentials (Upstox) are optional adapters and not required.
             </span>
           </div>
           <span className="font-mono text-amber-400 text-[10px] hidden sm:inline">ZERO SECRETS REQUIRED</span>
@@ -239,6 +271,40 @@ export function SettingsDataSources({
         {diagnosticsLog && (
           <div className="p-2.5 rounded bg-slate-950/80 border border-slate-800 font-mono text-[11px] text-sky-300">
             {diagnosticsLog}
+          </div>
+        )}
+
+        {/* Periodic Refresh Settings */}
+        {onChangeRefreshInterval && (
+          <div className="pt-3 border-t border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div>
+              <div className="text-xs font-medium text-slate-200">Market-Hours Quote Refresh Interval</div>
+              <p className="text-[11px] text-slate-400 mt-0.5">
+                Automatically refreshes quotes only during NSE regular hours (Mon–Fri, 09:15–15:30 IST) and pauses when the tab is hidden.
+              </p>
+            </div>
+            <div className="flex items-center gap-1 bg-slate-950 p-1 rounded border border-slate-800 font-mono text-xs shrink-0">
+              {[
+                { label: 'Off', val: 0 },
+                { label: '15s', val: 15 },
+                { label: '30s', val: 30 },
+                { label: '60s', val: 60 },
+                { label: '120s', val: 120 }
+              ].map(opt => (
+                <button
+                  key={opt.val}
+                  type="button"
+                  onClick={() => onChangeRefreshInterval(opt.val)}
+                  className={`px-2.5 py-1 rounded transition-colors cursor-pointer ${
+                    refreshIntervalSec === opt.val
+                      ? 'bg-sky-600 text-white font-semibold'
+                      : 'text-slate-400 hover:text-white'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
           </div>
         )}
       </div>
@@ -316,7 +382,7 @@ export function SettingsDataSources({
                   </span>
                   {upstoxStatus.connectedAt && (
                     <span className="ml-2 text-slate-500">
-                      • Connected: {new Date(upstoxStatus.connectedAt).toLocaleTimeString('en-IN')} IST
+                      • Connected: {formatISTTimestamp(upstoxStatus.connectedAt)}
                     </span>
                   )}
                 </div>
@@ -445,7 +511,7 @@ export function SettingsDataSources({
               )}
             </div>
             <p className="text-slate-400 text-[11px] leading-relaxed">
-              Deterministic continuous candle simulation for NSE 50 constituents. Free of rate limits and external dependencies.
+              Deterministic continuous candle simulation for 24 tracked NSE equities. Free of rate limits and external dependencies.
             </p>
           </div>
 
@@ -485,8 +551,8 @@ export function SettingsDataSources({
               <span className="font-semibold text-white font-mono">3. Upstox API v2 (NSE)</span>
               {upstoxStatus?.isConnected ? (
                 <span className="text-[10px] text-emerald-300 bg-emerald-950 px-1.5 py-0.5 rounded border border-emerald-700 font-semibold flex items-center gap-1">
-                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
-                  ACTIVE (LIVE FEED)
+                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
+                  CONFIGURED (UPSTOX)
                 </span>
               ) : (
                 <span className="text-[10px] text-slate-400 bg-slate-900 px-1.5 py-0.5 rounded border border-slate-700">
@@ -495,7 +561,7 @@ export function SettingsDataSources({
               )}
             </div>
             <p className="text-slate-400 text-[11px] leading-relaxed">
-              Direct institutional broker API bridge with server-side proxy protection. Connect directly above with your session token or populate <code className="text-sky-300 font-mono">UPSTOX_ACCESS_TOKEN</code> in your environment.
+              Server-side Upstox API v2 proxy with TTL caching and bounded historical candle hydration. Connect above with your session token or configure <code className="text-sky-300 font-mono">UPSTOX_ACCESS_TOKEN</code> in your server environment.
             </p>
           </div>
         </div>

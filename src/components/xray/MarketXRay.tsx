@@ -1,6 +1,11 @@
 import { useState } from 'react';
 import { Activity, TrendingUp, TrendingDown, Eye, Filter } from 'lucide-react';
 import type { SectorSummary, StockQuote } from '../../types/market.js';
+import {
+  formatPriceINR,
+  formatSignedPercent,
+  getPriceChangeColorClass
+} from '../../utils/marketFormat.js';
 
 interface MarketXRayProps {
   sectors: SectorSummary[];
@@ -16,16 +21,17 @@ export function MarketXRay({ sectors, stocks, onSelectStock }: MarketXRayProps) 
     ? stocks.filter(s => s.sector.toLowerCase().includes(selectedSectorName.toLowerCase()))
     : stocks;
 
+  const quotedStocks = stocks.filter(s => s.dataAvailable !== false && s.lastPrice > 0);
   const sortedSectors = [...sectors].sort((a, b) => b.changePercent - a.changePercent);
 
   // Distribution buckets for change %: < -2%, -2 to -1%, -1 to 0%, 0 to 1%, 1 to 2%, > 2%
   const distribution = [
-    { label: '< -2%', count: stocks.filter(s => s.changePercent < -2).length, color: 'bg-rose-600' },
-    { label: '-2% to -1%', count: stocks.filter(s => s.changePercent >= -2 && s.changePercent < -1).length, color: 'bg-rose-500/80' },
-    { label: '-1% to 0%', count: stocks.filter(s => s.changePercent >= -1 && s.changePercent < 0).length, color: 'bg-rose-400/60' },
-    { label: '0% to +1%', count: stocks.filter(s => s.changePercent >= 0 && s.changePercent < 1).length, color: 'bg-emerald-400/60' },
-    { label: '+1% to +2%', count: stocks.filter(s => s.changePercent >= 1 && s.changePercent < 2).length, color: 'bg-emerald-500/80' },
-    { label: '> +2%', count: stocks.filter(s => s.changePercent >= 2).length, color: 'bg-emerald-600' },
+    { label: '< -2%', count: quotedStocks.filter(s => s.changePercent < -2).length, color: 'bg-rose-600' },
+    { label: '-2% to -1%', count: quotedStocks.filter(s => s.changePercent >= -2 && s.changePercent < -1).length, color: 'bg-rose-500/80' },
+    { label: '-1% to 0%', count: quotedStocks.filter(s => s.changePercent >= -1 && s.changePercent < 0).length, color: 'bg-rose-400/60' },
+    { label: '0% to +1%', count: quotedStocks.filter(s => s.changePercent >= 0 && s.changePercent < 1).length, color: 'bg-emerald-400/60' },
+    { label: '+1% to +2%', count: quotedStocks.filter(s => s.changePercent >= 1 && s.changePercent < 2).length, color: 'bg-emerald-500/80' },
+    { label: '> +2%', count: quotedStocks.filter(s => s.changePercent >= 2).length, color: 'bg-emerald-600' },
   ];
 
   const maxDistCount = Math.max(...distribution.map(d => d.count), 1);
@@ -37,7 +43,7 @@ export function MarketXRay({ sectors, stocks, onSelectStock }: MarketXRayProps) 
         <div>
           <h1 className="text-xl font-bold tracking-tight text-white">Market X-Ray & Sector Intelligence</h1>
           <p className="text-xs text-slate-400 mt-0.5">
-            Inter-market sector rotation, advance/decline distribution & institutional liquidity allocation
+            Sector breadth across the tracked NSE universe &amp; equal-weight advance/decline distribution
           </p>
         </div>
 
@@ -51,81 +57,118 @@ export function MarketXRay({ sectors, stocks, onSelectStock }: MarketXRayProps) 
         )}
       </div>
 
-      {/* Live / Demo Notice Callout */}
-      {stocks.some(s => s.feedStatus === 'LIVE' || s.isDemoData === false) ? (
-        <div className="flex items-center justify-between px-3.5 py-2 rounded bg-emerald-950/40 border border-emerald-600/40 text-xs text-emerald-200">
-          <div className="flex items-center gap-2">
-            <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-emerald-500 text-slate-950 uppercase shrink-0">
-              LIVE UPSTOX MARKET DATA (NSE)
-            </span>
-            <span className="text-slate-300">
-              Sector breadth, advance/decline distributions, and constituent equity quotes computed from genuine live NSE quotes.
+      {/* Accurate Feed State Callout */}
+      {(() => {
+        const isUpstoxMode = stocks.some(s => s.isDemoData === false);
+        const allUnavailable = isUpstoxMode && quotedStocks.length === 0;
+        const anyClosed = isUpstoxMode && stocks.some(s => s.feedStatus === 'MARKET_CLOSED');
+        if (!isUpstoxMode) {
+          return (
+            <div className="flex items-center justify-between px-3.5 py-2 rounded bg-amber-950/40 border border-amber-600/40 text-xs text-amber-200">
+              <div className="flex items-center gap-2">
+                <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-amber-500 text-slate-950 uppercase shrink-0">
+                  DEMO DATA — NOT LIVE MARKET DATA
+                </span>
+                <span className="text-slate-300">
+                  Sector heatmaps, advance/decline ratios, and constituent quotes are synthetic demonstration simulations. Not genuine NSE prices.
+                </span>
+              </div>
+              <span className="font-mono text-amber-400 text-[10px] hidden sm:inline">DEMO SIMULATION</span>
+            </div>
+          );
+        }
+        if (allUnavailable) {
+          return (
+            <div className="flex items-center justify-between px-3.5 py-2 rounded bg-rose-950/40 border border-rose-600/40 text-xs text-rose-200">
+              <div className="flex items-center gap-2">
+                <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-rose-500 text-white uppercase shrink-0">
+                  DATA UNAVAILABLE
+                </span>
+                <span className="text-slate-300">
+                  No genuine Upstox quotes are currently available to derive sector breadth or return distributions.
+                </span>
+              </div>
+              <span className="font-mono text-rose-400 text-[10px] hidden sm:inline">NO SYNTHETIC FALLBACK</span>
+            </div>
+          );
+        }
+        return (
+          <div className={`flex items-center justify-between px-3.5 py-2 rounded text-xs ${
+            anyClosed
+              ? 'bg-sky-950/40 border border-sky-600/40 text-sky-200'
+              : 'bg-emerald-950/40 border border-emerald-600/40 text-emerald-200'
+          }`}>
+            <div className="flex items-center gap-2">
+              <span className={`px-2 py-0.5 rounded text-[10px] font-bold uppercase shrink-0 ${
+                anyClosed ? 'bg-sky-500 text-slate-950' : 'bg-emerald-500 text-slate-950'
+              }`}>
+                {anyClosed ? 'MARKET CLOSED — UPSTOX DATA' : 'UPSTOX QUOTES (NSE)'}
+              </span>
+              <span className="text-slate-300">
+                Sector metrics derived dynamically from {quotedStocks.length}/{stocks.length} tracked NSE quotes (equal-weight, not official sector index levels).
+              </span>
+            </div>
+            <span className={`font-mono text-[10px] hidden sm:inline ${anyClosed ? 'text-sky-400' : 'text-emerald-400'}`}>
+              TRACKED UNIVERSE
             </span>
           </div>
-          <span className="font-mono text-emerald-400 text-[10px] hidden sm:inline flex items-center gap-1.5">
-            <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse"></span>
-            LIVE BROKER STREAM
-          </span>
-        </div>
-      ) : (
-        <div className="flex items-center justify-between px-3.5 py-2 rounded bg-amber-950/40 border border-amber-600/40 text-xs text-amber-200">
-          <div className="flex items-center gap-2">
-            <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-amber-500 text-slate-950 uppercase shrink-0">
-              DEMO DATA — NOT LIVE MARKET DATA
-            </span>
-            <span className="text-slate-300">
-              Sector heatmaps, advance/decline ratios, and constituent quotes are synthetic demonstration simulations. Not genuine NSE prices or official index feeds.
-            </span>
-          </div>
-          <span className="font-mono text-amber-400 text-[10px] hidden sm:inline">DEMO SIMULATION</span>
-        </div>
-      )}
+        );
+      })()}
 
       {/* Sector Heatmap Grid */}
       <div className="bg-slate-900/60 border border-slate-800 rounded p-4 space-y-3">
         <div className="flex items-center justify-between">
           <h2 className="text-xs font-semibold text-slate-200 uppercase tracking-wide">
-            NSE Sector Performance Heatmap (Click to Filter Constituents)
+            Tracked Sector Performance Heatmap (Click to Filter Constituents)
           </h2>
-          <span className="text-[11px] font-mono text-slate-400">Weighted by Index Representation</span>
+          <span className="text-[11px] font-mono text-slate-400">Share of Tracked Equities</span>
         </div>
 
-        <div className="grid grid-cols-2 md:grid-cols-4 lg:grid-cols-7 gap-3">
-          {sortedSectors.map((sec) => {
-            const isUp = sec.changePercent >= 0;
-            const isSelected = selectedSectorName?.toLowerCase() === sec.name.toLowerCase();
-            return (
-              <div
-                key={sec.symbol}
-                onClick={() => setSelectedSectorName(isSelected ? null : sec.name.replace('Nifty ', ''))}
-                className={`p-3 rounded border transition-all cursor-pointer flex flex-col justify-between ${
-                  isSelected
-                    ? 'ring-2 ring-sky-400 bg-slate-800'
-                    : isUp
-                    ? 'bg-emerald-950/40 border-emerald-800/60 hover:bg-emerald-900/40'
-                    : 'bg-rose-950/40 border-rose-800/60 hover:bg-rose-900/40'
-                }`}
-              >
-                <div>
-                  <div className="font-semibold text-xs text-white truncate">{sec.name}</div>
-                  <div className="text-[11px] text-slate-400 font-mono mt-0.5">
-                    Weight: {sec.weightInNifty}%
+        {sortedSectors.length === 0 ? (
+          <div className="py-8 text-center text-xs text-slate-500 font-mono">
+            Sector heatmap unavailable — no valid market quotes returned.
+          </div>
+        ) : (
+          <div className="grid grid-cols-2 md:grid-cols-4 lg:grid-cols-7 gap-3">
+            {sortedSectors.map((sec) => {
+              const isUp = sec.changePercent > 0;
+              const isDown = sec.changePercent < 0;
+              const isSelected = selectedSectorName?.toLowerCase() === sec.name.toLowerCase();
+              return (
+                <div
+                  key={sec.symbol}
+                  onClick={() => setSelectedSectorName(isSelected ? null : sec.name.replace('Nifty ', ''))}
+                  className={`p-3 rounded border transition-all cursor-pointer flex flex-col justify-between ${
+                    isSelected
+                      ? 'ring-2 ring-sky-400 bg-slate-800'
+                      : isUp
+                      ? 'bg-emerald-950/40 border-emerald-800/60 hover:bg-emerald-900/40'
+                      : isDown
+                      ? 'bg-rose-950/40 border-rose-800/60 hover:bg-rose-900/40'
+                      : 'bg-slate-950/60 border-slate-800 hover:bg-slate-900/60'
+                  }`}
+                >
+                  <div>
+                    <div className="font-semibold text-xs text-white truncate">{sec.name}</div>
+                    <div className="text-[11px] text-slate-400 font-mono mt-0.5">
+                      Share of Tracked: {sec.weightInNifty}%
+                    </div>
                   </div>
-                </div>
 
-                <div className="mt-4 pt-2 border-t border-slate-800/60">
-                  <div className={`text-base font-bold font-mono tabular-nums ${isUp ? 'text-emerald-400' : 'text-rose-400'}`}>
-                    {isUp ? '+' : ''}{sec.changePercent}%
-                  </div>
-                  <div className="text-[10px] text-slate-400 font-mono mt-0.5 flex justify-between">
-                    <span>A/D: {sec.advancing}/{sec.declining}</span>
-                    <span className="text-slate-400">{sec.avgVolumeMultiplier}x Vol</span>
+                  <div className="mt-4 pt-2 border-t border-slate-800/60">
+                    <div className={`text-base font-bold font-mono tabular-nums ${getPriceChangeColorClass(sec.changePercent)}`}>
+                      {formatSignedPercent(sec.changePercent)}
+                    </div>
+                    <div className="text-[10px] text-slate-400 font-mono mt-0.5 flex justify-between">
+                      <span>A/D: {sec.advancing}/{sec.declining}</span>
+                      <span className="text-slate-400">{sec.avgVolumeMultiplier > 0 ? `${sec.avgVolumeMultiplier}x Vol` : 'Vol N/A'}</span>
+                    </div>
                   </div>
                 </div>
-              </div>
-            );
-          })}
-        </div>
+              );
+            })}
+          </div>
+        )}
       </div>
 
       {/* Return Distribution Histogram & Volume Comparison */}
@@ -133,7 +176,7 @@ export function MarketXRay({ sectors, stocks, onSelectStock }: MarketXRayProps) 
         {/* Percentage-Change Distribution */}
         <div className="bg-slate-900/60 border border-slate-800 rounded p-4 space-y-3">
           <h2 className="text-xs font-semibold text-slate-200 uppercase tracking-wide">
-            NSE 50 Percentage Change Distribution
+            Tracked Universe Percentage Change Distribution ({quotedStocks.length} quoted)
           </h2>
           <div className="space-y-2 pt-2">
             {distribution.map((bucket) => (
@@ -154,7 +197,7 @@ export function MarketXRay({ sectors, stocks, onSelectStock }: MarketXRayProps) 
         {/* Leading vs Lagging Sectors Leaders */}
         <div className="bg-slate-900/60 border border-slate-800 rounded p-4 space-y-3">
           <h2 className="text-xs font-semibold text-slate-200 uppercase tracking-wide">
-            Sector Gainers & Drags Breakdown
+            Sector Gainers &amp; Drags Breakdown
           </h2>
           <div className="divide-y divide-slate-800/60 text-xs">
             {sortedSectors.slice(0, 5).map((sec) => (
@@ -162,14 +205,18 @@ export function MarketXRay({ sectors, stocks, onSelectStock }: MarketXRayProps) 
                 <div>
                   <span className="font-semibold text-white font-mono">{sec.name}</span>
                   <div className="text-[11px] text-slate-400 flex items-center gap-2 mt-0.5">
-                    <span>Top: <strong className="text-emerald-400 font-mono">{sec.topGainer} (+{sec.topGainerChange}%)</strong></span>
+                    <span>
+                      Top: <strong className={`font-mono ${getPriceChangeColorClass(sec.topGainerChange)}`}>{sec.topGainer} ({formatSignedPercent(sec.topGainerChange)})</strong>
+                    </span>
                     <span>·</span>
-                    <span>Drag: <strong className="text-rose-400 font-mono">{sec.topLoser} ({sec.topLoserChange}%)</strong></span>
+                    <span>
+                      Drag: <strong className={`font-mono ${getPriceChangeColorClass(sec.topLoserChange)}`}>{sec.topLoser} ({formatSignedPercent(sec.topLoserChange)})</strong>
+                    </span>
                   </div>
                 </div>
                 <div className="text-right font-mono">
-                  <span className={`font-bold tabular-nums ${sec.changePercent >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
-                    {sec.changePercent >= 0 ? '+' : ''}{sec.changePercent}%
+                  <span className={`font-bold tabular-nums ${getPriceChangeColorClass(sec.changePercent)}`}>
+                    {formatSignedPercent(sec.changePercent)}
                   </span>
                 </div>
               </div>
@@ -203,22 +250,33 @@ export function MarketXRay({ sectors, stocks, onSelectStock }: MarketXRayProps) 
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-800/60">
-              {displayedStocks.map((stock) => (
-                <tr key={stock.symbol} className="hover:bg-slate-800/40">
-                  <td className="py-2 px-3 font-bold text-white">{stock.symbol}</td>
-                  <td className="py-2 px-3 font-sans text-slate-400">{stock.sector}</td>
-                  <td className="py-2 px-3 text-right text-white tabular-nums">Rs. {stock.lastPrice.toFixed(2)}</td>
-                  <td className={`py-2 px-3 text-right tabular-nums font-semibold ${stock.change >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
-                    {stock.change >= 0 ? '+' : ''}{stock.changePercent}%
-                  </td>
-                  <td className="py-2 px-3 text-right tabular-nums">{stock.relativeVolume}x</td>
-                  <td className="py-2 px-3 text-center">
-                    <span className={`text-[10px] px-1.5 py-0.2 rounded ${
-                      stock.bias === 'BULLISH' ? 'bg-emerald-950 text-emerald-400' : stock.bias === 'BEARISH' ? 'bg-rose-950 text-rose-400' : 'bg-slate-800 text-slate-400'
-                    }`}>
-                      {stock.bias}
-                    </span>
-                  </td>
+              {displayedStocks.map((stock) => {
+                const hasQuote = stock.dataAvailable !== false && stock.lastPrice > 0;
+                const hasAnalytics = hasQuote && stock.analyticsAvailable !== false;
+                return (
+                  <tr key={stock.symbol} className="hover:bg-slate-800/40">
+                    <td className="py-2 px-3 font-bold text-white">{stock.symbol}</td>
+                    <td className="py-2 px-3 font-sans text-slate-400">{stock.sector}</td>
+                    <td className="py-2 px-3 text-right text-white tabular-nums">
+                      {hasQuote ? formatPriceINR(stock.lastPrice) : 'N/A'}
+                    </td>
+                    <td className={`py-2 px-3 text-right tabular-nums font-semibold ${hasQuote ? getPriceChangeColorClass(stock.change) : 'text-slate-500'}`}>
+                      {hasQuote ? formatSignedPercent(stock.changePercent) : 'N/A'}
+                    </td>
+                    <td className="py-2 px-3 text-right tabular-nums">
+                      {hasAnalytics && stock.relativeVolume > 0 ? `${stock.relativeVolume}x` : <span className="text-slate-500">N/A</span>}
+                    </td>
+                    <td className="py-2 px-3 text-center">
+                      {hasAnalytics ? (
+                        <span className={`text-[10px] px-1.5 py-0.2 rounded ${
+                          stock.bias === 'BULLISH' ? 'bg-emerald-950 text-emerald-400' : stock.bias === 'BEARISH' ? 'bg-rose-950 text-rose-400' : 'bg-slate-800 text-slate-400'
+                        }`}>
+                          {stock.bias}
+                        </span>
+                      ) : (
+                        <span className="text-[10px] px-1.5 py-0.2 rounded bg-slate-900 text-slate-500">N/A</span>
+                      )}
+                    </td>
                   <td className="py-2 px-3 text-right">
                     <button
                       onClick={() => onSelectStock(stock.symbol)}
@@ -228,7 +286,8 @@ export function MarketXRay({ sectors, stocks, onSelectStock }: MarketXRayProps) 
                     </button>
                   </td>
                 </tr>
-              ))}
+                );
+              })}
             </tbody>
           </table>
         </div>

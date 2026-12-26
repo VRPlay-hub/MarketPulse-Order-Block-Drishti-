@@ -1,6 +1,7 @@
 import { useState, useMemo } from 'react';
 import { Box, Filter, Eye, ArrowUpDown, Info, ShieldAlert } from 'lucide-react';
 import type { StockQuote, OrderBlockZone, OrderBlockType } from '../../types/market.js';
+import { formatSignedPercent } from '../../utils/marketFormat.js';
 
 interface OrderBlockScannerProps {
   stocks: StockQuote[];
@@ -59,35 +60,66 @@ export function OrderBlockScanner({ stocks, onSelectStock }: OrderBlockScannerPr
         </div>
       </div>
 
-      {/* Live / Demo Data Banner */}
-      {stocks.some(s => s.feedStatus === 'LIVE' || s.isDemoData === false) ? (
-        <div className="flex items-center justify-between px-3.5 py-2 rounded bg-emerald-950/40 border border-emerald-600/40 text-xs text-emerald-200">
-          <div className="flex items-center gap-2">
-            <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-emerald-500 text-slate-950 uppercase shrink-0">
-              LIVE UPSTOX MARKET DATA (NSE)
-            </span>
-            <span className="text-slate-300">
-              Order block zones, displacement metrics, and mitigation states calculated from live NSE market data.
+      {/* Accurate Feed State Banner */}
+      {(() => {
+        const isUpstoxMode = stocks.some(s => s.isDemoData === false);
+        const candlesLoaded = stocks.filter(s => s.candlesAvailable && s.candles1D.length > 0).length;
+        const anyClosed = isUpstoxMode && stocks.some(s => s.feedStatus === 'MARKET_CLOSED');
+        const allUnavailable = isUpstoxMode && stocks.every(s => s.dataAvailable === false);
+        if (!isUpstoxMode) {
+          return (
+            <div className="flex items-center justify-between px-3.5 py-2 rounded bg-amber-950/40 border border-amber-600/40 text-xs text-amber-200">
+              <div className="flex items-center gap-2">
+                <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-amber-500 text-slate-950 uppercase shrink-0">
+                  DEMO DATA — NOT LIVE MARKET DATA
+                </span>
+                <span className="text-slate-300">
+                  Order block boundaries, mitigation statuses, and retests are calculated from simulated historical candles.
+                </span>
+              </div>
+              <span className="font-mono text-amber-400 text-[10px] hidden sm:inline">DEMO SIMULATION</span>
+            </div>
+          );
+        }
+        if (allUnavailable || candlesLoaded === 0) {
+          return (
+            <div className="flex items-center justify-between px-3.5 py-2 rounded bg-rose-950/40 border border-rose-600/40 text-xs text-rose-200">
+              <div className="flex items-center gap-2">
+                <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-rose-500 text-white uppercase shrink-0">
+                  {allUnavailable ? 'DATA UNAVAILABLE' : 'CANDLES UNAVAILABLE'}
+                </span>
+                <span className="text-slate-300">
+                  {allUnavailable
+                    ? 'Upstox market data could not be retrieved. Synthetic order blocks are never substituted in production mode.'
+                    : 'Genuine daily historical OHLCV candles are still loading or unavailable for tracked securities (0 loaded).'}
+                </span>
+              </div>
+              <span className="font-mono text-rose-400 text-[10px] hidden sm:inline">NO SYNTHETIC FALLBACK</span>
+            </div>
+          );
+        }
+        return (
+          <div className={`flex items-center justify-between px-3.5 py-2 rounded text-xs ${
+            anyClosed
+              ? 'bg-sky-950/40 border border-sky-600/40 text-sky-200'
+              : 'bg-emerald-950/40 border border-emerald-600/40 text-emerald-200'
+          }`}>
+            <div className="flex items-center gap-2">
+              <span className={`px-2 py-0.5 rounded text-[10px] font-bold uppercase shrink-0 ${
+                anyClosed ? 'bg-sky-500 text-slate-950' : 'bg-emerald-500 text-slate-950'
+              }`}>
+                {anyClosed ? 'MARKET CLOSED — UPSTOX CANDLES' : 'UPSTOX HISTORICAL CANDLES'}
+              </span>
+              <span className="text-slate-300">
+                Order block zones calculated from genuine Upstox daily OHLCV candles ({candlesLoaded}/{stocks.length} symbols loaded).
+              </span>
+            </div>
+            <span className={`font-mono text-[10px] hidden sm:inline ${anyClosed ? 'text-sky-400' : 'text-emerald-400'}`}>
+              CACHED ANALYSIS
             </span>
           </div>
-          <span className="font-mono text-emerald-400 text-[10px] hidden sm:inline flex items-center gap-1.5">
-            <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse"></span>
-            LIVE BROKER STREAM
-          </span>
-        </div>
-      ) : (
-        <div className="flex items-center justify-between px-3.5 py-2 rounded bg-amber-950/40 border border-amber-600/40 text-xs text-amber-200">
-          <div className="flex items-center gap-2">
-            <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-amber-500 text-slate-950 uppercase shrink-0">
-              DEMO DATA — NOT LIVE MARKET DATA
-            </span>
-            <span className="text-slate-300">
-              Order block boundaries, mitigation statuses, and retests are calculated from simulated historical candles.
-            </span>
-          </div>
-          <span className="font-mono text-amber-400 text-[10px] hidden sm:inline">DEMO SIMULATION</span>
-        </div>
-      )}
+        );
+      })()}
 
       {/* Explanatory callout (Anti-slop, clean hairline) */}
       <div className="bg-slate-900/50 border border-slate-800 rounded p-3 text-xs text-slate-300 flex items-start gap-2.5">
@@ -183,7 +215,9 @@ export function OrderBlockScanner({ stocks, onSelectStock }: OrderBlockScannerPr
               {filteredOBs.length === 0 ? (
                 <tr>
                   <td colSpan={11} className="py-8 text-center text-slate-500 font-sans">
-                    No order block candidates found matching current criteria.
+                    {stocks.some(s => s.isDemoData === false) && !stocks.some(s => s.candlesAvailable && s.candles1D.length > 0)
+                      ? 'No genuine Upstox historical candles are available yet for order block detection. Refresh quotes or verify Upstox connectivity.'
+                      : 'No order block candidates found matching current criteria.'}
                   </td>
                 </tr>
               ) : (
@@ -295,7 +329,9 @@ export function OrderBlockScanner({ stocks, onSelectStock }: OrderBlockScannerPr
                 </div>
                 <div className="flex justify-between">
                   <span className="text-slate-400">Displacement Expansion:</span>
-                  <span className="text-emerald-400">+{selectedOBDetail.displacementPercent}%</span>
+                  <span className={selectedOBDetail.displacementPercent >= 0 ? 'text-emerald-400' : 'text-rose-400'}>
+                    {formatSignedPercent(selectedOBDetail.displacementPercent)}
+                  </span>
                 </div>
                 <div className="flex justify-between">
                   <span className="text-slate-400">Rule Engine Version:</span>

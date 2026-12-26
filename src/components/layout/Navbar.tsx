@@ -1,12 +1,19 @@
-import { Sun, Moon, Upload, BookOpen, Menu, UserCheck, LogIn } from 'lucide-react';
+import { Sun, Moon, Upload, BookOpen, Menu, LogIn } from 'lucide-react';
 import type { MarketIndexSummary, DataSourceType } from '../../types/market.ts';
 import type { AppUser } from '../../services/authService.ts';
+import {
+  formatSignedPercent,
+  getFeedStateDisplay,
+  getPriceChangeColorClass,
+  type MarketFeedState
+} from '../../utils/marketFormat.ts';
 
 interface NavbarProps {
   theme: 'dark' | 'light';
   onToggleTheme: () => void;
   indices: MarketIndexSummary[];
   dataSource: DataSourceType;
+  feedState?: MarketFeedState;
   currentUser: AppUser | null;
   onOpenAuth: () => void;
   onOpenImporter: () => void;
@@ -19,15 +26,61 @@ export function Navbar({
   onToggleTheme,
   indices,
   dataSource,
+  feedState,
   currentUser,
   onOpenAuth,
   onOpenImporter,
   onOpenGuide,
   onToggleMobileMenu
 }: NavbarProps) {
-  const nifty = indices.find(i => i.symbol === 'NIFTY') || indices[0];
-  const bankNifty = indices.find(i => i.symbol === 'BANKNIFTY') || indices[1];
-  const vix = indices.find(i => i.symbol === 'VIX') || indices[2];
+  const nifty = indices.find(i => i.symbol === 'NIFTY');
+  const bankNifty = indices.find(i => i.symbol === 'BANKNIFTY');
+  const vix = indices.find(i => i.symbol === 'VIX');
+
+  const effectiveState: MarketFeedState = feedState
+    ? feedState
+    : dataSource === 'CSV_UPLOADED'
+    ? 'CSV_DATASET'
+    : dataSource === 'LIVE_UPSTOX'
+    ? 'CONNECTED_UPSTOX'
+    : 'DEMO_MODE';
+  const badgeInfo = getFeedStateDisplay(effectiveState);
+
+  const badgeToneClass =
+    badgeInfo.tone === 'emerald'
+      ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40'
+      : badgeInfo.tone === 'sky'
+      ? 'bg-sky-500/20 text-sky-300 border-sky-500/40'
+      : badgeInfo.tone === 'rose'
+      ? 'bg-rose-500/20 text-rose-300 border-rose-500/40'
+      : 'bg-amber-500/20 text-amber-300 border-amber-500/40';
+
+  const renderIndexTicker = (idx: MarketIndexSummary | undefined, labelFallback: string, isCurrency = true) => {
+    if (!idx) return null;
+    const isAvailable = idx.dataAvailable !== false && Number.isFinite(idx.lastPrice) && idx.lastPrice > 0;
+    const valueText = isAvailable
+      ? isCurrency
+        ? `Rs. ${idx.lastPrice.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
+        : idx.lastPrice.toFixed(2)
+      : 'N/A';
+
+    return (
+      <div className="flex items-center gap-1.5 whitespace-nowrap shrink-0 font-mono">
+        <span className="font-semibold text-slate-400">
+          {idx.name || labelFallback}
+          {idx.isDemoData ? ' (Demo)' : ''}
+        </span>
+        <span className={`font-medium tabular-nums ${isAvailable ? 'text-slate-100' : 'text-slate-500'}`}>
+          {valueText}
+        </span>
+        {isAvailable && (
+          <span className={`tabular-nums font-semibold ${getPriceChangeColorClass(idx.change)}`}>
+            {formatSignedPercent(idx.changePercent)}
+          </span>
+        )}
+      </div>
+    );
+  };
 
   return (
     <header className="sticky top-0 z-30 flex items-center justify-between gap-4 px-4 py-2.5 border-b border-slate-800 bg-slate-950/95 backdrop-blur-sm">
@@ -50,58 +103,19 @@ export function Navbar({
         </a>
       </div>
 
-      {/* Zone 2: Index Ticker with Prominent Feed Status Label */}
+      {/* Zone 2: Index Ticker with Accurate Feed Status Label */}
       <div className="hidden md:flex items-center gap-3 text-xs text-slate-300 overflow-x-auto no-scrollbar min-w-0 flex-1 justify-center">
-        {dataSource === 'CSV_UPLOADED' ? (
-          <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-sky-500/20 text-sky-300 border border-sky-500/40 font-mono tracking-tight whitespace-nowrap shrink-0 flex items-center gap-1.5">
-            <span className="w-1.5 h-1.5 rounded-full bg-sky-400"></span>
-            CUSTOM CSV DATASET
-          </span>
-        ) : nifty?.isDemoData === false ? (
-          <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-emerald-500/20 text-emerald-300 border border-emerald-500/40 font-mono tracking-tight whitespace-nowrap shrink-0 flex items-center gap-1.5">
-            <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse"></span>
-            LIVE UPSTOX (NSE)
-          </span>
-        ) : (
-          <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-amber-500/20 text-amber-300 border border-amber-500/40 font-mono tracking-tight whitespace-nowrap shrink-0">
-            DEMO DATA — NOT LIVE MARKET DATA
-          </span>
-        )}
+        <span className={`px-2 py-0.5 rounded text-[10px] font-bold border font-mono tracking-tight whitespace-nowrap shrink-0 ${badgeToneClass}`}>
+          {badgeInfo.badge}
+        </span>
 
-        {nifty && (
-          <div className="flex items-center gap-1.5 whitespace-nowrap shrink-0 font-mono">
-            <span className="font-semibold text-slate-400">
-              {nifty.name} {nifty.isDemoData ? '(Simulated)' : '(Live)'}
-            </span>
-            <span className="font-medium text-slate-100 tabular-nums">Rs. {nifty.lastPrice.toLocaleString('en-IN', { minimumFractionDigits: 2 })}</span>
-            <span className={`tabular-nums font-semibold ${nifty.change >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
-              {nifty.change >= 0 ? '+' : ''}{nifty.changePercent}%
-            </span>
-          </div>
-        )}
-
-        <span className="text-slate-700" aria-hidden="true">|</span>
-
-        {bankNifty && (
-          <div className="flex items-center gap-1.5 whitespace-nowrap shrink-0 font-mono">
-            <span className="font-semibold text-slate-400">{bankNifty.name}</span>
-            <span className="font-medium text-slate-100 tabular-nums">Rs. {bankNifty.lastPrice.toLocaleString('en-IN', { minimumFractionDigits: 2 })}</span>
-            <span className={`tabular-nums font-semibold ${bankNifty.change >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
-              {bankNifty.change >= 0 ? '+' : ''}{bankNifty.changePercent}%
-            </span>
-          </div>
-        )}
-
+        {renderIndexTicker(nifty, 'NIFTY 50', true)}
+        {nifty && bankNifty && <span className="text-slate-700" aria-hidden="true">|</span>}
+        {renderIndexTicker(bankNifty, 'NIFTY BANK', true)}
         {vix && (
           <>
             <span className="text-slate-700" aria-hidden="true">|</span>
-            <div className="flex items-center gap-1.5 whitespace-nowrap shrink-0 font-mono">
-              <span className="font-semibold text-slate-400">INDIA VIX</span>
-              <span className="font-medium text-slate-100 tabular-nums">{vix.lastPrice.toFixed(2)}</span>
-              <span className={`tabular-nums font-semibold ${vix.change <= 0 ? 'text-emerald-400' : 'text-amber-400'}`}>
-                {vix.change >= 0 ? '+' : ''}{vix.changePercent}%
-              </span>
-            </div>
+            {renderIndexTicker(vix, 'INDIA VIX', false)}
           </>
         )}
       </div>

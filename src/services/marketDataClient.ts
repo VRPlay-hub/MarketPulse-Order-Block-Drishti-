@@ -117,10 +117,26 @@ export interface ProviderClientStatus {
   isRealTime: boolean;
   rateLimitRemaining: number;
   cacheHitRatePercent: number;
-  feedHealth: 'HEALTHY' | 'STALE' | 'OFFLINE' | 'SYNTHETIC_SIMULATION';
+  feedHealth: 'HEALTHY' | 'STALE' | 'OFFLINE' | 'SYNTHETIC_SIMULATION' | 'MARKET_CLOSED';
+  feedState?:
+    | 'CONNECTED_UPSTOX'
+    | 'LIVE_QUOTES'
+    | 'PERIODICALLY_REFRESHED'
+    | 'MARKET_CLOSED'
+    | 'LAST_CLOSE'
+    | 'STALE_DATA'
+    | 'DATA_UNAVAILABLE'
+    | 'DEMO_MODE'
+    | 'CSV_DATASET';
+  marketSessionState?: 'OPEN' | 'PRE_OPEN' | 'CLOSED' | 'WEEKEND';
   demoNotice?: string;
   lastTickTime: string;
+  lastMarketTimestamp?: string | null;
+  serverCheckedAt?: string;
+  lastError?: string | null;
   latencyMs: number;
+  candlesCachedCount?: number;
+  trackedUniverseCount?: number;
 }
 
 /**
@@ -133,8 +149,34 @@ export async function fetchProviderStatus(): Promise<ProviderClientStatus> {
   return json.data;
 }
 
-export async function fetchMarketQuotes(symbols?: string[]): Promise<StockQuote[]> {
-  const query = symbols && symbols.length > 0 ? `?symbols=${symbols.map(encodeURIComponent).join(',')}` : '';
+export interface FetchQuotesOptions {
+  hydrateCandles?: boolean;
+  batchOffset?: number;
+  batchLimit?: number;
+  forceRefresh?: boolean;
+}
+
+export async function fetchMarketQuotes(
+  symbols?: string[],
+  options: FetchQuotesOptions = {}
+): Promise<StockQuote[]> {
+  const params = new URLSearchParams();
+  if (symbols && symbols.length > 0) {
+    params.set('symbols', symbols.join(','));
+  }
+  if (options.hydrateCandles) {
+    params.set('hydrateCandles', '1');
+    if (typeof options.batchOffset === 'number') {
+      params.set('batchOffset', String(options.batchOffset));
+    }
+    if (typeof options.batchLimit === 'number') {
+      params.set('batchLimit', String(options.batchLimit));
+    }
+  }
+  if (options.forceRefresh) {
+    params.set('refresh', '1');
+  }
+  const query = params.toString() ? `?${params.toString()}` : '';
   const res = await authenticatedFetch(`/api/market/quotes${query}`);
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
   const json = await res.json();

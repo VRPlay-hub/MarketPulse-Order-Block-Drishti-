@@ -25,6 +25,11 @@ import type { StockQuote, TimeFrame, OrderBlockZone, LiquidityLevel, OHLCVCandle
 import { aggregateCandlesToTimeframe, detectOrderBlocks } from '../../utils/calculations.js';
 import type { UserChartPreferences } from '../../services/persistenceService.ts';
 import { fetchMarketCandles } from '../../services/marketDataClient.ts';
+import {
+  formatPriceINR,
+  formatSignedPercent,
+  getPriceChangeColorClass
+} from '../../utils/marketFormat.js';
 
 interface StockChartWorkspaceProps {
   stocks: StockQuote[];
@@ -100,38 +105,59 @@ export function StockChartWorkspace({
   }, [stocks, selectedSymbol]);
 
   const [liveCandles, setLiveCandles] = useState<OHLCVCandle[] | null>(null);
+  const [isLoadingCandles, setIsLoadingCandles] = useState(false);
+  const [candleFetchError, setCandleFetchError] = useState<string | null>(null);
 
   useEffect(() => {
     let isCancelled = false;
-    if (currentStock && (currentStock.feedStatus === 'LIVE' || currentStock.isDemoData === false)) {
+    setCandleFetchError(null);
+    if (currentStock && currentStock.isDemoData === false) {
+      setIsLoadingCandles(true);
+      setLiveCandles(null);
       fetchMarketCandles(currentStock.symbol, timeframe, 80)
         .then((fetched) => {
-          if (!isCancelled && fetched && fetched.length > 0) {
-            setLiveCandles(fetched);
+          if (!isCancelled) {
+            setLiveCandles(Array.isArray(fetched) ? fetched : []);
           }
         })
         .catch((err) => {
-          console.warn('Live candle fetch failed, using stock fallback:', err);
+          if (!isCancelled) {
+            setLiveCandles([]);
+            setCandleFetchError(err instanceof Error ? err.message : 'Unable to retrieve genuine candles');
+          }
+        })
+        .finally(() => {
+          if (!isCancelled) {
+            setIsLoadingCandles(false);
+          }
         });
     } else {
       setLiveCandles(null);
+      setIsLoadingCandles(false);
     }
     return () => {
       isCancelled = true;
     };
-  }, [currentStock?.symbol, currentStock?.feedStatus, currentStock?.isDemoData, timeframe]);
+  }, [currentStock?.symbol, currentStock?.isDemoData, timeframe]);
 
-  // Aggregate candles to chosen timeframe (prefer live candles when available)
+  // Never fabricate intraday candles from daily OHLCV in production mode
   const activeCandles = useMemo(() => {
-    const baseCandles = liveCandles || currentStock.candles1D;
-    if (liveCandles && (timeframe === '1D' || timeframe === '1W')) {
-      return baseCandles;
+    if (!currentStock) return [];
+    if (currentStock.isDemoData === false) {
+      if (timeframe === '1D') {
+        return liveCandles && liveCandles.length > 0 ? liveCandles : currentStock.candles1D;
+      }
+      return liveCandles || [];
     }
-    return aggregateCandlesToTimeframe(baseCandles, timeframe);
-  }, [liveCandles, currentStock.candles1D, timeframe]);
+    if (timeframe === '1D') {
+      return currentStock.candles1D;
+    }
+    return aggregateCandlesToTimeframe(currentStock.candles1D, timeframe);
+  }, [liveCandles, currentStock, timeframe]);
 
   // Dynamically compute Order Blocks on the active timeframe
   const activeOBs = useMemo(() => {
+    if (!currentStock || activeCandles.length === 0) return [];
     return detectOrderBlocks(activeCandles, {
       symbol: currentStock.symbol,
       timeframe,
@@ -139,7 +165,7 @@ export function StockChartWorkspace({
       displacementMultiplier: 1.4,
       requireBreakOfStructure: true
     });
-  }, [activeCandles, currentStock.symbol, timeframe, zoneBasis]);
+  }, [activeCandles, currentStock, timeframe, zoneBasis]);
 
   // Compute SMA series on activeCandles
   const computeSMA = (period: number) => {
@@ -160,7 +186,7 @@ export function StockChartWorkspace({
 
   // Mount lightweight-chart
   useEffect(() => {
-    if (!chartContainerRef.current) return;
+    if (!chartContainerRef.current || !currentStock || activeCandles.length === 0) return;
 
     // Clear previous chart container children
     chartContainerRef.current.innerHTML = '';
@@ -354,6 +380,17 @@ export function StockChartWorkspace({
     }
   };
 
+  if (!currentStock) {
+    return (
+      <div className="bg-slate-900/60 border border-slate-800 rounded p-8 text-center text-sm text-slate-400">
+        No stock data available to render charts.
+      </div>
+    );
+  }
+
+  const hasQuote = currentStock.dataAvailable !== false && currentStock.lastPrice > 0;
+  const hasAnalytics = hasQuote && currentStock.analyticsAvailable !== false;
+
   return (
     <div className="space-y-4">
       {/* Workspace Top Bar */}
@@ -395,8 +432,8 @@ export function StockChartWorkspace({
                         className="w-full py-1.5 px-2 text-left hover:bg-slate-800 flex justify-between items-center rounded transition-colors cursor-pointer"
                       >
                         <span className="font-bold text-white">{s.symbol}</span>
-                        <span className={`text-[11px] tabular-nums ${s.change >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
-                          {s.change >= 0 ? '+' : ''}{s.changePercent}%
+                        <span className={`text-[11px] tabular-nums ${s.dataAvailable !== false ? getPriceChangeColorClass(s.change) : 'text-slate-500'}`}>
+                          {s.dataAvailable !== false ? formatSignedPercent(s.changePercent) : 'N/A'}
                         </span>
                       </button>
                     ))}
@@ -409,22 +446,40 @@ export function StockChartWorkspace({
           <div className="hidden sm:flex items-center gap-4 text-xs font-mono">
             <div>
               <span className="text-slate-500">{currentStock.isDemoData ? 'Simulated LTP: ' : 'LTP: '}</span>
-              <span className="font-bold text-white tabular-nums">Rs. {currentStock.lastPrice.toFixed(2)}</span>
+              <span className="font-bold text-white tabular-nums">
+                {hasQuote ? formatPriceINR(currentStock.lastPrice) : 'N/A'}
+              </span>
               {!currentStock.isDemoData && (
-                <span className="ml-1.5 px-1.5 py-0.2 rounded text-[9px] font-bold bg-emerald-500/20 text-emerald-300 border border-emerald-500/40">
-                  LIVE
+                <span className={`ml-1.5 px-1.5 py-0.2 rounded text-[9px] font-bold border ${
+                  !hasQuote
+                    ? 'bg-rose-500/20 text-rose-300 border-rose-500/40'
+                    : currentStock.feedStatus === 'MARKET_CLOSED'
+                    ? 'bg-sky-500/20 text-sky-300 border-sky-500/40'
+                    : currentStock.feedStatus === 'STALE'
+                    ? 'bg-amber-500/20 text-amber-300 border-amber-500/40'
+                    : 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40'
+                }`}>
+                  {!hasQuote
+                    ? 'UNAVAILABLE'
+                    : currentStock.feedStatus === 'MARKET_CLOSED'
+                    ? 'LAST CLOSE'
+                    : currentStock.feedStatus === 'STALE'
+                    ? 'STALE'
+                    : 'UPSTOX'}
                 </span>
               )}
             </div>
             <div>
               <span className="text-slate-500">Chg: </span>
-              <span className={`font-semibold tabular-nums ${currentStock.change >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
-                {currentStock.change >= 0 ? '+' : ''}{currentStock.changePercent}%
+              <span className={`font-semibold tabular-nums ${hasQuote ? getPriceChangeColorClass(currentStock.change) : 'text-slate-500'}`}>
+                {hasQuote ? formatSignedPercent(currentStock.changePercent) : 'N/A'}
               </span>
             </div>
             <div>
               <span className="text-slate-500">RelVol: </span>
-              <span className="text-sky-400 font-semibold">{currentStock.relativeVolume}x</span>
+              <span className={hasAnalytics && currentStock.relativeVolume > 0 ? 'text-sky-400 font-semibold' : 'text-slate-500'}>
+                {hasAnalytics && currentStock.relativeVolume > 0 ? `${currentStock.relativeVolume}x` : 'N/A'}
+              </span>
             </div>
           </div>
         </div>
@@ -525,23 +580,8 @@ export function StockChartWorkspace({
         </div>
       </div>
 
-      {/* Prominent Live / Demo Notice Callout */}
-      {!currentStock.isDemoData ? (
-        <div className="flex items-center justify-between px-3 py-1.5 rounded bg-emerald-950/40 border border-emerald-600/40 text-[11px] text-emerald-200">
-          <div className="flex items-center gap-2">
-            <span className="px-1.5 py-0.5 rounded text-[10px] font-bold bg-emerald-500 text-slate-950 uppercase shrink-0">
-              LIVE UPSTOX DATA (NSE)
-            </span>
-            <span className="text-slate-300">
-              Genuine candlestick bars, volume data, and order blocks computed for {currentStock.symbol} via Upstox API v2.
-            </span>
-          </div>
-          <span className="font-mono text-emerald-400 hidden sm:inline text-[10px] flex items-center gap-1.5">
-            <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse"></span>
-            LIVE BROKER FEED
-          </span>
-        </div>
-      ) : (
+      {/* Prominent Accurate Feed State Notice Callout */}
+      {currentStock.isDemoData ? (
         <div className="flex items-center justify-between px-3 py-1.5 rounded bg-amber-950/40 border border-amber-600/40 text-[11px] text-amber-200">
           <div className="flex items-center gap-2">
             <span className="px-1.5 py-0.5 rounded text-[10px] font-bold bg-amber-500 text-slate-950 uppercase shrink-0">
@@ -553,15 +593,65 @@ export function StockChartWorkspace({
           </div>
           <span className="font-mono text-amber-400 hidden sm:inline text-[10px]">DEMO MODE</span>
         </div>
+      ) : activeCandles.length === 0 ? (
+        <div className="flex items-center justify-between px-3 py-1.5 rounded bg-rose-950/40 border border-rose-600/40 text-[11px] text-rose-200">
+          <div className="flex items-center gap-2">
+            <span className="px-1.5 py-0.5 rounded text-[10px] font-bold bg-rose-500 text-white uppercase shrink-0">
+              {isLoadingCandles ? 'LOADING CANDLES' : 'CANDLES UNAVAILABLE'}
+            </span>
+            <span className="text-slate-300">
+              {isLoadingCandles
+                ? `Fetching genuine ${timeframe} OHLCV candles for ${currentStock.symbol} from Upstox API v2...`
+                : candleFetchError || `No genuine ${timeframe} OHLCV candles returned by Upstox API v2 for ${currentStock.symbol}. Synthetic candles are disabled.`}
+            </span>
+          </div>
+          <span className="font-mono text-rose-400 hidden sm:inline text-[10px]">NO SYNTHETIC FALLBACK</span>
+        </div>
+      ) : (
+        <div className={`flex items-center justify-between px-3 py-1.5 rounded text-[11px] ${
+          currentStock.feedStatus === 'MARKET_CLOSED'
+            ? 'bg-sky-950/40 border border-sky-600/40 text-sky-200'
+            : 'bg-emerald-950/40 border border-emerald-600/40 text-emerald-200'
+        }`}>
+          <div className="flex items-center gap-2">
+            <span className={`px-1.5 py-0.5 rounded text-[10px] font-bold uppercase shrink-0 ${
+              currentStock.feedStatus === 'MARKET_CLOSED' ? 'bg-sky-500 text-slate-950' : 'bg-emerald-500 text-slate-950'
+            }`}>
+              {currentStock.feedStatus === 'MARKET_CLOSED' ? 'MARKET CLOSED — UPSTOX' : 'UPSTOX API v2'}
+            </span>
+            <span className="text-slate-300">
+              Genuine {timeframe} candlestick bars ({activeCandles.length} bars) and rule-based order blocks for {currentStock.symbol}.
+            </span>
+          </div>
+          <span className={`font-mono hidden sm:inline text-[10px] ${currentStock.feedStatus === 'MARKET_CLOSED' ? 'text-sky-400' : 'text-emerald-400'}`}>
+            CACHED OHLCV
+          </span>
+        </div>
       )}
 
       {/* Chart Canvas Area */}
       <div className="bg-slate-950 border border-slate-800 rounded p-2 relative">
-        <div ref={chartContainerRef} className="w-full h-[480px] rounded" />
+        {activeCandles.length === 0 ? (
+          <div className="w-full h-[480px] flex flex-col items-center justify-center text-center px-6 space-y-2">
+            <Clock className="w-6 h-6 text-slate-600" />
+            <div className="text-sm font-semibold text-slate-300">
+              {isLoadingCandles
+                ? `Loading ${timeframe} candles for ${currentStock.symbol}...`
+                : `No genuine ${timeframe} candles available from Upstox`}
+            </div>
+            <p className="text-xs text-slate-500 max-w-md">
+              {isLoadingCandles
+                ? 'Querying Upstox API v2 historical candle endpoint.'
+                : 'Synthetic or daily-approximated intraday candles are never fabricated in production mode. Try selecting 1D/1W or refresh during/after NSE market hours.'}
+            </p>
+          </div>
+        ) : (
+          <div ref={chartContainerRef} className="w-full h-[480px] rounded" />
+        )}
 
-        {timeframe !== '1D' && (
+        {currentStock.isDemoData && timeframe !== '1D' && timeframe !== '1W' && activeCandles.length === 0 && (
           <div className="absolute top-4 left-4 bg-slate-900/90 border border-slate-800 px-2.5 py-1 rounded text-[11px] font-mono text-slate-400 backdrop-blur-sm">
-            Note: Intraday {timeframe} view approximated from daily OHLCV dataset
+            Intraday {timeframe} bars require genuine intraday candles and are not fabricated from daily OHLCV.
           </div>
         )}
       </div>
@@ -599,7 +689,7 @@ export function StockChartWorkspace({
                       <span className="text-sky-400">50% MT: Rs. {ob.meanThreshold}</span>
                     </div>
                     <div className="text-[11px] text-slate-400 pt-1 border-t border-slate-900 flex justify-between">
-                      <span>Displacement: +{ob.displacementPercent}%</span>
+                      <span>Displacement: {formatSignedPercent(ob.displacementPercent)}</span>
                       <span>Retests: {ob.retestCount}</span>
                       <span>Status: {ob.status}</span>
                     </div>

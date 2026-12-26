@@ -9,5 +9,7 @@ binding = "ASSETS"
 not_found_handling = "single-page-application"
 html_handling = "auto-trailing-slash"
 
+keep_vars = true
+
 [vars]
 MARKET_DATA_PROVIDER = "upstox"

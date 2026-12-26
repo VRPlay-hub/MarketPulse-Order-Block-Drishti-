@@ -33,6 +33,29 @@ export function calculateRelativeVolume(currentVolume: number, avgHistoricalVolu
   return Number(rvol.toFixed(2));
 }
 
+/**
+ * Strict relative volume for production analytics.
+ * Returns null when volume or historical baseline is missing/invalid instead of substituting 1.0.
+ */
+export function calculateStrictRelativeVolume(
+  currentVolume: number | null | undefined,
+  avgHistoricalVolume: number | null | undefined
+): number | null {
+  if (
+    currentVolume === null ||
+    currentVolume === undefined ||
+    avgHistoricalVolume === null ||
+    avgHistoricalVolume === undefined ||
+    !Number.isFinite(currentVolume) ||
+    !Number.isFinite(avgHistoricalVolume) ||
+    avgHistoricalVolume <= 0 ||
+    currentVolume < 0
+  ) {
+    return null;
+  }
+  return Number((currentVolume / avgHistoricalVolume).toFixed(2));
+}
+
 export interface OrderBlockDetectionOptions {
   lookback?: number;
   displacementMultiplier?: number; // threshold compared to average candle range
@@ -374,13 +397,14 @@ export function detectLiquidityLevels(
 export function calculateMarketScore(
   params: {
     changePercent: number;
-    relativeVolume: number;
-    trend: 'STRONG_UP' | 'MODERATE_UP' | 'SIDEWAYS' | 'MODERATE_DOWN' | 'STRONG_DOWN';
+    relativeVolume: number | null;
+    trend: 'STRONG_UP' | 'MODERATE_UP' | 'SIDEWAYS' | 'MODERATE_DOWN' | 'STRONG_DOWN' | null;
     hasRecentBullishOB: boolean;
     hasRecentBearishOB: boolean;
     hasBullishSweep: boolean;
     hasBearishSweep: boolean;
     hasBOS: boolean;
+    hasHistoricalCandles?: boolean;
   },
   weights: ScoringWeights = {
     momentumWeight: 0.25,
@@ -394,84 +418,124 @@ export function calculateMarketScore(
   const supporting: string[] = [];
   const conflicting: string[] = [];
 
+  const hasCandles = params.hasHistoricalCandles !== false;
+  const hasRelVol = params.relativeVolume !== null && Number.isFinite(params.relativeVolume) && params.relativeVolume > 0;
+  const hasTrend = params.trend !== null;
+
+  // Compute genuine data completeness percentage based on available inputs
+  let availableWeight = weights.momentumWeight; // price change is available if quote exists
+  if (hasRelVol) availableWeight += weights.relativeVolumeWeight;
+  if (hasTrend) availableWeight += weights.trendWeight;
+  if (hasCandles) {
+    availableWeight += weights.bosWeight + weights.orderBlockProximityWeight + weights.liquiditySweepWeight;
+  }
+  const totalWeight =
+    weights.momentumWeight +
+    weights.relativeVolumeWeight +
+    weights.trendWeight +
+    weights.bosWeight +
+    weights.orderBlockProximityWeight +
+    weights.liquiditySweepWeight;
+  const dataCompleteness = totalWeight > 0 ? Math.round((availableWeight / totalWeight) * 100) : 0;
+
   // 1. Momentum score (-100 to +100)
   // Clamp price change within [-5%, +5%]
-  const clampedMomentum = Math.max(-5, Math.min(5, params.changePercent));
+  const safeChange = Number.isFinite(params.changePercent) ? params.changePercent : 0;
+  const clampedMomentum = Math.max(-5, Math.min(5, safeChange));
   const momentumComponent = (clampedMomentum / 5) * 100;
-  if (momentumComponent > 20) supporting.push(`Positive price change (+${params.changePercent}%)`);
-  else if (momentumComponent < -20) conflicting.push(`Negative price change (${params.changePercent}%)`);
+  if (momentumComponent > 20) supporting.push(`Positive price change (+${Math.abs(safeChange).toFixed(2)}%)`);
+  else if (momentumComponent < -20) conflicting.push(`Negative price change (-${Math.abs(safeChange).toFixed(2)}%)`);
 
   // 2. Relative Volume (-100 to +100)
-  // High volume amplifies momentum direction; if neutral, volume counts positively
   let rvolScore = 0;
-  if (params.relativeVolume > 1.2) {
-    rvolScore = params.changePercent >= 0 ? 80 : -80;
-    supporting.push(`Elevated relative volume (${params.relativeVolume}x 20D avg)`);
-  } else if (params.relativeVolume < 0.7) {
-    rvolScore = 0;
-    conflicting.push(`Subdued trading volume (${params.relativeVolume}x 20D avg)`);
+  if (hasRelVol && params.relativeVolume !== null) {
+    if (params.relativeVolume > 1.2) {
+      rvolScore = safeChange >= 0 ? 80 : -80;
+      if (safeChange >= 0) {
+        supporting.push(`Elevated relative volume (${params.relativeVolume}x 20D avg)`);
+      } else {
+        conflicting.push(`Elevated downside volume (${params.relativeVolume}x 20D avg)`);
+      }
+    } else if (params.relativeVolume < 0.7) {
+      rvolScore = 0;
+      conflicting.push(`Subdued trading volume (${params.relativeVolume}x 20D avg)`);
+    } else {
+      rvolScore = safeChange >= 0 ? 20 : -20;
+    }
   } else {
-    rvolScore = params.changePercent >= 0 ? 20 : -20;
+    conflicting.push('20-day volume baseline unavailable');
   }
 
   // 3. Trend Component
   let trendScore = 0;
-  switch (params.trend) {
-    case 'STRONG_UP':
-      trendScore = 100;
-      supporting.push('Strong structural uptrend');
-      break;
-    case 'MODERATE_UP':
-      trendScore = 50;
-      supporting.push('Moderate upward trajectory');
-      break;
-    case 'SIDEWAYS':
-      trendScore = 0;
-      break;
-    case 'MODERATE_DOWN':
-      trendScore = -50;
-      conflicting.push('Moderate downward slope');
-      break;
-    case 'STRONG_DOWN':
-      trendScore = -100;
-      conflicting.push('Strong structural downtrend');
-      break;
+  if (hasTrend && params.trend) {
+    switch (params.trend) {
+      case 'STRONG_UP':
+        trendScore = 100;
+        supporting.push('Strong structural uptrend (SMA alignment)');
+        break;
+      case 'MODERATE_UP':
+        trendScore = 50;
+        supporting.push('Moderate upward trajectory');
+        break;
+      case 'SIDEWAYS':
+        trendScore = 0;
+        break;
+      case 'MODERATE_DOWN':
+        trendScore = -50;
+        conflicting.push('Moderate downward slope');
+        break;
+      case 'STRONG_DOWN':
+        trendScore = -100;
+        conflicting.push('Strong structural downtrend (SMA alignment)');
+        break;
+    }
+  } else {
+    conflicting.push('Historical candles unavailable for trend classification');
   }
 
   // 4. BOS (Break of structure)
-  const bosScore = params.hasBOS ? (params.changePercent >= 0 ? 90 : -90) : 0;
-  if (params.hasBOS) supporting.push('Confirmed technical break of structure (BOS)');
+  const bosScore = hasCandles && params.hasBOS ? (safeChange >= 0 ? 90 : -90) : 0;
+  if (hasCandles && params.hasBOS) {
+    if (safeChange >= 0) supporting.push('Confirmed rule-based break of structure (BOS)');
+    else conflicting.push('Bearish break of structure context (BOS)');
+  }
 
   // 5. Order Block component
   let obScore = 0;
-  if (params.hasRecentBullishOB && !params.hasRecentBearishOB) {
-    obScore = 85;
-    supporting.push('Fresh bullish demand order block zone below price');
-  } else if (params.hasRecentBearishOB && !params.hasRecentBullishOB) {
-    obScore = -85;
-    conflicting.push('Active bearish supply order block zone above price');
+  if (hasCandles) {
+    if (params.hasRecentBullishOB && !params.hasRecentBearishOB) {
+      obScore = 85;
+      supporting.push('Active rule-based demand zone candidate below price');
+    } else if (params.hasRecentBearishOB && !params.hasRecentBullishOB) {
+      obScore = -85;
+      conflicting.push('Active rule-based supply zone candidate above price');
+    }
   }
 
   // 6. Liquidity sweep component
   let liqScore = 0;
-  if (params.hasBullishSweep) {
-    liqScore = 75;
-    supporting.push('Bullish liquidity sweep (reclaimed previous low)');
-  } else if (params.hasBearishSweep) {
-    liqScore = -75;
-    conflicting.push('Bearish liquidity sweep (rejection at prior swing high)');
+  if (hasCandles) {
+    if (params.hasBullishSweep) {
+      liqScore = 75;
+      supporting.push('Bullish swing-low sweep and reclaim');
+    } else if (params.hasBearishSweep) {
+      liqScore = -75;
+      conflicting.push('Bearish swing-high sweep and rejection');
+    }
   }
 
-  // Weighted sum
-  const weightedTotal =
+  // Weighted sum normalized across available weights when partial
+  const weightedSum =
     momentumComponent * weights.momentumWeight +
-    rvolScore * weights.relativeVolumeWeight +
-    trendScore * weights.trendWeight +
-    bosScore * weights.bosWeight +
-    obScore * weights.orderBlockProximityWeight +
-    liqScore * weights.liquiditySweepWeight;
+    (hasRelVol ? rvolScore * weights.relativeVolumeWeight : 0) +
+    (hasTrend ? trendScore * weights.trendWeight : 0) +
+    (hasCandles ? bosScore * weights.bosWeight : 0) +
+    (hasCandles ? obScore * weights.orderBlockProximityWeight : 0) +
+    (hasCandles ? liqScore * weights.liquiditySweepWeight : 0);
 
-  const totalScore = Math.max(-100, Math.min(100, Math.round(weightedTotal)));
+  const normalizedScore = availableWeight > 0 ? weightedSum / totalWeight : 0;
+  const totalScore = Math.max(-100, Math.min(100, Math.round(normalizedScore)));
 
   let direction: MarketDirection = 'NEUTRAL';
   if (totalScore >= 20) direction = 'BULLISH';
@@ -488,7 +552,159 @@ export function calculateMarketScore(
     direction,
     supportingSignals: supporting,
     conflictingSignals: conflicting,
-    dataCompleteness: 100
+    dataCompleteness
+  };
+}
+
+/**
+ * Classifies price trend strictly from genuine historical closing prices.
+ */
+export function deriveTrendFromCandles(
+  candles: OHLCVCandle[]
+): 'STRONG_UP' | 'MODERATE_UP' | 'SIDEWAYS' | 'MODERATE_DOWN' | 'STRONG_DOWN' | null {
+  if (!candles || candles.length < 10) return null;
+
+  const closes = candles.map(c => c.close);
+  const latestClose = closes[closes.length - 1];
+  const smaShortPeriod = Math.min(10, closes.length);
+  const smaLongPeriod = Math.min(20, closes.length);
+
+  const smaShort = closes.slice(-smaShortPeriod).reduce((s, v) => s + v, 0) / smaShortPeriod;
+  const smaLong = closes.slice(-smaLongPeriod).reduce((s, v) => s + v, 0) / smaLongPeriod;
+
+  if (smaLong <= 0) return null;
+
+  const priceVsLong = ((latestClose - smaLong) / smaLong) * 100;
+  const shortVsLong = ((smaShort - smaLong) / smaLong) * 100;
+
+  if (latestClose > smaShort && smaShort > smaLong && priceVsLong >= 2.5 && shortVsLong >= 0.8) {
+    return 'STRONG_UP';
+  }
+  if (latestClose > smaLong && shortVsLong >= 0) {
+    return 'MODERATE_UP';
+  }
+  if (latestClose < smaShort && smaShort < smaLong && priceVsLong <= -2.5 && shortVsLong <= -0.8) {
+    return 'STRONG_DOWN';
+  }
+  if (latestClose < smaLong && shortVsLong <= 0) {
+    return 'MODERATE_DOWN';
+  }
+  return 'SIDEWAYS';
+}
+
+/**
+ * Calculates daily range volatility percentage (average (high-low)/close * 100) from real candles.
+ */
+export function calculateHistoricalVolatilityPercent(candles: OHLCVCandle[], lookback = 14): number {
+  if (!candles || candles.length < 2) return 0;
+  const slice = candles.slice(-Math.min(lookback, candles.length));
+  const sum = slice.reduce((acc, c) => acc + (c.close > 0 ? ((c.high - c.low) / c.close) * 100 : 0), 0);
+  return Number((sum / slice.length).toFixed(2));
+}
+
+export interface DerivedCandleAnalytics {
+  analyticsAvailable: boolean;
+  candlesAvailable: boolean;
+  candleCount: number;
+  avgVolume20D: number;
+  relativeVolume: number;
+  volatilityPercent: number;
+  trend: 'STRONG_UP' | 'MODERATE_UP' | 'SIDEWAYS' | 'MODERATE_DOWN' | 'STRONG_DOWN';
+  bias: MarketDirection;
+  score: StockScoreBreakdown;
+  activeOrderBlocks: OrderBlockZone[];
+  liquidityLevels: LiquidityLevel[];
+  analyticsNotice?: string;
+}
+
+/**
+ * Shared pure analytical engine used identically for historical analysis, CSV imports, and live production quotes.
+ * Never fabricates mock metrics when candles are missing or insufficient.
+ */
+export function deriveStockAnalyticsFromCandles(params: {
+  symbol: string;
+  currentVolume: number;
+  changePercent: number;
+  candles: OHLCVCandle[];
+}): DerivedCandleAnalytics {
+  const { symbol, currentVolume, changePercent, candles } = params;
+
+  if (!candles || candles.length === 0) {
+    return {
+      analyticsAvailable: false,
+      candlesAvailable: false,
+      candleCount: 0,
+      avgVolume20D: 0,
+      relativeVolume: 0,
+      volatilityPercent: 0,
+      trend: 'SIDEWAYS',
+      bias: 'NEUTRAL',
+      score: {
+        totalScore: 0,
+        momentumComponent: 0,
+        relativeVolumeComponent: 0,
+        trendComponent: 0,
+        bosComponent: 0,
+        orderBlockComponent: 0,
+        liquidityComponent: 0,
+        direction: 'NEUTRAL',
+        supportingSignals: [],
+        conflictingSignals: ['Historical candles unavailable — structural analytics withheld'],
+        dataCompleteness: 0
+      },
+      activeOrderBlocks: [],
+      liquidityLevels: [],
+      analyticsNotice: 'Historical OHLCV candles unavailable; scores, order blocks, and liquidity levels are not computed.'
+    };
+  }
+
+  const volSlice = candles.slice(-20);
+  const avgVolRaw = volSlice.length > 0
+    ? volSlice.reduce((acc, c) => acc + (Number.isFinite(c.volume) ? c.volume : 0), 0) / volSlice.length
+    : 0;
+  const avgVolume20D = Math.round(avgVolRaw);
+  const strictRelVol = calculateStrictRelativeVolume(currentVolume, avgVolume20D);
+  const volatilityPercent = calculateHistoricalVolatilityPercent(candles, 14);
+  const trendRaw = deriveTrendFromCandles(candles);
+
+  const activeOrderBlocks = detectOrderBlocks(candles, { symbol, timeframe: '1D' });
+  const liquidityLevels = detectLiquidityLevels(candles, symbol);
+
+  const hasBullOB = activeOrderBlocks.some(o => o.direction === 'BULLISH_DEMAND' && o.status !== 'INVALIDATED');
+  const hasBearOB = activeOrderBlocks.some(o => o.direction === 'BEARISH_SUPPLY' && o.status !== 'INVALIDATED');
+  const hasBullSweep = liquidityLevels.some(l => l.isSwept && l.levelType.includes('LOW'));
+  const hasBearSweep = liquidityLevels.some(l => l.isSwept && l.levelType.includes('HIGH'));
+  const hasBOS = activeOrderBlocks.some(o => o.hasBreakOfStructure);
+
+  const score = calculateMarketScore({
+    changePercent,
+    relativeVolume: strictRelVol,
+    trend: trendRaw,
+    hasRecentBullishOB: hasBullOB,
+    hasRecentBearishOB: hasBearOB,
+    hasBullishSweep: hasBullSweep,
+    hasBearishSweep: hasBearSweep,
+    hasBOS,
+    hasHistoricalCandles: candles.length >= 5
+  });
+
+  const analyticsAvailable = candles.length >= 5;
+
+  return {
+    analyticsAvailable,
+    candlesAvailable: true,
+    candleCount: candles.length,
+    avgVolume20D,
+    relativeVolume: strictRelVol ?? 0,
+    volatilityPercent,
+    trend: trendRaw ?? 'SIDEWAYS',
+    bias: analyticsAvailable ? score.direction : 'NEUTRAL',
+    score,
+    activeOrderBlocks,
+    liquidityLevels,
+    analyticsNotice: analyticsAvailable
+      ? undefined
+      : `Only ${candles.length} historical candle(s) available; minimum 5 required for order block & trend analytics.`
   };
 }
 
@@ -608,7 +824,8 @@ export function calculateTradePnL(
 }
 
 /**
- * Aggregates or converts daily candles to target timeframe (1W, 1D, 4H, 1H, 15M).
+ * Aggregates daily candles to higher timeframes (1D -> 1W).
+ * Never fabricates synthetic intraday candles (15M, 1H, 4H) from daily data; returns [] for sub-daily targets.
  */
 export function aggregateCandlesToTimeframe(
   candles: OHLCVCandle[],
@@ -617,66 +834,34 @@ export function aggregateCandlesToTimeframe(
   if (!candles || candles.length === 0) return [];
   if (targetTimeframe === '1D') return [...candles];
 
-  // 1. Weekly Aggregation
+  // Weekly Aggregation using deterministic UTC calendar week numbers
   if (targetTimeframe === '1W') {
     const weeklyCandles: OHLCVCandle[] = [];
-    let currentWeekNumber = -1;
+    let currentWeekKey = '';
     let tempCandles: OHLCVCandle[] = [];
 
-    const getWeekNumber = (date: Date) => {
-      const d = new Date(Date.UTC(date.getFullYear(), date.getMonth(), date.getDate()));
+    const getISOWeekKey = (date: Date) => {
+      const d = new Date(Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate()));
       const dayNum = d.getUTCDay() || 7;
       d.setUTCDate(d.getUTCDate() + 4 - dayNum);
-      const yearStart = new Date(Date.UTC(d.getUTCFullYear(), 0, 1));
-      return Math.ceil((((d.getTime() - yearStart.getTime()) / 86400000) + 1) / 7);
+      const isoYear = d.getUTCFullYear();
+      const yearStart = new Date(Date.UTC(isoYear, 0, 1));
+      const weekNo = Math.ceil((((d.getTime() - yearStart.getTime()) / 86400000) + 1) / 7);
+      return `${isoYear}-W${String(weekNo).padStart(2, '0')}`;
     };
 
-    for (const c of candles) {
-      const d = new Date(c.timestamp);
-      const weekNum = getWeekNumber(d);
-      if (currentWeekNumber === -1) currentWeekNumber = weekNum;
-
-      if (weekNum !== currentWeekNumber && tempCandles.length > 0) {
-        const first = tempCandles[0];
-        const last = tempCandles[tempCandles.length - 1];
-        let high = -Infinity;
-        let low = Infinity;
-        let vol = 0;
-        for (const tc of tempCandles) {
-          if (tc.high > high) high = tc.high;
-          if (tc.low < low) low = tc.low;
-          vol += tc.volume;
-        }
-
-        weeklyCandles.push({
-          timestamp: first.timestamp,
-          timeUnix: first.timeUnix,
-          open: first.open,
-          high: Number(high.toFixed(2)),
-          low: Number(low.toFixed(2)),
-          close: last.close,
-          volume: vol
-        });
-
-        tempCandles = [c];
-        currentWeekNumber = weekNum;
-      } else {
-        tempCandles.push(c);
-      }
-    }
-
-    if (tempCandles.length > 0) {
-      const first = tempCandles[0];
-      const last = tempCandles[tempCandles.length - 1];
+    const flushWeek = (group: OHLCVCandle[]) => {
+      if (group.length === 0) return;
+      const first = group[0];
+      const last = group[group.length - 1];
       let high = -Infinity;
       let low = Infinity;
       let vol = 0;
-      for (const tc of tempCandles) {
+      for (const tc of group) {
         if (tc.high > high) high = tc.high;
         if (tc.low < low) low = tc.low;
         vol += tc.volume;
       }
-
       weeklyCandles.push({
         timestamp: first.timestamp,
         timeUnix: first.timeUnix,
@@ -686,55 +871,27 @@ export function aggregateCandlesToTimeframe(
         close: last.close,
         volume: vol
       });
+    };
+
+    for (const c of candles) {
+      const parsed = c.timeUnix ? new Date(c.timeUnix * 1000) : new Date(c.timestamp);
+      const weekKey = getISOWeekKey(parsed);
+      if (!currentWeekKey) currentWeekKey = weekKey;
+
+      if (weekKey !== currentWeekKey && tempCandles.length > 0) {
+        flushWeek(tempCandles);
+        tempCandles = [c];
+        currentWeekKey = weekKey;
+      } else {
+        tempCandles.push(c);
+      }
     }
 
+    flushWeek(tempCandles);
     return weeklyCandles;
   }
 
-  // 2. Sub-daily timeframes (4H, 1H, 15M)
-  const recentDays = candles.slice(-20);
-  const intradayCandles: OHLCVCandle[] = [];
-
-  for (const day of recentDays) {
-    const barsCount = targetTimeframe === '4H' ? 2 : targetTimeframe === '1H' ? 6 : 12;
-    const volPerBar = Math.round(day.volume / barsCount);
-    const range = day.high - day.low;
-    const isDayUp = day.close >= day.open;
-
-    let prevClose = day.open;
-
-    for (let b = 0; b < barsCount; b++) {
-      const progress = (b + 1) / barsCount;
-      const targetMid = isDayUp
-        ? day.open + (day.close - day.open) * progress
-        : day.open - (day.open - day.close) * progress;
-
-      const barOpen = prevClose;
-      const isBarUp = b % 2 === (isDayUp ? 0 : 1);
-      const wiggle = (range / barsCount) * 0.35;
-      const barClose = b === barsCount - 1 ? day.close : Number((targetMid + (isBarUp ? wiggle : -wiggle)).toFixed(2));
-      const barHigh = Number((Math.max(barOpen, barClose) + Math.abs(wiggle * 0.5)).toFixed(2));
-      const barLow = Number((Math.min(barOpen, barClose) - Math.abs(wiggle * 0.5)).toFixed(2));
-
-      prevClose = barClose;
-
-      const totalMinutes = Math.floor(b * (375 / barsCount));
-      const hour = 9 + Math.floor((15 + totalMinutes) / 60);
-      const minute = (15 + totalMinutes) % 60;
-      const timeStr = `${day.timestamp} ${String(hour).padStart(2, '0')}:${String(minute).padStart(2, '0')}`;
-      const unix = day.timeUnix + (b * Math.floor(22500 / barsCount));
-
-      intradayCandles.push({
-        timestamp: timeStr,
-        timeUnix: unix,
-        open: barOpen,
-        high: Math.min(day.high, Math.max(barHigh, barOpen, barClose)),
-        low: Math.max(day.low, Math.min(barLow, barOpen, barClose)),
-        close: barClose,
-        volume: volPerBar
-      });
-    }
-  }
-
-  return intradayCandles;
+  // Sub-daily timeframes (4H, 1H, 15M) MUST come from genuine intraday candle feeds.
+  // Never fabricate intraday candles from daily OHLCV data.
+  return [];
 }

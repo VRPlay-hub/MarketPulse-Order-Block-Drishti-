@@ -146,7 +146,7 @@ export function HistoricalAnalysis({ stocks, onSelectStock }: HistoricalAnalysis
       <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 pb-4 border-b border-slate-800">
         <div>
           <h1 className="text-xl font-bold tracking-tight text-white">
-            Historical Analysis & Institutional Backtesting
+            Historical Analysis &amp; Rule-Based Backtesting
           </h1>
           <p className="text-xs text-slate-400 mt-0.5">
             Bi-directional walk-forward simulation with realistic order fill assumptions, friction modeling & RFC 4180 reporting
@@ -199,35 +199,54 @@ export function HistoricalAnalysis({ stocks, onSelectStock }: HistoricalAnalysis
         </div>
       )}
 
-      {/* Live / Demo Notice Callout */}
-      {stocks.some(s => s.feedStatus === 'LIVE' || s.isDemoData === false) ? (
-        <div className="flex items-center justify-between px-3.5 py-2 rounded bg-emerald-950/40 border border-emerald-600/40 text-xs text-emerald-200">
-          <div className="flex items-center gap-2">
-            <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-emerald-500 text-slate-950 uppercase shrink-0">
-              LIVE UPSTOX MARKET DATA (NSE)
-            </span>
-            <span className="text-slate-300">
-              Backtesting engine executing against genuine historical OHLCV candles retrieved via Upstox API v2.
-            </span>
+      {/* Accurate Dataset Notice Callout */}
+      {(() => {
+        const isUpstoxMode = stocks.some(s => s.isDemoData === false);
+        const candleCount = currentStock?.candles1D?.length || 0;
+        if (!isUpstoxMode) {
+          return (
+            <div className="flex items-center justify-between px-3.5 py-2 rounded bg-amber-950/40 border border-amber-600/40 text-xs text-amber-200">
+              <div className="flex items-center gap-2">
+                <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-amber-500 text-slate-950 uppercase shrink-0">
+                  DEMO DATA — NOT LIVE MARKET DATA
+                </span>
+                <span className="text-slate-300">
+                  Backtest equity curves, win rates, and order block fills are generated from synthetic historical candles. Not genuine NSE execution records.
+                </span>
+              </div>
+              <span className="font-mono text-amber-400 text-[10px] hidden sm:inline">DEMO SIMULATION</span>
+            </div>
+          );
+        }
+        if (candleCount === 0) {
+          return (
+            <div className="flex items-center justify-between px-3.5 py-2 rounded bg-rose-950/40 border border-rose-600/40 text-xs text-rose-200">
+              <div className="flex items-center gap-2">
+                <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-rose-500 text-white uppercase shrink-0">
+                  CANDLES UNAVAILABLE
+                </span>
+                <span className="text-slate-300">
+                  No genuine historical OHLCV candles are currently loaded for {currentStock?.symbol || selectedSymbol}. Synthetic fallback is disabled.
+                </span>
+              </div>
+              <span className="font-mono text-rose-400 text-[10px] hidden sm:inline">NO SYNTHETIC FALLBACK</span>
+            </div>
+          );
+        }
+        return (
+          <div className="flex items-center justify-between px-3.5 py-2 rounded bg-emerald-950/40 border border-emerald-600/40 text-xs text-emerald-200">
+            <div className="flex items-center gap-2">
+              <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-emerald-500 text-slate-950 uppercase shrink-0">
+                REAL HISTORICAL CANDLES
+              </span>
+              <span className="text-slate-300">
+                Backtest engine executing against {candleCount} genuine daily OHLCV candles for {currentStock?.symbol || selectedSymbol} from Upstox API v2.
+              </span>
+            </div>
+            <span className="font-mono text-emerald-400 text-[10px] hidden sm:inline">UPSTOX DATASET</span>
           </div>
-          <span className="font-mono text-emerald-400 text-[10px] hidden sm:inline flex items-center gap-1.5">
-            <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse"></span>
-            AUTHENTICATED DATASET
-          </span>
-        </div>
-      ) : (
-        <div className="flex items-center justify-between px-3.5 py-2 rounded bg-amber-950/40 border border-amber-600/40 text-xs text-amber-200">
-          <div className="flex items-center gap-2">
-            <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-amber-500 text-slate-950 uppercase shrink-0">
-              DEMO DATA — NOT LIVE MARKET DATA
-            </span>
-            <span className="text-slate-300">
-              Backtest equity curves, win rates, and order block fills are generated from synthetic historical candles. Not genuine NSE execution records.
-            </span>
-          </div>
-          <span className="font-mono text-amber-400 text-[10px] hidden sm:inline">DEMO SIMULATION</span>
-        </div>
-      )}
+        );
+      })()}
 
       {/* Legal & Methodological safeguard */}
       <div className="bg-amber-950/30 border border-amber-900/50 rounded p-3 text-xs text-amber-200/90 flex items-start gap-2.5">
@@ -677,7 +696,9 @@ export function HistoricalAnalysis({ stocks, onSelectStock }: HistoricalAnalysis
         {/* Trade Table */}
         {displayedTrades.length === 0 ? (
           <div className="py-10 text-center text-xs text-slate-500 font-mono">
-            {trades.length === 0
+            {currentStock?.isDemoData === false && (currentStock?.candles1D?.length || 0) === 0
+              ? `No genuine historical OHLCV candles available for ${currentStock?.symbol || selectedSymbol}. Load candles or import a CSV dataset to run backtesting.`
+              : trades.length === 0
               ? 'No trade signals met the displacement & retest thresholds for this security. Try adjusting displacement or R:R parameters.'
               : `No trades match the active filter (${tradeFilter}).`}
           </div>

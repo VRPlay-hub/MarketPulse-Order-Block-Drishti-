@@ -2,6 +2,12 @@ import { useState } from 'react';
 import { Bookmark, Plus, Trash2, Eye, ExternalLink, X, Check } from 'lucide-react';
 import type { Watchlist, StockQuote } from '../../types/market.js';
 import type { AppUser } from '../../services/authService.ts';
+import {
+  formatPriceINR,
+  formatSignedPercent,
+  getPriceChangeColorClass,
+  getScoreColorClass
+} from '../../utils/marketFormat.js';
 
 interface WatchlistManagerProps {
   watchlists: Watchlist[];
@@ -60,7 +66,7 @@ export function WatchlistManager({
             )}
           </div>
           <p className="text-xs text-slate-400 mt-0.5">
-            Organize institutional equities, monitor real-time rule signals & track priority order block setups
+            Organize tracked NSE equities, monitor rule-based signals &amp; review order block setups
           </p>
         </div>
 
@@ -73,35 +79,63 @@ export function WatchlistManager({
         </button>
       </div>
 
-      {/* Live / Demo Notice Callout */}
-      {stocks.some(s => s.feedStatus === 'LIVE' || s.isDemoData === false) ? (
-        <div className="flex items-center justify-between px-3.5 py-2 rounded bg-emerald-950/40 border border-emerald-600/40 text-xs text-emerald-200">
-          <div className="flex items-center gap-2">
-            <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-emerald-500 text-slate-950 uppercase shrink-0">
-              LIVE UPSTOX MARKET DATA (NSE)
-            </span>
-            <span className="text-slate-300">
-              Watchlist constituent prices, volume statistics, and algorithmic scores calculated from live Upstox data.
+      {/* Accurate Feed State Callout */}
+      {(() => {
+        const isUpstoxMode = stocks.some(s => s.isDemoData === false);
+        const allUnavailable = isUpstoxMode && stocks.every(s => s.dataAvailable === false);
+        const anyClosed = isUpstoxMode && stocks.some(s => s.feedStatus === 'MARKET_CLOSED');
+        if (!isUpstoxMode) {
+          return (
+            <div className="flex items-center justify-between px-3.5 py-2 rounded bg-amber-950/40 border border-amber-600/40 text-xs text-amber-200">
+              <div className="flex items-center gap-2">
+                <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-amber-500 text-slate-950 uppercase shrink-0">
+                  DEMO DATA — NOT LIVE MARKET DATA
+                </span>
+                <span className="text-slate-300">
+                  Watchlist constituent prices, volume baselines, and rule-based scores are simulated demonstration values. Not genuine NSE quotes.
+                </span>
+              </div>
+              <span className="font-mono text-amber-400 text-[10px] hidden sm:inline">DEMO SIMULATION</span>
+            </div>
+          );
+        }
+        if (allUnavailable) {
+          return (
+            <div className="flex items-center justify-between px-3.5 py-2 rounded bg-rose-950/40 border border-rose-600/40 text-xs text-rose-200">
+              <div className="flex items-center gap-2">
+                <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-rose-500 text-white uppercase shrink-0">
+                  DATA UNAVAILABLE
+                </span>
+                <span className="text-slate-300">
+                  Upstox quotes are currently unavailable for watchlist symbols. No synthetic values are substituted.
+                </span>
+              </div>
+              <span className="font-mono text-rose-400 text-[10px] hidden sm:inline">NO SYNTHETIC FALLBACK</span>
+            </div>
+          );
+        }
+        return (
+          <div className={`flex items-center justify-between px-3.5 py-2 rounded text-xs ${
+            anyClosed
+              ? 'bg-sky-950/40 border border-sky-600/40 text-sky-200'
+              : 'bg-emerald-950/40 border border-emerald-600/40 text-emerald-200'
+          }`}>
+            <div className="flex items-center gap-2">
+              <span className={`px-2 py-0.5 rounded text-[10px] font-bold uppercase shrink-0 ${
+                anyClosed ? 'bg-sky-500 text-slate-950' : 'bg-emerald-500 text-slate-950'
+              }`}>
+                {anyClosed ? 'MARKET CLOSED — UPSTOX DATA' : 'UPSTOX QUOTES (NSE)'}
+              </span>
+              <span className="text-slate-300">
+                Watchlist constituent prices and rule-based scores derived from genuine Upstox API v2 responses (cached periodic refresh).
+              </span>
+            </div>
+            <span className={`font-mono text-[10px] hidden sm:inline ${anyClosed ? 'text-sky-400' : 'text-emerald-400'}`}>
+              CACHED QUOTES
             </span>
           </div>
-          <span className="font-mono text-emerald-400 text-[10px] hidden sm:inline flex items-center gap-1.5">
-            <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse"></span>
-            LIVE BROKER STREAM
-          </span>
-        </div>
-      ) : (
-        <div className="flex items-center justify-between px-3.5 py-2 rounded bg-amber-950/40 border border-amber-600/40 text-xs text-amber-200">
-          <div className="flex items-center gap-2">
-            <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-amber-500 text-slate-950 uppercase shrink-0">
-              DEMO DATA — NOT LIVE MARKET DATA
-            </span>
-            <span className="text-slate-300">
-              Watchlist constituent prices, volume baselines, and institutional scoring are simulated demonstration values. Not live NSE market quotes.
-            </span>
-          </div>
-          <span className="font-mono text-amber-400 text-[10px] hidden sm:inline">DEMO SIMULATION</span>
-        </div>
-      )}
+        );
+      })()}
 
       {/* Watchlist Tabs */}
       <div className="flex items-center gap-2 border-b border-slate-800 overflow-x-auto pb-1">
@@ -211,7 +245,8 @@ export function WatchlistManager({
                   </tr>
                 ) : (
                   wlStocks.map(stock => {
-                    const isUp = stock.change >= 0;
+                    const hasQuote = stock.dataAvailable !== false && stock.lastPrice > 0;
+                    const hasAnalytics = hasQuote && stock.analyticsAvailable !== false;
                     return (
                       <tr key={stock.symbol} className="hover:bg-slate-800/40">
                         <td className="py-2 px-3 font-bold text-white">
@@ -224,27 +259,39 @@ export function WatchlistManager({
                         </td>
                         <td className="py-2 px-3 font-sans text-slate-400">{stock.sector}</td>
                         <td className="py-2 px-3 text-right text-white tabular-nums">
-                          Rs. {stock.lastPrice.toFixed(2)}
+                          {hasQuote ? formatPriceINR(stock.lastPrice) : 'N/A'}
                         </td>
-                        <td className={`py-2 px-3 text-right font-semibold tabular-nums ${isUp ? 'text-emerald-400' : 'text-rose-400'}`}>
-                          {isUp ? '+' : ''}{stock.changePercent}%
+                        <td className={`py-2 px-3 text-right font-semibold tabular-nums ${hasQuote ? getPriceChangeColorClass(stock.change) : 'text-slate-500'}`}>
+                          {hasQuote ? formatSignedPercent(stock.changePercent) : 'N/A'}
                         </td>
-                        <td className="py-2 px-3 text-right tabular-nums">{stock.relativeVolume}x</td>
+                        <td className="py-2 px-3 text-right tabular-nums">
+                          {hasAnalytics && stock.relativeVolume > 0 ? `${stock.relativeVolume}x` : <span className="text-slate-500">N/A</span>}
+                        </td>
                         <td className="py-2 px-3 text-center tabular-nums font-semibold">
-                          <span className={stock.score.totalScore > 0 ? 'text-emerald-400' : stock.score.totalScore < 0 ? 'text-rose-400' : 'text-slate-400'}>
-                            {stock.score.totalScore > 0 ? '+' : ''}{stock.score.totalScore}
-                          </span>
+                          {hasAnalytics ? (
+                            <span className={getScoreColorClass(stock.score.totalScore)}>
+                              {stock.score.totalScore > 0 ? '+' : ''}{stock.score.totalScore}
+                            </span>
+                          ) : (
+                            <span className="text-slate-500">N/A</span>
+                          )}
                         </td>
                         <td className="py-2 px-3 text-center">
-                          <span className={`text-[10px] px-2 py-0.5 rounded font-semibold ${
-                            stock.bias === 'BULLISH'
-                              ? 'bg-emerald-950 text-emerald-400'
-                              : stock.bias === 'BEARISH'
-                              ? 'bg-rose-950 text-rose-400'
-                              : 'bg-slate-800 text-slate-400'
-                          }`}>
-                            {stock.bias}
-                          </span>
+                          {hasAnalytics ? (
+                            <span className={`text-[10px] px-2 py-0.5 rounded font-semibold ${
+                              stock.bias === 'BULLISH'
+                                ? 'bg-emerald-950 text-emerald-400'
+                                : stock.bias === 'BEARISH'
+                                ? 'bg-rose-950 text-rose-400'
+                                : 'bg-slate-800 text-slate-400'
+                            }`}>
+                              {stock.bias}
+                            </span>
+                          ) : (
+                            <span className="text-[10px] px-2 py-0.5 rounded font-semibold bg-slate-900 text-slate-500">
+                              N/A
+                            </span>
+                          )}
                         </td>
                         <td className="py-2 px-3 text-right">
                           <div className="flex items-center justify-end gap-2">

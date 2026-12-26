@@ -11,6 +11,12 @@ import {
   X
 } from 'lucide-react';
 import type { StockQuote, MarketDirection, Watchlist } from '../../types/market.js';
+import {
+  formatPriceINR,
+  formatSignedPercent,
+  getPriceChangeColorClass,
+  getScoreColorClass
+} from '../../utils/marketFormat.js';
 
 interface MarketScannerProps {
   stocks: StockQuote[];
@@ -51,12 +57,12 @@ export function MarketScanner({
 
       const matchSector = selectedSector === 'ALL' || stock.sector === selectedSector;
       const matchBias = selectedBias === 'ALL' || stock.bias === selectedBias;
-      const matchRelVol = stock.relativeVolume >= minRelVol;
+      const matchRelVol = minRelVol === 0 || (stock.analyticsAvailable !== false && stock.relativeVolume >= minRelVol);
 
       // Preset filters
       let matchPreset = true;
       if (preset === 'VOLUME_SURGE') {
-        matchPreset = stock.relativeVolume >= 1.4;
+        matchPreset = stock.analyticsAvailable !== false && stock.relativeVolume >= 1.4;
       } else if (preset === 'BULL_DEMAND') {
         matchPreset = stock.activeOrderBlocks.some(ob => ob.direction === 'BULLISH_DEMAND' && ob.status === 'FRESH');
       } else if (preset === 'BEAR_SUPPLY') {
@@ -80,7 +86,7 @@ export function MarketScanner({
       }
       return sortAsc ? (valA - valB) : (valB - valA);
     });
-  }, [stocks, searchQuery, selectedSector, selectedBias, minRelVol, sortField, sortAsc]);
+  }, [stocks, searchQuery, selectedSector, selectedBias, minRelVol, preset, sortField, sortAsc]);
 
   const handleSort = (field: SortField) => {
     if (sortField === field) {
@@ -144,7 +150,7 @@ export function MarketScanner({
         <div>
           <h1 className="text-xl font-bold tracking-tight text-white">NSE Market Scanner</h1>
           <p className="text-xs text-slate-400 mt-0.5">
-            Real-time rule filtering by relative volume, percentage displacement, structural trend & momentum score
+            Rule-based filtering by relative volume, percentage displacement, structural trend &amp; momentum score
           </p>
         </div>
 
@@ -159,35 +165,88 @@ export function MarketScanner({
         </div>
       </div>
 
-      {/* Live / Demo Data Banner */}
-      {stocks.some(s => s.feedStatus === 'LIVE' || s.isDemoData === false) ? (
-        <div className="flex items-center justify-between px-3.5 py-2 rounded bg-emerald-950/40 border border-emerald-600/40 text-xs text-emerald-200">
-          <div className="flex items-center gap-2">
-            <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-emerald-500 text-slate-950 uppercase shrink-0">
-              LIVE UPSTOX MARKET DATA (NSE)
-            </span>
-            <span className="text-slate-300">
-              Real-time scanner evaluating genuine NSE equity prices, volume surges, and order block imbalances.
-            </span>
+      {/* Accurate Feed State Banner */}
+      {(() => {
+        const isUpstoxMode = stocks.some(s => s.isDemoData === false);
+        const allUnavailable = isUpstoxMode && stocks.every(s => s.dataAvailable === false);
+        const anyClosed = isUpstoxMode && stocks.some(s => s.feedStatus === 'MARKET_CLOSED');
+        const anyStale = isUpstoxMode && stocks.some(s => s.feedStatus === 'STALE');
+        const analyticsReady = stocks.filter(s => s.analyticsAvailable !== false).length;
+
+        if (!isUpstoxMode) {
+          return (
+            <div className="flex items-center justify-between px-3.5 py-2 rounded bg-amber-950/40 border border-amber-600/40 text-xs text-amber-200">
+              <div className="flex items-center gap-2">
+                <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-amber-500 text-slate-950 uppercase shrink-0">
+                  DEMO DATA — NOT LIVE MARKET DATA
+                </span>
+                <span className="text-slate-300">
+                  Scanner results evaluate simulated prices and synthetic volume metrics for testing. Not genuine NSE quotes.
+                </span>
+              </div>
+              <span className="font-mono text-amber-400 text-[10px] hidden sm:inline">DEMO SIMULATION</span>
+            </div>
+          );
+        }
+        if (allUnavailable) {
+          return (
+            <div className="flex items-center justify-between px-3.5 py-2 rounded bg-rose-950/40 border border-rose-600/40 text-xs text-rose-200">
+              <div className="flex items-center gap-2">
+                <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-rose-500 text-white uppercase shrink-0">
+                  DATA UNAVAILABLE
+                </span>
+                <span className="text-slate-300">
+                  Upstox quotes could not be retrieved right now. Synthetic fallback values are disabled in production mode.
+                </span>
+              </div>
+              <span className="font-mono text-rose-400 text-[10px] hidden sm:inline">NO SYNTHETIC FALLBACK</span>
+            </div>
+          );
+        }
+        if (anyStale) {
+          return (
+            <div className="flex items-center justify-between px-3.5 py-2 rounded bg-amber-950/40 border border-amber-600/40 text-xs text-amber-200">
+              <div className="flex items-center gap-2">
+                <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-amber-500 text-slate-950 uppercase shrink-0">
+                  STALE DATA
+                </span>
+                <span className="text-slate-300">
+                  Latest Upstox market timestamp is older than threshold. Historical analytics loaded for {analyticsReady}/{stocks.length} symbols.
+                </span>
+              </div>
+              <span className="font-mono text-amber-400 text-[10px] hidden sm:inline">UPSTOX API v2</span>
+            </div>
+          );
+        }
+        if (anyClosed) {
+          return (
+            <div className="flex items-center justify-between px-3.5 py-2 rounded bg-sky-950/40 border border-sky-600/40 text-xs text-sky-200">
+              <div className="flex items-center gap-2">
+                <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-sky-500 text-slate-950 uppercase shrink-0">
+                  MARKET CLOSED
+                </span>
+                <span className="text-slate-300">
+                  Showing last available Upstox NSE closing prices. Historical candle analytics loaded for {analyticsReady}/{stocks.length} symbols.
+                </span>
+              </div>
+              <span className="font-mono text-sky-400 text-[10px] hidden sm:inline">LAST AVAILABLE CLOSE</span>
+            </div>
+          );
+        }
+        return (
+          <div className="flex items-center justify-between px-3.5 py-2 rounded bg-emerald-950/40 border border-emerald-600/40 text-xs text-emerald-200">
+            <div className="flex items-center gap-2">
+              <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-emerald-500 text-slate-950 uppercase shrink-0">
+                UPSTOX QUOTES (NSE)
+              </span>
+              <span className="text-slate-300">
+                Evaluating genuine Upstox quotes (cached periodic refresh). Historical candle analytics loaded for {analyticsReady}/{stocks.length} symbols.
+              </span>
+            </div>
+            <span className="font-mono text-emerald-400 text-[10px] hidden sm:inline">PERIODICALLY REFRESHED</span>
           </div>
-          <span className="font-mono text-emerald-400 text-[10px] hidden sm:inline flex items-center gap-1.5">
-            <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse"></span>
-            LIVE BROKER STREAM
-          </span>
-        </div>
-      ) : (
-        <div className="flex items-center justify-between px-3.5 py-2 rounded bg-amber-950/40 border border-amber-600/40 text-xs text-amber-200">
-          <div className="flex items-center gap-2">
-            <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-amber-500 text-slate-950 uppercase shrink-0">
-              DEMO DATA — NOT LIVE MARKET DATA
-            </span>
-            <span className="text-slate-300">
-              Scanner results evaluate simulated prices and synthetic volume metrics for testing. Not genuine live NSE quotes.
-            </span>
-          </div>
-          <span className="font-mono text-amber-400 text-[10px] hidden sm:inline">DEMO SIMULATION</span>
-        </div>
-      )}
+        );
+      })()}
 
       {/* Filter Toolbar */}
       <div className="bg-slate-900/60 border border-slate-800 rounded p-3.5 space-y-3">
@@ -361,7 +420,8 @@ export function MarketScanner({
                 </tr>
               ) : (
                 filteredStocks.map((stock) => {
-                  const isUp = stock.change >= 0;
+                  const hasQuote = stock.dataAvailable !== false && stock.lastPrice > 0;
+                  const hasAnalytics = hasQuote && stock.analyticsAvailable !== false;
                   return (
                     <tr
                       key={stock.symbol}
@@ -382,38 +442,50 @@ export function MarketScanner({
                         {stock.sector}
                       </td>
                       <td className="py-2 px-3 text-right text-white font-medium tabular-nums">
-                        Rs. {stock.lastPrice.toLocaleString('en-IN', { minimumFractionDigits: 2 })}
+                        {hasQuote ? formatPriceINR(stock.lastPrice) : 'N/A'}
                       </td>
-                      <td className={`py-2 px-3 text-right font-semibold tabular-nums ${isUp ? 'text-emerald-400' : 'text-rose-400'}`}>
-                        {isUp ? '+' : ''}{stock.changePercent}%
+                      <td className={`py-2 px-3 text-right font-semibold tabular-nums ${hasQuote ? getPriceChangeColorClass(stock.change) : 'text-slate-500'}`}>
+                        {hasQuote ? formatSignedPercent(stock.changePercent) : 'N/A'}
                       </td>
                       <td className="py-2 px-3 text-right text-slate-400 tabular-nums text-[11px]">
-                        {(stock.volume / 100000).toFixed(2)}L
+                        {hasQuote && stock.volume > 0 ? `${(stock.volume / 100000).toFixed(2)}L` : 'N/A'}
                       </td>
                       <td className="py-2 px-3 text-right tabular-nums">
-                        <span className={`px-1.5 py-0.5 rounded text-[11px] font-semibold ${
-                          stock.relativeVolume >= 1.5 ? 'bg-amber-950/80 text-amber-300 border border-amber-800' : 'text-slate-300'
-                        }`}>
-                          {stock.relativeVolume}x
-                        </span>
+                        {hasAnalytics && stock.relativeVolume > 0 ? (
+                          <span className={`px-1.5 py-0.5 rounded text-[11px] font-semibold ${
+                            stock.relativeVolume >= 1.5 ? 'bg-amber-950/80 text-amber-300 border border-amber-800' : 'text-slate-300'
+                          }`}>
+                            {stock.relativeVolume}x
+                          </span>
+                        ) : (
+                          <span className="text-slate-500 text-[11px]">N/A</span>
+                        )}
                       </td>
                       <td className="py-2 px-3 text-center tabular-nums">
-                        <span className={`font-semibold ${
-                          stock.score.totalScore > 0 ? 'text-emerald-400' : stock.score.totalScore < 0 ? 'text-rose-400' : 'text-slate-400'
-                        }`}>
-                          {stock.score.totalScore > 0 ? '+' : ''}{stock.score.totalScore}
-                        </span>
+                        {hasAnalytics ? (
+                          <span className={`font-semibold ${getScoreColorClass(stock.score.totalScore)}`}>
+                            {stock.score.totalScore > 0 ? '+' : ''}{stock.score.totalScore}
+                          </span>
+                        ) : (
+                          <span className="text-slate-500 text-[11px]">N/A</span>
+                        )}
                       </td>
                       <td className="py-2 px-3 text-center">
-                        <span className={`text-[10px] font-semibold px-2 py-0.5 rounded ${
-                          stock.bias === 'BULLISH'
-                            ? 'bg-emerald-950 text-emerald-400 border border-emerald-800'
-                            : stock.bias === 'BEARISH'
-                            ? 'bg-rose-950 text-rose-400 border border-rose-800'
-                            : 'bg-slate-800 text-slate-400'
-                        }`}>
-                          {stock.bias}
-                        </span>
+                        {hasAnalytics ? (
+                          <span className={`text-[10px] font-semibold px-2 py-0.5 rounded ${
+                            stock.bias === 'BULLISH'
+                              ? 'bg-emerald-950 text-emerald-400 border border-emerald-800'
+                              : stock.bias === 'BEARISH'
+                              ? 'bg-rose-950 text-rose-400 border border-rose-800'
+                              : 'bg-slate-800 text-slate-400'
+                          }`}>
+                            {stock.bias}
+                          </span>
+                        ) : (
+                          <span className="text-[10px] font-semibold px-2 py-0.5 rounded bg-slate-900 text-slate-500 border border-slate-800">
+                            N/A
+                          </span>
+                        )}
                       </td>
                       <td className="py-2 px-3 text-right">
                         <div className="flex items-center justify-end gap-1.5">
@@ -468,20 +540,24 @@ export function MarketScanner({
                 <div className="bg-slate-900/80 p-3 rounded border border-slate-800">
                   <span className="text-[11px] text-slate-400 font-mono">Last Price</span>
                   <div className="text-lg font-bold text-white font-mono tabular-nums">
-                    Rs. {selectedStockForDetail.lastPrice.toFixed(2)}
+                    {selectedStockForDetail.dataAvailable !== false ? formatPriceINR(selectedStockForDetail.lastPrice) : 'N/A'}
                   </div>
-                  <div className={`text-xs font-semibold font-mono ${selectedStockForDetail.change >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
-                    {selectedStockForDetail.change >= 0 ? '+' : ''}{selectedStockForDetail.changePercent}%
+                  <div className={`text-xs font-semibold font-mono ${selectedStockForDetail.dataAvailable !== false ? getPriceChangeColorClass(selectedStockForDetail.change) : 'text-slate-500'}`}>
+                    {selectedStockForDetail.dataAvailable !== false ? formatSignedPercent(selectedStockForDetail.changePercent) : 'N/A'}
                   </div>
                 </div>
 
                 <div className="bg-slate-900/80 p-3 rounded border border-slate-800">
                   <span className="text-[11px] text-slate-400 font-mono">Normalized Strength Score</span>
-                  <div className={`text-lg font-bold font-mono tabular-nums ${selectedStockForDetail.score.totalScore >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
-                    {selectedStockForDetail.score.totalScore > 0 ? '+' : ''}{selectedStockForDetail.score.totalScore}/100
+                  <div className={`text-lg font-bold font-mono tabular-nums ${selectedStockForDetail.analyticsAvailable !== false ? getScoreColorClass(selectedStockForDetail.score.totalScore) : 'text-slate-500'}`}>
+                    {selectedStockForDetail.analyticsAvailable !== false
+                      ? `${selectedStockForDetail.score.totalScore > 0 ? '+' : ''}${selectedStockForDetail.score.totalScore}/100`
+                      : 'N/A'}
                   </div>
                   <div className="text-xs text-slate-400 font-mono">
-                    Bias: {selectedStockForDetail.bias}
+                    {selectedStockForDetail.analyticsAvailable !== false
+                      ? `Bias: ${selectedStockForDetail.bias}`
+                      : (selectedStockForDetail.analyticsNotice || 'Historical candles unavailable')}
                   </div>
                 </div>
               </div>

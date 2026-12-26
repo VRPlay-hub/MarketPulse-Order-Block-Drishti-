@@ -18,7 +18,7 @@ export function PublicOverviewModal({ isOpen, onClose }: PublicOverviewModalProp
             </div>
             <div>
               <h2 className="text-base font-bold text-white">MarketPulse India — Platform Architecture & Methodology</h2>
-              <p className="text-xs text-slate-400">Institutional Market Intelligence Workstation for Indian Equities</p>
+              <p className="text-xs text-slate-400">Rule-Based Market Research Workstation for Tracked Indian Equities</p>
             </div>
           </div>
           <button onClick={onClose} className="p-1 text-slate-400 hover:text-white rounded">

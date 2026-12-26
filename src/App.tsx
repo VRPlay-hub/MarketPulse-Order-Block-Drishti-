@@ -18,7 +18,7 @@ import { PublicOverviewModal } from './components/common/PublicOverviewModal.js'
 import { AuthModal } from './components/auth/AuthModal.js';
 import { LoginGate, type AuthGateStatus } from './components/auth/LoginGate.js';
 
-import { MOCK_SECTORS } from './data/mockMarketData.js';
+import { useMemo } from 'react';
 import type {
   StockQuote,
   Watchlist,
@@ -28,12 +28,15 @@ import type {
   MarketIndexSummary
 } from './types/market.js';
 import {
-  detectOrderBlocks,
-  detectLiquidityLevels,
-  calculateMarketScore,
   calculatePercentageChange,
-  calculateRelativeVolume
+  deriveStockAnalyticsFromCandles
 } from './utils/calculations.js';
+import {
+  deriveSectorsFromStocks,
+  getMarketSessionInfo,
+  resolveCollectionFeedState,
+  type MarketFeedState
+} from './utils/marketFormat.js';
 import {
   initializeAuth,
   subscribeAuth,
@@ -58,7 +61,8 @@ import {
   fetchProviderStatus,
   verifyOwnerAccess,
   setOnAuthFailureHandler,
-  ApiAuthError
+  ApiAuthError,
+  type ProviderClientStatus
 } from './services/marketDataClient.ts';
 
 export default function App() {
@@ -69,6 +73,14 @@ export default function App() {
   const [indices, setIndices] = useState<MarketIndexSummary[]>([]);
   const [dataSource, setDataSource] = useState<DataSourceType>('DEMO_SYNTHETIC');
   const [lastTickTime, setLastTickTime] = useState<string | undefined>(undefined);
+  const [providerStatus, setProviderStatus] = useState<ProviderClientStatus | null>(null);
+  const [feedState, setFeedState] = useState<MarketFeedState>('DEMO_MODE');
+  const [refreshIntervalSec, setRefreshIntervalSec] = useState<number>(30);
+  const [isRefreshing, setIsRefreshing] = useState<boolean>(false);
+  const [isPageVisible, setIsPageVisible] = useState<boolean>(
+    typeof document !== 'undefined' ? !document.hidden : true
+  );
+  const isHydratingRef = useRef<boolean>(false);
 
   // Authentication & Persistence State (fail closed until server verifies Google ID token)
   const [currentUser, setCurrentUser] = useState<AppUser | null>(null);
@@ -97,6 +109,8 @@ export default function App() {
     setTrades([]);
     setChartPreferences(undefined);
     setLastTickTime(undefined);
+    setProviderStatus(null);
+    setFeedState('DEMO_MODE');
     setDataSource('DEMO_SYNTHETIC');
     setIsCloudConnected(false);
     setIsAuthModalOpen(false);
@@ -128,44 +142,97 @@ export default function App() {
     }
   }, []);
 
+  // Progressively hydrate genuine Upstox daily candles for all 24 tracked securities in bounded batches
+  // (keeps every Cloudflare Worker invocation well under the 50 subrequest limit)
+  const hydrateAllCandlesBounded = useCallback(async (initialQuotes: StockQuote[]) => {
+    if (isHydratingRef.current) return;
+    if (initialQuotes.every(q => q.isDemoData === true)) return;
+    if (initialQuotes.every(q => q.candlesAvailable === true)) return;
+
+    isHydratingRef.current = true;
+    const batchSize = 8;
+    try {
+      for (let offset = 0; offset < initialQuotes.length; offset += batchSize) {
+        const slice = initialQuotes.slice(offset, offset + batchSize);
+        if (slice.every(q => q.candlesAvailable === true)) continue;
+        const hydrated = await fetchMarketQuotes(undefined, {
+          hydrateCandles: true,
+          batchOffset: offset,
+          batchLimit: batchSize
+        });
+        if (hydrated && hydrated.length > 0) {
+          setStocks(hydrated);
+        }
+      }
+    } catch (err) {
+      if (!(err instanceof ApiAuthError)) {
+        console.warn('Progressive candle hydration interrupted:', err);
+      }
+    } finally {
+      isHydratingRef.current = false;
+    }
+  }, []);
+
   // Fetch protected market data from backend after authorization succeeds
-  const loadProtectedMarketData = useCallback(async () => {
+  const loadProtectedMarketData = useCallback(async (forceRefresh = false) => {
+    setIsRefreshing(true);
     try {
       const [status, latestIndices, latestQuotes] = await Promise.all([
         fetchProviderStatus(),
         fetchMarketIndices(),
-        fetchMarketQuotes()
+        fetchMarketQuotes(undefined, { forceRefresh })
       ]);
 
+      setProviderStatus(status);
       if (status?.lastTickTime) {
         setLastTickTime(status.lastTickTime);
       }
-      if (status?.isRealTime) {
-        setDataSource('LIVE_UPSTOX');
-      } else {
-        setDataSource('DEMO_SYNTHETIC');
-      }
+
+      const isUpstoxProvider = status?.providerId === 'upstox' && status?.isConfigured;
+      const nextDataSource: DataSourceType = isUpstoxProvider ? 'LIVE_UPSTOX' : 'DEMO_SYNTHETIC';
+      setDataSource(nextDataSource);
 
       if (latestIndices && latestIndices.length > 0) {
         setIndices(latestIndices);
-        if (latestIndices.some(idx => idx.feedStatus === 'LIVE' || idx.isDemoData === false)) {
-          setDataSource('LIVE_UPSTOX');
-        }
       }
 
       if (latestQuotes && latestQuotes.length > 0) {
         setStocks(latestQuotes);
-        if (latestQuotes.some(q => q.feedStatus === 'LIVE' || q.isDemoData === false)) {
-          setDataSource('LIVE_UPSTOX');
+        if (isUpstoxProvider) {
+          const allUnavailable = latestQuotes.every(q => q.dataAvailable === false);
+          if (allUnavailable) {
+            setFeedState('DATA_UNAVAILABLE');
+          } else {
+            const resolved = resolveCollectionFeedState({
+              dataSource: nextDataSource,
+              stocks: latestQuotes,
+              indices: latestIndices || [],
+              feedState: status?.feedState,
+              isPollingActive: refreshIntervalSec > 0 && getMarketSessionInfo().isOpen
+            });
+            setFeedState(resolved);
+            // Trigger bounded real candle hydration for any uncached securities
+            if (latestQuotes.some(q => q.dataAvailable !== false && !q.candlesAvailable)) {
+              void hydrateAllCandlesBounded(latestQuotes);
+            }
+          }
+        } else {
+          setFeedState('DEMO_MODE');
         }
+      } else if (isUpstoxProvider) {
+        setFeedState('DATA_UNAVAILABLE');
+      } else {
+        setFeedState('DEMO_MODE');
       }
     } catch (err) {
       if (err instanceof ApiAuthError) {
         return; // Global auth failure handler locks the screen
       }
       console.error('Failed to load market data:', err);
+    } finally {
+      setIsRefreshing(false);
     }
-  }, []);
+  }, [hydrateAllCandlesBounded, refreshIntervalSec]);
 
   // Verify signed-in Google user against backend /api/market/auth/verify
   const runServerAuthorization = useCallback(async (user: AppUser) => {
@@ -268,6 +335,36 @@ export default function App() {
     };
   }, [clearPrivateState, runServerAuthorization]);
 
+  // Track browser tab visibility so polling pauses when hidden
+  useEffect(() => {
+    const onVisibilityChange = () => {
+      setIsPageVisible(!document.hidden);
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => document.removeEventListener('visibilitychange', onVisibilityChange);
+  }, []);
+
+  // Periodic quote refresh strictly during NSE market hours when tab is visible and Upstox is configured
+  const isPollingEligible =
+    authGateStatus === 'authorized' &&
+    dataSource === 'LIVE_UPSTOX' &&
+    refreshIntervalSec > 0 &&
+    isPageVisible &&
+    getMarketSessionInfo().isOpen;
+
+  useEffect(() => {
+    if (!isPollingEligible) return;
+    const timer = window.setInterval(() => {
+      if (!document.hidden && getMarketSessionInfo().isOpen) {
+        void loadProtectedMarketData(false);
+      }
+    }, refreshIntervalSec * 1000);
+    return () => window.clearInterval(timer);
+  }, [isPollingEligible, refreshIntervalSec, loadProtectedMarketData]);
+
+  // Dynamic sectors derived strictly from active stocks list (never hardcoded MOCK_SECTORS in production)
+  const derivedSectors = useMemo(() => deriveSectorsFromStocks(stocks), [stocks]);
+
   // Sync theme with HTML root class
   useEffect(() => {
     if (theme === 'dark') {
@@ -369,28 +466,18 @@ export default function App() {
     const previous = candles[candles.length - 2];
     const change = Number((latest.close - previous.close).toFixed(2));
     const changePercent = calculatePercentageChange(latest.close, previous.close);
-    const avgVol = Math.round(candles.slice(-20).reduce((acc, c) => acc + c.volume, 0) / Math.min(20, candles.length));
-    const relativeVolume = calculateRelativeVolume(latest.volume, avgVol);
-
-    const detectedOBs = detectOrderBlocks(candles, { symbol });
-    const detectedLiq = detectLiquidityLevels(candles, symbol);
-
-    const score = calculateMarketScore({
+    const analytics = deriveStockAnalyticsFromCandles({
+      symbol,
+      currentVolume: latest.volume,
       changePercent,
-      relativeVolume,
-      trend: 'MODERATE_UP',
-      hasRecentBullishOB: detectedOBs.some(o => o.direction === 'BULLISH_DEMAND'),
-      hasRecentBearishOB: detectedOBs.some(o => o.direction === 'BEARISH_SUPPLY'),
-      hasBullishSweep: detectedLiq.some(l => l.isSwept && l.levelType.includes('LOW')),
-      hasBearishSweep: detectedLiq.some(l => l.isSwept && l.levelType.includes('HIGH')),
-      hasBOS: detectedOBs.some(o => o.hasBreakOfStructure)
+      candles
     });
 
     const newStock: StockQuote = {
       symbol,
       companyName: `${symbol} (Custom CSV Import)`,
       sector: 'Custom Upload',
-      marketCapCr: 50000,
+      marketCapCr: 0,
       lastPrice: latest.close,
       previousClose: previous.close,
       open: latest.open,
@@ -399,19 +486,28 @@ export default function App() {
       change,
       changePercent,
       volume: latest.volume,
-      avgVolume20D: avgVol,
-      relativeVolume,
-      volatilityPercent: 1.5,
-      trend: 'MODERATE_UP',
-      bias: score.direction,
-      score,
-      activeOrderBlocks: detectedOBs,
-      liquidityLevels: detectedLiq,
-      candles1D: candles
+      avgVolume20D: analytics.avgVolume20D,
+      relativeVolume: analytics.relativeVolume,
+      volatilityPercent: analytics.volatilityPercent,
+      trend: analytics.trend,
+      bias: analytics.bias,
+      score: analytics.score,
+      activeOrderBlocks: analytics.activeOrderBlocks,
+      liquidityLevels: analytics.liquidityLevels,
+      candles1D: candles,
+      isDemoData: false,
+      dataAvailable: true,
+      analyticsAvailable: analytics.analyticsAvailable,
+      candlesAvailable: analytics.candlesAvailable,
+      candleCount: analytics.candleCount,
+      analyticsNotice: analytics.analyticsNotice,
+      feedStatus: 'HISTORICAL',
+      dataSource: 'Custom CSV Import'
     };
 
     setStocks(prev => [newStock, ...prev.filter(s => s.symbol !== symbol)]);
     setDataSource('CSV_UPLOADED');
+    setFeedState('CSV_DATASET');
     setActiveSymbol(symbol);
     setCurrentSection('chart');
   };
@@ -445,7 +541,13 @@ export default function App() {
   return (
     <div className={`min-h-screen ${theme === 'dark' ? 'bg-slate-950 text-slate-100' : 'bg-slate-50 text-slate-900'} flex flex-col font-sans selection:bg-sky-500 selection:text-white`}>
       {/* Risk Notice Banner */}
-      <RiskDisclaimerBanner dataSource={dataSource} lastTickTime={lastTickTime} />
+      <RiskDisclaimerBanner
+        dataSource={dataSource}
+        feedState={feedState}
+        lastTickTime={lastTickTime}
+        serverCheckedAt={providerStatus?.serverCheckedAt}
+        isPollingActive={isPollingEligible}
+      />
 
       {/* Top Navbar */}
       <Navbar
@@ -453,6 +555,7 @@ export default function App() {
         onToggleTheme={() => setTheme(prev => prev === 'dark' ? 'light' : 'dark')}
         indices={indices}
         dataSource={dataSource}
+        feedState={feedState}
         currentUser={currentUser}
         onOpenAuth={() => setIsAuthModalOpen(true)}
         onOpenImporter={() => setIsImporterOpen(true)}
@@ -478,10 +581,15 @@ export default function App() {
               <OverviewDashboard
                 indices={indices}
                 stocks={stocks}
-                sectors={MOCK_SECTORS}
+                sectors={derivedSectors}
                 watchlists={watchlists}
                 recentTrades={trades}
                 dataSource={dataSource}
+                feedState={feedState}
+                lastMarketTimestamp={providerStatus?.lastTickTime}
+                serverCheckedAt={providerStatus?.serverCheckedAt}
+                isRefreshing={isRefreshing}
+                onManualRefresh={() => void loadProtectedMarketData(true)}
                 onSelectStock={handleSelectStock}
                 onNavigate={(sec) => setCurrentSection(sec)}
                 onOpenImporter={() => setIsImporterOpen(true)}
@@ -513,7 +621,7 @@ export default function App() {
 
             {currentSection === 'xray' && (
               <MarketXRay
-                sectors={MOCK_SECTORS}
+                sectors={derivedSectors}
                 stocks={stocks}
                 onSelectStock={handleSelectStock}
               />
@@ -563,6 +671,9 @@ export default function App() {
             {currentSection === 'settings' && (
               <SettingsDataSources
                 dataSource={dataSource}
+                refreshIntervalSec={refreshIntervalSec}
+                onChangeRefreshInterval={setRefreshIntervalSec}
+                isPollingActive={isPollingEligible}
                 onOpenImporter={() => setIsImporterOpen(true)}
                 onResetData={handleResetData}
               />

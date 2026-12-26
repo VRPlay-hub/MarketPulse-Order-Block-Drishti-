@@ -107,8 +107,15 @@ export interface StockQuote {
   candles1H?: OHLCVCandle[];
   isDemoData?: boolean;
   demoNotice?: string;
-  feedStatus?: 'LIVE' | 'DELAYED' | 'HISTORICAL' | 'STALE' | 'SIMULATED';
+  dataAvailable?: boolean;
+  analyticsAvailable?: boolean;
+  candlesAvailable?: boolean;
+  candleCount?: number;
+  analyticsNotice?: string;
+  feedStatus?: 'LIVE' | 'DELAYED' | 'HISTORICAL' | 'STALE' | 'SIMULATED' | 'MARKET_CLOSED' | 'UNAVAILABLE';
   lastUpdated?: string;
+  marketTimestamp?: string;
+  serverCheckedAt?: string;
   dataSource?: string;
 }
 
@@ -125,6 +132,7 @@ export interface SectorSummary {
   avgVolumeMultiplier: number;
   sentiment: MarketDirection;
   weightInNifty: number;
+  constituentCount?: number;
 }
 
 export interface MarketIndexSummary {
@@ -141,8 +149,11 @@ export interface MarketIndexSummary {
   peRatio?: number;
   isDemoData?: boolean;
   demoNotice?: string;
-  feedStatus?: 'LIVE' | 'DELAYED' | 'HISTORICAL' | 'STALE' | 'SIMULATED';
+  dataAvailable?: boolean;
+  feedStatus?: 'LIVE' | 'DELAYED' | 'HISTORICAL' | 'STALE' | 'SIMULATED' | 'MARKET_CLOSED' | 'UNAVAILABLE';
   lastUpdated?: string;
+  marketTimestamp?: string;
+  serverCheckedAt?: string;
   dataSource?: string;
 }
 

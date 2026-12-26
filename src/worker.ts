@@ -218,7 +218,7 @@ export function createWorkerHandler(authOptions?: VerifyAuthOptions) {
           }
         }
 
-        // GET /api/market/quotes - Batched quotes with caching
+        // GET /api/market/quotes - Batched quotes with caching and optional bounded candle hydration
         if (pathname === '/api/market/quotes' && request.method === 'GET') {
           try {
             const provider = getMarketDataProvider(env);
@@ -227,7 +227,17 @@ export function createWorkerHandler(authOptions?: VerifyAuthOptions) {
               ? symbolsParam.split(',').map(s => s.trim().toUpperCase()).filter(Boolean)
               : [];
 
-            const quotes = await provider.getQuotes(symbols);
+            const hydrateCandles = searchParams.get('hydrateCandles') === '1' || searchParams.get('hydrateCandles') === 'true';
+            const batchOffset = parseInt(searchParams.get('batchOffset') || '0', 10);
+            const batchLimit = parseInt(searchParams.get('batchLimit') || '8', 10);
+            const forceRefresh = searchParams.get('refresh') === '1';
+
+            const quotes = await provider.getQuotes(symbols, {
+              hydrateCandles,
+              batchOffset: Number.isFinite(batchOffset) ? batchOffset : 0,
+              batchLimit: Number.isFinite(batchLimit) ? batchLimit : 8,
+              forceRefresh
+            });
             return jsonResponse(request, env, {
               success: true,
               count: quotes.length,

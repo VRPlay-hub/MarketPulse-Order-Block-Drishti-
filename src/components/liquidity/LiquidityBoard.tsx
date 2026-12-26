@@ -2,6 +2,12 @@ import { useState, useMemo, Fragment } from 'react';
 import { Layers, Sliders, Check, AlertCircle, ArrowRight, Eye, ChevronDown, ChevronUp } from 'lucide-react';
 import type { StockQuote, ScoringWeights } from '../../types/market.js';
 import { calculateMarketScore } from '../../utils/calculations.js';
+import {
+  formatPriceINR,
+  formatSignedPercent,
+  getPriceChangeColorClass,
+  getScoreColorClass
+} from '../../utils/marketFormat.js';
 
 interface LiquidityBoardProps {
   stocks: StockQuote[];
@@ -21,9 +27,21 @@ export function LiquidityBoard({ stocks, onSelectStock }: LiquidityBoardProps) {
 
   const [expandedSymbol, setExpandedSymbol] = useState<string | null>(null);
 
-  // Recalculate scores with active weights
+  // Recalculate scores with active weights while preserving unavailable status
   const scoredStocks = useMemo(() => {
     return stocks.map((stock) => {
+      const hasQuote = stock.dataAvailable !== false && stock.lastPrice > 0;
+      const hasCandles = Boolean(stock.candlesAvailable && stock.candles1D.length > 0);
+      const hasAnalytics = hasQuote && stock.analyticsAvailable !== false;
+
+      if (!hasAnalytics) {
+        return {
+          ...stock,
+          hasAnalytics: false,
+          dynamicScore: stock.score
+        };
+      }
+
       const hasBullOB = stock.activeOrderBlocks.some(o => o.direction === 'BULLISH_DEMAND' && o.status !== 'INVALIDATED');
       const hasBearOB = stock.activeOrderBlocks.some(o => o.direction === 'BEARISH_SUPPLY' && o.status !== 'INVALIDATED');
       const hasBullSweep = stock.liquidityLevels.some(l => l.isSwept && l.levelType.includes('LOW'));
@@ -32,20 +50,25 @@ export function LiquidityBoard({ stocks, onSelectStock }: LiquidityBoardProps) {
 
       const dynamicScore = calculateMarketScore({
         changePercent: stock.changePercent,
-        relativeVolume: stock.relativeVolume,
-        trend: stock.trend,
+        relativeVolume: stock.relativeVolume > 0 ? stock.relativeVolume : null,
+        trend: hasCandles ? stock.trend : null,
         hasRecentBullishOB: hasBullOB,
         hasRecentBearishOB: hasBearOB,
         hasBullishSweep: hasBullSweep,
         hasBearishSweep: hasBearSweep,
-        hasBOS
+        hasBOS,
+        hasHistoricalCandles: hasCandles
       }, weights);
 
       return {
         ...stock,
+        hasAnalytics: true,
         dynamicScore
       };
-    }).sort((a, b) => b.dynamicScore.totalScore - a.dynamicScore.totalScore);
+    }).sort((a, b) => {
+      if (a.hasAnalytics !== b.hasAnalytics) return a.hasAnalytics ? -1 : 1;
+      return b.dynamicScore.totalScore - a.dynamicScore.totalScore;
+    });
   }, [stocks, weights]);
 
   const handleWeightChange = (key: keyof ScoringWeights, val: number) => {
@@ -62,7 +85,7 @@ export function LiquidityBoard({ stocks, onSelectStock }: LiquidityBoardProps) {
         <div>
           <h1 className="text-xl font-bold tracking-tight text-white">Liquidity Board & Strength Ranking</h1>
           <p className="text-xs text-slate-400 mt-0.5">
-            Explainable institutional scoring model (-100 to +100) combining liquidity sweeps, volume baselines & order block proximity
+            Explainable rule-based scoring model (-100 to +100) combining liquidity sweeps, volume baselines &amp; order block proximity
           </p>
         </div>
 
@@ -75,35 +98,65 @@ export function LiquidityBoard({ stocks, onSelectStock }: LiquidityBoardProps) {
         </button>
       </div>
 
-      {/* Live / Demo Notice Callout */}
-      {stocks.some(s => s.feedStatus === 'LIVE' || s.isDemoData === false) ? (
-        <div className="flex items-center justify-between px-3.5 py-2 rounded bg-emerald-950/40 border border-emerald-600/40 text-xs text-emerald-200">
-          <div className="flex items-center gap-2">
-            <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-emerald-500 text-slate-950 uppercase shrink-0">
-              LIVE UPSTOX MARKET DATA (NSE)
-            </span>
-            <span className="text-slate-300">
-              Liquidity pools, swing sweeps, and institutional composite scores computed from genuine NSE market quotes.
+      {/* Accurate Feed State Notice */}
+      {(() => {
+        const isUpstoxMode = stocks.some(s => s.isDemoData === false);
+        const allUnavailable = isUpstoxMode && stocks.every(s => s.dataAvailable === false);
+        const anyClosed = isUpstoxMode && stocks.some(s => s.feedStatus === 'MARKET_CLOSED');
+        const analyticsReady = stocks.filter(s => s.analyticsAvailable !== false).length;
+
+        if (!isUpstoxMode) {
+          return (
+            <div className="flex items-center justify-between px-3.5 py-2 rounded bg-amber-950/40 border border-amber-600/40 text-xs text-amber-200">
+              <div className="flex items-center gap-2">
+                <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-amber-500 text-slate-950 uppercase shrink-0">
+                  DEMO DATA — NOT LIVE MARKET DATA
+                </span>
+                <span className="text-slate-300">
+                  Liquidity rankings, relative volume multipliers, and scoring weights evaluate simulated equity metrics for testing. Not genuine NSE quotes.
+                </span>
+              </div>
+              <span className="font-mono text-amber-400 text-[10px] hidden sm:inline">DEMO SIMULATION</span>
+            </div>
+          );
+        }
+        if (allUnavailable) {
+          return (
+            <div className="flex items-center justify-between px-3.5 py-2 rounded bg-rose-950/40 border border-rose-600/40 text-xs text-rose-200">
+              <div className="flex items-center gap-2">
+                <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-rose-500 text-white uppercase shrink-0">
+                  DATA UNAVAILABLE
+                </span>
+                <span className="text-slate-300">
+                  Upstox quotes and historical candles are currently unavailable. No synthetic rankings are substituted.
+                </span>
+              </div>
+              <span className="font-mono text-rose-400 text-[10px] hidden sm:inline">NO SYNTHETIC FALLBACK</span>
+            </div>
+          );
+        }
+        return (
+          <div className={`flex items-center justify-between px-3.5 py-2 rounded text-xs ${
+            anyClosed
+              ? 'bg-sky-950/40 border border-sky-600/40 text-sky-200'
+              : 'bg-emerald-950/40 border border-emerald-600/40 text-emerald-200'
+          }`}>
+            <div className="flex items-center gap-2">
+              <span className={`px-2 py-0.5 rounded text-[10px] font-bold uppercase shrink-0 ${
+                anyClosed ? 'bg-sky-500 text-slate-950' : 'bg-emerald-500 text-slate-950'
+              }`}>
+                {anyClosed ? 'MARKET CLOSED — UPSTOX DATA' : 'UPSTOX QUOTES & CANDLES'}
+              </span>
+              <span className="text-slate-300">
+                Composite scores computed strictly from genuine Upstox data ({analyticsReady}/{stocks.length} symbols have historical candles loaded).
+              </span>
+            </div>
+            <span className={`font-mono text-[10px] hidden sm:inline ${anyClosed ? 'text-sky-400' : 'text-emerald-400'}`}>
+              RULE-BASED RANKING
             </span>
           </div>
-          <span className="font-mono text-emerald-400 text-[10px] hidden sm:inline flex items-center gap-1.5">
-            <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse"></span>
-            LIVE BROKER STREAM
-          </span>
-        </div>
-      ) : (
-        <div className="flex items-center justify-between px-3.5 py-2 rounded bg-amber-950/40 border border-amber-600/40 text-xs text-amber-200">
-          <div className="flex items-center gap-2">
-            <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-amber-500 text-slate-950 uppercase shrink-0">
-              DEMO DATA — NOT LIVE MARKET DATA
-            </span>
-            <span className="text-slate-300">
-              Liquidity rankings, relative volume multipliers, and scoring weights evaluate simulated equity metrics for testing. Not genuine live NSE quotes.
-            </span>
-          </div>
-          <span className="font-mono text-amber-400 text-[10px] hidden sm:inline">DEMO SIMULATION</span>
-        </div>
-      )}
+        );
+      })()}
 
       {/* Configurable Weight Sliders (when open) */}
       {showWeightSettings && (
@@ -247,6 +300,8 @@ export function LiquidityBoard({ stocks, onSelectStock }: LiquidityBoardProps) {
             <tbody className="divide-y divide-slate-800/60">
               {scoredStocks.map((stock, idx) => {
                 const score = stock.dynamicScore;
+                const hasQuote = stock.dataAvailable !== false && stock.lastPrice > 0;
+                const hasAnalytics = stock.hasAnalytics;
                 const isExpanded = expandedSymbol === stock.symbol;
                 const sweeps = stock.liquidityLevels.filter(l => l.isSwept);
 
@@ -260,26 +315,36 @@ export function LiquidityBoard({ stocks, onSelectStock }: LiquidityBoardProps) {
                       <td className="py-2.5 px-3 font-bold text-white">
                         <div className="flex items-center gap-1.5">
                           <span>{stock.symbol}</span>
-                          <span className={`text-[10px] px-1.5 py-0.2 rounded ${
-                            score.direction === 'BULLISH'
-                              ? 'bg-emerald-950 text-emerald-400'
-                              : score.direction === 'BEARISH'
-                              ? 'bg-rose-950 text-rose-400'
-                              : 'bg-slate-800 text-slate-400'
-                          }`}>
-                            {score.direction}
-                          </span>
+                          {hasAnalytics ? (
+                            <span className={`text-[10px] px-1.5 py-0.2 rounded ${
+                              score.direction === 'BULLISH'
+                                ? 'bg-emerald-950 text-emerald-400'
+                                : score.direction === 'BEARISH'
+                                ? 'bg-rose-950 text-rose-400'
+                                : 'bg-slate-800 text-slate-400'
+                            }`}>
+                              {score.direction}
+                            </span>
+                          ) : (
+                            <span className="text-[10px] px-1.5 py-0.2 rounded bg-slate-900 text-slate-500">
+                              N/A
+                            </span>
+                          )}
                         </div>
                       </td>
                       <td className="py-2.5 px-3 font-bold tabular-nums">
-                        <span className={score.totalScore > 0 ? 'text-emerald-400' : score.totalScore < 0 ? 'text-rose-400' : 'text-slate-400'}>
-                          {score.totalScore > 0 ? '+' : ''}{score.totalScore}
-                        </span>
+                        {hasAnalytics ? (
+                          <span className={getScoreColorClass(score.totalScore)}>
+                            {score.totalScore > 0 ? '+' : ''}{score.totalScore}
+                          </span>
+                        ) : (
+                          <span className="text-slate-500">N/A</span>
+                        )}
                       </td>
                       <td className="py-2.5 px-3 min-w-[140px]">
                         <div className="h-2 w-full bg-slate-800 rounded-full overflow-hidden flex relative">
                           <div className="absolute left-1/2 top-0 bottom-0 w-0.5 bg-slate-700 z-10" />
-                          {score.totalScore >= 0 ? (
+                          {hasAnalytics && (score.totalScore >= 0 ? (
                             <div
                               style={{
                                 marginLeft: '50%',
@@ -295,17 +360,17 @@ export function LiquidityBoard({ stocks, onSelectStock }: LiquidityBoardProps) {
                               }}
                               className="bg-rose-500 h-full"
                             />
-                          )}
+                          ))}
                         </div>
                       </td>
                       <td className="py-2.5 px-3 text-right text-white tabular-nums font-medium">
-                        Rs. {stock.lastPrice.toFixed(2)}
+                        {hasQuote ? formatPriceINR(stock.lastPrice) : 'N/A'}
                       </td>
-                      <td className={`py-2.5 px-3 text-right tabular-nums font-semibold ${stock.change >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
-                        {stock.change >= 0 ? '+' : ''}{stock.changePercent}%
+                      <td className={`py-2.5 px-3 text-right tabular-nums font-semibold ${hasQuote ? getPriceChangeColorClass(stock.change) : 'text-slate-500'}`}>
+                        {hasQuote ? formatSignedPercent(stock.changePercent) : 'N/A'}
                       </td>
                       <td className="py-2.5 px-3 text-right tabular-nums">
-                        {stock.relativeVolume}x
+                        {hasAnalytics && stock.relativeVolume > 0 ? `${stock.relativeVolume}x` : <span className="text-slate-500">N/A</span>}
                       </td>
                       <td className="py-2.5 px-3">
                         {sweeps.length > 0 ? (

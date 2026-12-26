@@ -116,7 +116,7 @@ app.get('/api/market/status', (_req: Request, res: Response) => {
   }
 });
 
-// GET /api/market/quotes - Batched quotes with caching
+// GET /api/market/quotes - Batched quotes with caching and optional bounded candle hydration
 app.get('/api/market/quotes', async (req: Request, res: Response) => {
   try {
     const provider = getMarketDataProvider();
@@ -125,7 +125,17 @@ app.get('/api/market/quotes', async (req: Request, res: Response) => {
       ? symbolsParam.split(',').map(s => s.trim().toUpperCase()).filter(Boolean)
       : [];
 
-    const quotes = await provider.getQuotes(symbols);
+    const hydrateCandles = req.query.hydrateCandles === '1' || req.query.hydrateCandles === 'true';
+    const batchOffset = parseInt((req.query.batchOffset as string) || '0', 10);
+    const batchLimit = parseInt((req.query.batchLimit as string) || '8', 10);
+    const forceRefresh = req.query.refresh === '1';
+
+    const quotes = await provider.getQuotes(symbols, {
+      hydrateCandles,
+      batchOffset: Number.isFinite(batchOffset) ? batchOffset : 0,
+      batchLimit: Number.isFinite(batchLimit) ? batchLimit : 8,
+      forceRefresh
+    });
     res.json({
       success: true,
       count: quotes.length,
