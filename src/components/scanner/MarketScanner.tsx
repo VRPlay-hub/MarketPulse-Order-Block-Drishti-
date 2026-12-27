@@ -60,20 +60,33 @@ export function MarketScanner({
       const matchBias = selectedBias === 'ALL' || stock.bias === selectedBias;
       const matchRelVol = minRelVol === 0 || (stock.analyticsAvailable !== false && stock.relativeVolume >= minRelVol);
 
+      const hasValidQuote = stock.dataAvailable !== false && stock.lastPrice > 0;
+      const hasValidAnalytics = hasValidQuote && stock.analyticsAvailable !== false;
+
       // Preset filters
       let matchPreset = true;
       if (preset === 'VOLUME_SURGE') {
-        matchPreset = stock.analyticsAvailable !== false && stock.relativeVolume >= 1.4;
+        matchPreset = hasValidAnalytics && stock.relativeVolume >= 1.4;
       } else if (preset === 'BULL_DEMAND') {
-        matchPreset = stock.activeOrderBlocks.some(ob => ob.direction === 'BULLISH_DEMAND' && ob.status === 'FRESH');
+        matchPreset = hasValidAnalytics && stock.activeOrderBlocks.some(ob => ob.direction === 'BULLISH_DEMAND' && ob.status === 'FRESH');
       } else if (preset === 'BEAR_SUPPLY') {
-        matchPreset = stock.activeOrderBlocks.some(ob => ob.direction === 'BEARISH_SUPPLY');
+        matchPreset = hasValidAnalytics && stock.activeOrderBlocks.some(ob => ob.direction === 'BEARISH_SUPPLY');
       } else if (preset === 'LIQ_SWEPT') {
-        matchPreset = stock.liquidityLevels.some(l => l.isSwept);
+        matchPreset = hasValidAnalytics && stock.liquidityLevels.some(l => l.isSwept);
       }
 
       return matchQuery && matchSector && matchBias && matchRelVol && matchPreset;
     }).sort((a, b) => {
+      const aValid =
+        sortField === 'score' || sortField === 'relativeVolume' || sortField === 'volatilityPercent'
+          ? a.dataAvailable !== false && a.analyticsAvailable !== false
+          : a.dataAvailable !== false && a.lastPrice > 0;
+      const bValid =
+        sortField === 'score' || sortField === 'relativeVolume' || sortField === 'volatilityPercent'
+          ? b.dataAvailable !== false && b.analyticsAvailable !== false
+          : b.dataAvailable !== false && b.lastPrice > 0;
+      if (aValid !== bValid) return aValid ? -1 : 1;
+
       let valA: any = a[sortField];
       let valB: any = b[sortField];
 

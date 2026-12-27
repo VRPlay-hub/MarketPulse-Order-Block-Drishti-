@@ -186,27 +186,38 @@ test('DemonstrationMarketProvider operates with zero config and attaches DEMO DA
   assert.ok(candles[0].high >= candles[0].low);
 });
 
-test('getMarketDataProvider cleanly defaults to demonstration mode when external broker credentials are missing', async () => {
-  const { getMarketDataProvider, DemonstrationMarketProvider } = await import('./marketDataService.ts');
+test('getMarketDataProvider cleanly defaults to demo only when Upstox is not explicitly selected, and fails closed when MARKET_DATA_PROVIDER=upstox lacks a token', async () => {
+  const { getMarketDataProvider, DemonstrationMarketProvider, UpstoxMarketProvider } = await import('./marketDataService.ts');
+  const prevProvider = process.env.MARKET_DATA_PROVIDER;
+  const prevToken = process.env.UPSTOX_ACCESS_TOKEN;
 
-  // Case 1: Provider requested is upstox, but token is missing
-  process.env.MARKET_DATA_PROVIDER = 'upstox';
-  delete process.env.UPSTOX_ACCESS_TOKEN;
-  const p1 = getMarketDataProvider();
-  assert.equal(p1.providerId, 'synthetic_demo');
-  assert.ok(p1 instanceof DemonstrationMarketProvider);
+  try {
+    // Case 1: Provider explicitly requested is upstox, but token is missing -> honest unavailable (NO silent demo fallback)
+    process.env.MARKET_DATA_PROVIDER = 'upstox';
+    delete process.env.UPSTOX_ACCESS_TOKEN;
+    const p1 = getMarketDataProvider();
+    assert.equal(p1.providerId, 'upstox');
+    assert.ok(p1 instanceof UpstoxMarketProvider);
+    assert.equal(p1.isConfigured, false);
+    assert.equal(p1.getStatus().feedState, 'DATA_UNAVAILABLE');
 
-  // Case 2: Provider requested is empty/unset
-  delete process.env.MARKET_DATA_PROVIDER;
-  const p2 = getMarketDataProvider();
-  assert.equal(p2.providerId, 'synthetic_demo');
-  assert.ok(p2 instanceof DemonstrationMarketProvider);
+    // Case 2: Provider requested is empty/unset -> demonstration mode
+    delete process.env.MARKET_DATA_PROVIDER;
+    const p2 = getMarketDataProvider();
+    assert.equal(p2.providerId, 'synthetic_demo');
+    assert.ok(p2 instanceof DemonstrationMarketProvider);
 
-  // Case 3: Arbitrary or unknown provider requested
-  process.env.MARKET_DATA_PROVIDER = 'zerodha_unsupported';
-  const p3 = getMarketDataProvider();
-  assert.equal(p3.providerId, 'synthetic_demo');
-  assert.ok(p3 instanceof DemonstrationMarketProvider);
+    // Case 3: Arbitrary or unknown provider requested -> demonstration mode
+    process.env.MARKET_DATA_PROVIDER = 'zerodha_unsupported';
+    const p3 = getMarketDataProvider();
+    assert.equal(p3.providerId, 'synthetic_demo');
+    assert.ok(p3 instanceof DemonstrationMarketProvider);
+  } finally {
+    if (prevProvider !== undefined) process.env.MARKET_DATA_PROVIDER = prevProvider;
+    else delete process.env.MARKET_DATA_PROVIDER;
+    if (prevToken !== undefined) process.env.UPSTOX_ACCESS_TOKEN = prevToken;
+    else delete process.env.UPSTOX_ACCESS_TOKEN;
+  }
 });
 
 test('getUpstoxInstrumentKey accurately resolves symbols to canonical Upstox ISIN keys', async () => {

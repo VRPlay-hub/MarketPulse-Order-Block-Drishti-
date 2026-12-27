@@ -25,6 +25,8 @@ import {
 import {
   annotateDevelopingCandles,
   deriveDevelopingDailyCandleFromIntraday,
+  getISTISOWeekKey,
+  getSessionCacheBucket,
   mergeCandlesPreserveCompleted,
   mergeDevelopingDailyIntoWeekly,
   normalizeSessionLifecycleState,
@@ -82,6 +84,17 @@ export class MarketCacheManager {
     });
   }
 
+  deleteByPrefix(prefix: string): number {
+    let removed = 0;
+    for (const key of Array.from(this.cache.keys())) {
+      if (key.startsWith(prefix)) {
+        this.cache.delete(key);
+        removed++;
+      }
+    }
+    return removed;
+  }
+
   clear(): void {
     this.cache.clear();
     this.hits = 0;
@@ -130,6 +143,23 @@ function getTokenFingerprint(token?: string | null): string | null {
   return `${clean.length}:${clean.slice(-4)}`;
 }
 
+let lastObservedSessionBucket: 'open' | 'preopen' | 'closed' | null = null;
+let lastObservedSessionDateISO: string | null = null;
+
+/**
+ * Invalidates session-sensitive live caches (developing intraday bars, raw quotes, snapshots, indices)
+ * when transitioning into MARKET_OPEN or rolling over to a new IST trading day.
+ * Explicitly preserves completed historical candle caches (`upstox_v3_hist_*`).
+ */
+export function invalidateSessionSensitiveCaches(): number {
+  let removed = 0;
+  removed += globalMarketCache.deleteByPrefix('upstox_v3_intra_');
+  removed += globalMarketCache.deleteByPrefix('upstox_quotes_raw_');
+  removed += globalMarketCache.deleteByPrefix('upstox_snapshot_raw_');
+  removed += globalMarketCache.deleteByPrefix('upstox_indices_snapshot');
+  return removed;
+}
+
 export function resetProviderTelemetryForTests(): void {
   lastUpstreamTickMs = null;
   lastServerCheckMs = null;
@@ -137,6 +167,8 @@ export function resetProviderTelemetryForTests(): void {
   upstoxAuthExpired = false;
   upstoxAuthExpiredTokenFingerprint = null;
   upstoxRateLimitUntilMs = null;
+  lastObservedSessionBucket = null;
+  lastObservedSessionDateISO = null;
   manualRefreshThrottleMs.clear();
   globalMarketCache.clear();
 }
@@ -301,6 +333,7 @@ export type UpstoxErrorCode =
   | 'HTTP_401'
   | 'HTTP_403'
   | 'HTTP_429'
+  | 'MISSING_TOKEN'
   | 'INVALID_INSTRUMENT'
   | 'EMPTY_RESPONSE'
   | 'NETWORK_ERROR'
@@ -871,12 +904,18 @@ export class DemonstrationMarketProvider implements IMarketDataProvider {
  * Strictly separates genuine market data from synthetic demonstration mode.
  * When configured, NEVER inherits mock prices, mock scores, mock order blocks, mock candles, or simulated VIX.
  */
+export interface UpstoxMarketProviderOptions {
+  allowDemoFallback?: boolean;
+}
+
 export class UpstoxMarketProvider implements IMarketDataProvider {
   readonly providerId = 'upstox';
   readonly providerName = 'Upstox Developer API v2';
   private accessToken: string | undefined;
+  private readonly allowDemoFallback: boolean;
 
-  constructor(token?: string) {
+  constructor(token?: string, options?: UpstoxMarketProviderOptions) {
+    this.allowDemoFallback = options?.allowDemoFallback ?? true;
     this.accessToken =
       token ||
       UpstoxSessionManager.getToken() ||
@@ -896,6 +935,30 @@ export class UpstoxMarketProvider implements IMarketDataProvider {
     const candlesCachedCount = getCachedDailyCandlesCount();
 
     if (!this.isConfigured) {
+      if (!this.allowDemoFallback) {
+        return {
+          providerId: this.providerId,
+          providerName: this.providerName,
+          isConfigured: false,
+          isRealTime: false,
+          rateLimitRemaining: 0,
+          cacheHitRatePercent: hitRate,
+          feedHealth: 'OFFLINE',
+          feedState: 'DATA_UNAVAILABLE',
+          marketSessionState: session.sessionState,
+          lifecycleState: normalizeSessionLifecycleState(session.sessionState),
+          authExpired: false,
+          rateLimitUntilMs: null,
+          demoNotice: 'UPSTOX_ACCESS_TOKEN is not configured on the server — live market data unavailable (demo fallback disabled).',
+          lastTickTime: 'Unavailable',
+          lastMarketTimestamp: null,
+          serverCheckedAt: lastServerCheckMs ? formatISTTimestamp(lastServerCheckMs) : formatISTTimestamp(Date.now()),
+          lastError: 'UPSTOX_ACCESS_TOKEN is missing while MARKET_DATA_PROVIDER=upstox.',
+          latencyMs: 0,
+          candlesCachedCount: 0,
+          trackedUniverseCount: TRACKED_UNIVERSE_METADATA.length
+        };
+      }
       return {
         providerId: this.providerId,
         providerName: this.providerName,
@@ -987,10 +1050,12 @@ export class UpstoxMarketProvider implements IMarketDataProvider {
     | { ok: false; status: number; code: UpstoxErrorCode; error: string; latencyMs: number; retryAfterSeconds?: number | null }
   > {
     const tokenFp = getTokenFingerprint(this.accessToken);
-    // Reset expired-auth circuit breaker automatically if a new token was supplied
+    // Reset expired-auth circuit breaker & prior auth error automatically if a new token was supplied
     if (upstoxAuthExpired && upstoxAuthExpiredTokenFingerprint !== tokenFp) {
       upstoxAuthExpired = false;
       upstoxAuthExpiredTokenFingerprint = null;
+      lastUpstreamError = null;
+      upstoxRateLimitUntilMs = null;
     }
 
     // Halt repeated unauthorized requests once broker returned 401/403 for this exact token
@@ -1208,6 +1273,16 @@ export class UpstoxMarketProvider implements IMarketDataProvider {
       nextPollHintMs: isTransitionWindow ? 30000 : isOpen ? 120000 : 300000
     };
 
+    const nextBucket = getSessionCacheBucket(state);
+    if (
+      (lastObservedSessionBucket !== null && lastObservedSessionBucket !== 'open' && nextBucket === 'open') ||
+      (lastObservedSessionDateISO !== null && lastObservedSessionDateISO !== sessionWithHolidays.istDateISO)
+    ) {
+      invalidateSessionSensitiveCaches();
+    }
+    lastObservedSessionBucket = nextBucket;
+    lastObservedSessionDateISO = sessionWithHolidays.istDateISO;
+
     globalMarketCache.set(cacheKey, result, ttl);
     return result;
   }
@@ -1280,13 +1355,15 @@ export class UpstoxMarketProvider implements IMarketDataProvider {
 
   /**
    * Fetches and caches ONLY the developing current-session Upstox v3 intraday candles
-   * with short TTL (12s) during active market hours and longer TTL (6h) when closed.
+   * isolated by session bucket (`open` / `preopen` / `closed`).
+   * - Validates that parsed developing bars strictly match `istDateISO`.
+   * - Never caches empty developing arrays for extended durations (max 5s in closed/preopen, skipped when open).
    */
   private async fetchDevelopingIntradayBars(
     canonical: string,
     unitPath: 'minutes/15' | 'hours/1',
     istDateISO: string,
-    isMarketOpen: boolean,
+    sessionState: SessionLifecycleState | string,
     forceRefresh: boolean
   ): Promise<{
     candles: OHLCVCandle[];
@@ -1294,7 +1371,10 @@ export class UpstoxMarketProvider implements IMarketDataProvider {
     error?: { code: UpstoxErrorCode; message: string; retryAfterSeconds?: number | null };
   }> {
     const unitKey = unitPath.replace('/', '_');
-    const cacheKey = `upstox_v3_intra_${canonical}_${unitKey}_${istDateISO}`;
+    const bucket = getSessionCacheBucket(sessionState);
+    const isMarketOpen = bucket === 'open';
+    const cacheKey = `upstox_v3_intra_${canonical}_${unitKey}_${istDateISO}_${bucket}`;
+
     if (!forceRefresh) {
       const cached = globalMarketCache.get<OHLCVCandle[]>(cacheKey);
       if (cached) {
@@ -1319,10 +1399,21 @@ export class UpstoxMarketProvider implements IMarketDataProvider {
     const parsed = rows
       .map(row => parseUpstoxCandleRow(row, true))
       .filter((c): c is OHLCVCandle => c !== null)
+      .filter(c => formatISTDateISO(c.timeUnix * 1000) === istDateISO)
       .sort((a, b) => a.timeUnix - b.timeUnix);
+
+    // Never cache empty developing arrays for extended durations (prevents pre-open 6h contamination)
+    if (parsed.length === 0) {
+      if (!isMarketOpen) {
+        globalMarketCache.set(cacheKey, parsed, 5);
+      }
+      return { candles: [], fromCache: false };
+    }
 
     const ttl = isMarketOpen
       ? CACHE_TTL_SECONDS.DEVELOPING_OPEN
+      : bucket === 'preopen'
+      ? 5
       : CACHE_TTL_SECONDS.DEVELOPING_CLOSED;
     globalMarketCache.set(cacheKey, parsed, ttl);
     return { candles: parsed, fromCache: false };
@@ -1340,19 +1431,30 @@ export class UpstoxMarketProvider implements IMarketDataProvider {
   }
 
   async getQuotes(symbols: string[], options: GetQuotesOptions = {}): Promise<StockQuote[]> {
-    if (!this.isConfigured) {
-      const demoProvider = new DemonstrationMarketProvider();
-      return demoProvider.getQuotes(symbols);
-    }
-
     const targetSymbols =
       symbols && symbols.length > 0
         ? symbols.map(s => s.toUpperCase().trim()).filter(Boolean)
         : TRACKED_UNIVERSE_METADATA.map(s => s.symbol);
 
+    if (!this.isConfigured) {
+      if (!this.allowDemoFallback) {
+        const serverCheckedAt = formatISTTimestamp(Date.now());
+        return targetSymbols.map(sym =>
+          buildUnavailableQuote(
+            sym,
+            'UPSTOX_ACCESS_TOKEN is not configured on the server (MARKET_DATA_PROVIDER=upstox).',
+            serverCheckedAt
+          )
+        );
+      }
+      const demoProvider = new DemonstrationMarketProvider();
+      return demoProvider.getQuotes(symbols);
+    }
+
     const session = getMarketSessionInfo();
-    const quoteTtl = session.isOpen ? CACHE_TTL_SECONDS.QUOTES_OPEN : CACHE_TTL_SECONDS.QUOTES_CLOSED; // 12s open, 3m closed
-    const cacheKey = `upstox_quotes_raw_${session.istDateISO}_${targetSymbols.slice().sort().join('_')}`;
+    const bucket = getSessionCacheBucket(session.sessionState);
+    const quoteTtl = session.isOpen ? CACHE_TTL_SECONDS.QUOTES_OPEN : CACHE_TTL_SECONDS.QUOTES_CLOSED; // 3s open, 3m closed
+    const cacheKey = `upstox_quotes_raw_${session.istDateISO}_${bucket}_${targetSymbols.slice().sort().join('_')}`;
     const serverCheckedAt = formatISTTimestamp(Date.now());
     lastServerCheckMs = Date.now();
 
@@ -1543,6 +1645,30 @@ export class UpstoxMarketProvider implements IMarketDataProvider {
     const mode = options.mode === 'incremental' ? 'incremental' : 'full';
 
     if (!this.isConfigured) {
+      if (!this.allowDemoFallback) {
+        const session = getMarketSessionInfo(now);
+        return {
+          candles: [],
+          meta: {
+            symbol: canonical,
+            timeframe,
+            mode,
+            marketSessionState: normalizeSessionLifecycleState(session.sessionState),
+            sessionSource: 'time_fallback',
+            isDevelopingLastCandle: false,
+            developingBarStatus: 'UNAVAILABLE',
+            latestCandleTimeUnix: null,
+            latestCandleTimestampIST: null,
+            serverFetchedAtIST: formatISTTimestamp(now),
+            serverFetchedAtMs: now,
+            cacheTier: 'unavailable',
+            historicalCached: false,
+            staleWarning: 'UPSTOX_ACCESS_TOKEN is not configured on the server (MARKET_DATA_PROVIDER=upstox).',
+            errorCode: 'MISSING_TOKEN',
+            authExpired: false
+          }
+        };
+      }
       const demoProvider = new DemonstrationMarketProvider();
       return demoProvider.getCandlesWithMeta(canonical, timeframe, safeCount, options);
     }
@@ -1611,7 +1737,7 @@ export class UpstoxMarketProvider implements IMarketDataProvider {
             canonical,
             'minutes/15',
             istDateISO,
-            isMarketOpen,
+            session.state,
             forceRefresh
           );
           if (intraRes.candles.length > 0) {
@@ -1690,12 +1816,16 @@ export class UpstoxMarketProvider implements IMarketDataProvider {
           }
         }
 
+        const cachedHolidayMap = globalMarketCache.peek<Record<string, string>>(
+          `upstox_market_holidays_${istDateISO.slice(0, 4)}`
+        );
+
         if (isMarketOpen || forceRefresh) {
           const intraRes = await this.fetchDevelopingIntradayBars(
             canonical,
             'minutes/15',
             istDateISO,
-            isMarketOpen,
+            session.state,
             forceRefresh
           );
           if (intraRes.candles.length > 0) {
@@ -1706,7 +1836,22 @@ export class UpstoxMarketProvider implements IMarketDataProvider {
               session.state
             );
             if (devDaily) {
-              weeklyBars = mergeDevelopingDailyIntoWeekly(weeklyBars, devDaily, null);
+              // Fetch/reuse completed daily candles for accurate cumulative multi-day / holiday-week OHLCV
+              const dailyHistRes = await this.fetchHistoricalDailyCandles(canonical, Math.max(80, safeCount));
+              const currentWeekKey = getISTISOWeekKey(`${istDateISO}T12:00:00+05:30`);
+              const sameWeekDaily = dailyHistRes.candles.filter(c => {
+                const cDate = /^\d{4}-\d{2}-\d{2}$/.test(c.timestamp)
+                  ? c.timestamp
+                  : formatISTDateISO(c.timeUnix * 1000);
+                return cDate !== istDateISO && getISTISOWeekKey(`${cDate}T12:00:00+05:30`) === currentWeekKey;
+              });
+
+              weeklyBars = mergeDevelopingDailyIntoWeekly(weeklyBars, devDaily, {
+                completedWeekDailyBars: sameWeekDaily,
+                nowMs: now,
+                sessionState: session.state,
+                holidays: cachedHolidayMap || undefined
+              });
               cacheTier = intraRes.fromCache ? 'cached_developing' : 'live_developing';
             }
           }
@@ -1719,7 +1864,9 @@ export class UpstoxMarketProvider implements IMarketDataProvider {
         }
 
         const validation = validateMarketCandles(weeklyBars);
-        const annotated = annotateDevelopingCandles(validation.sanitized, '1W', now, session.state).slice(-safeCount);
+        const annotated = annotateDevelopingCandles(validation.sanitized, '1W', now, session.state, {
+          holidays: cachedHolidayMap || undefined
+        }).slice(-safeCount);
         if (rateLimitedCooldownSec && !staleWarning) {
           staleWarning = `Manual refresh throttled — retry in ${rateLimitedCooldownSec}s.`;
           errorCode = 'RATE_LIMITED_COOLDOWN';
@@ -1753,7 +1900,7 @@ export class UpstoxMarketProvider implements IMarketDataProvider {
       if (shouldFetchHistorical) {
         const { toDate, fromDate } = buildISTDateRange(timeframe, Math.max(safeCount, 80));
         const histUrl = `https://api.upstox.com/v3/historical-candle/${encodeURIComponent(instrumentKey)}/${unitPath}/${toDate}/${fromDate}`;
-        intraRespPromise = this.fetchDevelopingIntradayBars(canonical, unitPath, istDateISO, isMarketOpen, forceRefresh);
+        intraRespPromise = this.fetchDevelopingIntradayBars(canonical, unitPath, istDateISO, session.state, forceRefresh);
         const histResp = await this.fetchJsonWithHandling(histUrl);
 
         if (histResp.ok) {
@@ -1776,7 +1923,7 @@ export class UpstoxMarketProvider implements IMarketDataProvider {
           retryAfterSeconds = histResp.retryAfterSeconds ?? undefined;
         }
       } else {
-        intraRespPromise = this.fetchDevelopingIntradayBars(canonical, unitPath, istDateISO, isMarketOpen, forceRefresh);
+        intraRespPromise = this.fetchDevelopingIntradayBars(canonical, unitPath, istDateISO, session.state, forceRefresh);
       }
 
       const intraRes = await intraRespPromise;
@@ -1859,14 +2006,25 @@ export class UpstoxMarketProvider implements IMarketDataProvider {
 
   async getIndices(): Promise<MarketIndexSummary[]> {
     if (!this.isConfigured) {
+      if (!this.allowDemoFallback) {
+        const serverCheckedAt = formatISTTimestamp(Date.now());
+        return TRACKED_INDEX_METADATA.map(meta =>
+          buildUnavailableIndex(
+            meta,
+            'UPSTOX_ACCESS_TOKEN is not configured on the server (MARKET_DATA_PROVIDER=upstox).',
+            serverCheckedAt
+          )
+        );
+      }
       const demoProvider = new DemonstrationMarketProvider();
       return demoProvider.getIndices();
     }
 
     const session = getMarketSessionInfo();
+    const bucket = getSessionCacheBucket(session.sessionState);
     const serverCheckedAt = formatISTTimestamp(Date.now());
     lastServerCheckMs = Date.now();
-    const cacheKey = 'upstox_indices_snapshot';
+    const cacheKey = `upstox_indices_snapshot_${session.istDateISO}_${bucket}`;
     const cached = globalMarketCache.get<MarketIndexSummary[]>(cacheKey);
     if (cached) return cached;
 
@@ -1967,15 +2125,54 @@ export class UpstoxMarketProvider implements IMarketDataProvider {
     symbols: string[] = [],
     options: GetQuotesOptions = {}
   ): Promise<MarketSnapshotResult> {
-    if (!this.isConfigured) {
-      const demoProvider = new DemonstrationMarketProvider();
-      return demoProvider.getSnapshot(symbols);
-    }
-
     const targetSymbols =
       symbols && symbols.length > 0
         ? symbols.map(s => s.toUpperCase().trim()).filter(Boolean)
         : TRACKED_UNIVERSE_METADATA.map(s => s.symbol);
+
+    if (!this.isConfigured) {
+      if (!this.allowDemoFallback) {
+        const nowMs = Date.now();
+        const serverCheckedAt = formatISTTimestamp(nowMs);
+        const sessionInfo = getMarketSessionInfo(nowMs);
+        return {
+          quotes: targetSymbols.map(sym =>
+            buildUnavailableQuote(
+              sym,
+              'UPSTOX_ACCESS_TOKEN is not configured on the server (MARKET_DATA_PROVIDER=upstox).',
+              serverCheckedAt
+            )
+          ),
+          indices: TRACKED_INDEX_METADATA.map(meta =>
+            buildUnavailableIndex(
+              meta,
+              'UPSTOX_ACCESS_TOKEN is not configured on the server (MARKET_DATA_PROVIDER=upstox).',
+              serverCheckedAt
+            )
+          ),
+          status: this.getStatus(),
+          session: {
+            state: normalizeSessionLifecycleState(sessionInfo.sessionState),
+            sessionState: sessionInfo.sessionState,
+            isOpen: sessionInfo.isOpen,
+            isWeekend: sessionInfo.isWeekend,
+            isHoliday: Boolean(sessionInfo.isHoliday),
+            holidayName: sessionInfo.holidayName,
+            istDateISO: sessionInfo.istDateISO,
+            istTimeDisplay: sessionInfo.istTimeDisplay,
+            istFullDisplay: sessionInfo.istFullDisplay,
+            source: 'time_fallback',
+            checkedAtIST: serverCheckedAt
+          },
+          batchedUpstoxCalls: 0,
+          usedIndexFallback: false,
+          fromCache: false,
+          serverCheckedAt
+        };
+      }
+      const demoProvider = new DemonstrationMarketProvider();
+      return demoProvider.getSnapshot(symbols);
+    }
 
     const nowMs = Date.now();
     const baseSession = getMarketSessionInfo(nowMs);
@@ -1988,10 +2185,21 @@ export class UpstoxMarketProvider implements IMarketDataProvider {
     const cachedSessionStatus = globalMarketCache.peek<MarketSessionStatus>(
       `upstox_market_status_NSE_${baseSession.istDateISO}`
     );
-    const isMarketOpen = cachedSessionStatus ? cachedSessionStatus.isOpen : sessionInfo.isOpen;
+    const effectiveState = cachedSessionStatus ? cachedSessionStatus.state : sessionInfo.sessionState;
+    const sessionBucket = getSessionCacheBucket(effectiveState);
+    const isMarketOpen = sessionBucket === 'open';
     const quoteTtl = isMarketOpen ? CACHE_TTL_SECONDS.QUOTES_OPEN : CACHE_TTL_SECONDS.QUOTES_CLOSED;
 
-    const combinedCacheKey = `upstox_snapshot_raw_${sessionInfo.istDateISO}_${targetSymbols.slice().sort().join('_')}`;
+    if (
+      (lastObservedSessionBucket !== null && lastObservedSessionBucket !== 'open' && sessionBucket === 'open') ||
+      (lastObservedSessionDateISO !== null && lastObservedSessionDateISO !== sessionInfo.istDateISO)
+    ) {
+      invalidateSessionSensitiveCaches();
+    }
+    lastObservedSessionBucket = sessionBucket;
+    lastObservedSessionDateISO = sessionInfo.istDateISO;
+
+    const combinedCacheKey = `upstox_snapshot_raw_${sessionInfo.istDateISO}_${sessionBucket}_${targetSymbols.slice().sort().join('_')}`;
     const serverCheckedAt = formatISTTimestamp(nowMs);
     lastServerCheckMs = nowMs;
 
@@ -2120,12 +2328,16 @@ export class UpstoxMarketProvider implements IMarketDataProvider {
     if (!fromCache && !snapshotError) {
       globalMarketCache.set(combinedCacheKey, rawDataObj, quoteTtl);
       globalMarketCache.set(
-        `upstox_quotes_raw_${sessionInfo.istDateISO}_${targetSymbols.slice().sort().join('_')}`,
+        `upstox_quotes_raw_${sessionInfo.istDateISO}_${sessionBucket}_${targetSymbols.slice().sort().join('_')}`,
         rawDataObj,
         quoteTtl
       );
       if (!indicesResult.missingAny) {
-        globalMarketCache.set('upstox_indices_snapshot', indicesResult.items, quoteTtl);
+        globalMarketCache.set(
+          `upstox_indices_snapshot_${sessionInfo.istDateISO}_${sessionBucket}`,
+          indicesResult.items,
+          quoteTtl
+        );
       }
     }
 
@@ -2296,7 +2508,7 @@ export class UpstoxMarketProvider implements IMarketDataProvider {
 
     if (!this.isConfigured) {
       return {
-        overallStatus: 'DEMO_MODE',
+        overallStatus: this.allowDemoFallback ? 'DEMO_MODE' : 'FAILED',
         providerId: this.providerId,
         providerName: this.providerName,
         marketSessionState: session.sessionState,
@@ -2312,10 +2524,12 @@ export class UpstoxMarketProvider implements IMarketDataProvider {
           {
             id: 'token_config',
             label: 'Upstox Credentials',
-            status: 'WARN',
+            status: this.allowDemoFallback ? 'WARN' : 'FAIL',
             latencyMs: 0,
-            code: 'DEMO_MODE',
-            detail: 'UPSTOX_ACCESS_TOKEN is not configured.'
+            code: this.allowDemoFallback ? 'DEMO_MODE' : 'MISSING_TOKEN',
+            detail: this.allowDemoFallback
+              ? 'UPSTOX_ACCESS_TOKEN is not configured.'
+              : 'UPSTOX_ACCESS_TOKEN is not configured while MARKET_DATA_PROVIDER=upstox (demo fallback disabled).'
           }
         ]
       };
@@ -2752,9 +2966,21 @@ export interface ServerEnvironmentConfig {
  */
 export function getMarketDataProvider(env?: ServerEnvironmentConfig): IMarketDataProvider {
   const token = UpstoxSessionManager.getToken(env?.UPSTOX_ACCESS_TOKEN);
+  const requestedProvider = (
+    env?.MARKET_DATA_PROVIDER ??
+    (typeof process !== 'undefined' ? process.env?.MARKET_DATA_PROVIDER : undefined) ??
+    ''
+  )
+    .trim()
+    .toLowerCase();
 
   if (token && token.trim() !== '') {
-    return new UpstoxMarketProvider(token);
+    return new UpstoxMarketProvider(token, { allowDemoFallback: false });
+  }
+
+  // Never silently fall back to synthetic demonstration data when Upstox is explicitly configured
+  if (requestedProvider === 'upstox') {
+    return new UpstoxMarketProvider(undefined, { allowDemoFallback: false });
   }
 
   return new DemonstrationMarketProvider();

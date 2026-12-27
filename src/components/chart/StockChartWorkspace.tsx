@@ -52,10 +52,17 @@ import {
   normalizeSessionLifecycleState,
   resolveRefreshSchedule,
   resolveSessionTransition,
+  startStableInterval,
   type ChartCandlePoint,
   type SessionLifecycleState
 } from '../../utils/marketSync.ts';
 import { PriceFlash } from '../common/PriceFlash.tsx';
+
+export interface SharedCandleUpdate {
+  chartKey: string;
+  candles: OHLCVCandle[];
+  meta?: CandleResponseMeta | null;
+}
 
 interface StockChartWorkspaceProps {
   stocks: StockQuote[];
@@ -70,8 +77,11 @@ interface StockChartWorkspaceProps {
   holidayName?: string;
   isPageVisible?: boolean;
   isUpstoxAuthExpired?: boolean;
+  rateLimitUntilMs?: number | null;
   onUpstoxAuthExpired?: (message: string) => void;
   onChartSyncMeta?: (meta: CandleResponseMeta) => void;
+  onBroadcastCandleUpdate?: (update: SharedCandleUpdate) => void;
+  subscribeCandleUpdates?: (cb: (update: SharedCandleUpdate) => void) => () => void;
 }
 
 const toChartTime = (t: string | number): Time => (typeof t === 'number' ? (t as UTCTimestamp) : t);
@@ -89,8 +99,11 @@ export function StockChartWorkspace({
   holidayName,
   isPageVisible = true,
   isUpstoxAuthExpired = false,
+  rateLimitUntilMs = null,
   onUpstoxAuthExpired,
-  onChartSyncMeta
+  onChartSyncMeta,
+  onBroadcastCandleUpdate,
+  subscribeCandleUpdates
 }: StockChartWorkspaceProps) {
   const effectiveCandleRefreshSec =
     typeof candleRefreshIntervalSec === 'number'
@@ -190,6 +203,36 @@ export function StockChartWorkspace({
   const providerModeKey = isUpstoxMode ? 'upstox' : 'demo';
   const fullResetKey = `${chartKey}_${providerModeKey}`;
 
+  // Volatile callback & value refs prevent 5s parent quote re-renders from starving the 10s chart interval
+  const onUpstoxAuthExpiredRef = useRef(onUpstoxAuthExpired);
+  onUpstoxAuthExpiredRef.current = onUpstoxAuthExpired;
+  const onChartSyncMetaRef = useRef(onChartSyncMeta);
+  onChartSyncMetaRef.current = onChartSyncMeta;
+  const onBroadcastCandleUpdateRef = useRef(onBroadcastCandleUpdate);
+  onBroadcastCandleUpdateRef.current = onBroadcastCandleUpdate;
+  const currentSymbolRef = useRef(currentStock?.symbol ?? '');
+  currentSymbolRef.current = currentStock?.symbol ?? '';
+  const hasCurrentStockRef = useRef(Boolean(currentStock));
+  hasCurrentStockRef.current = Boolean(currentStock);
+  const isUpstoxModeRef = useRef(isUpstoxMode);
+  isUpstoxModeRef.current = isUpstoxMode;
+  const fullResetKeyRef = useRef(fullResetKey);
+  fullResetKeyRef.current = fullResetKey;
+  const chartKeyRef = useRef(chartKey);
+  chartKeyRef.current = chartKey;
+  const timeframeRef = useRef(timeframe);
+  timeframeRef.current = timeframe;
+  const authExpiredActiveRef = useRef(authExpiredActive);
+  authExpiredActiveRef.current = authExpiredActive;
+  const backoffUntilMsRef = useRef(backoffUntilMs);
+  backoffUntilMsRef.current = backoffUntilMs;
+  const rateLimitUntilMsRef = useRef(rateLimitUntilMs ?? 0);
+  rateLimitUntilMsRef.current = rateLimitUntilMs ?? 0;
+  const normalizedSessionRef = useRef(normalizedSession);
+  normalizedSessionRef.current = normalizedSession;
+  const refreshIntervalSecRef = useRef(refreshIntervalSec);
+  refreshIntervalSecRef.current = refreshIntervalSec;
+
   useEffect(() => {
     setIsLocalAuthExpired(isUpstoxAuthExpired);
   }, [isUpstoxAuthExpired]);
@@ -199,7 +242,7 @@ export function StockChartWorkspace({
     forceRefresh?: boolean;
     isBackground?: boolean;
   }) => {
-    if (!currentStock || !isUpstoxMode) {
+    if (!hasCurrentStockRef.current || !isUpstoxModeRef.current) {
       setLiveCandles(null);
       setCandleMeta(null);
       setIsLoadingCandles(false);
@@ -211,11 +254,12 @@ export function StockChartWorkspace({
       return;
     }
 
-    if (opts.isBackground && authExpiredActive) {
+    if (opts.isBackground && authExpiredActiveRef.current) {
       return;
     }
 
-    if (opts.isBackground && backoffUntilMs > Date.now()) {
+    const activeCooldownUntil = Math.max(backoffUntilMsRef.current, rateLimitUntilMsRef.current);
+    if (opts.isBackground && activeCooldownUntil > Date.now()) {
       return;
     }
 
@@ -227,9 +271,10 @@ export function StockChartWorkspace({
     const controller = new AbortController();
     activeAbortRef.current = controller;
     const reqId = ++reqIdRef.current;
-    const targetKey = fullResetKey;
-    const targetSymbol = currentStock.symbol;
-    const targetTimeframe = timeframe;
+    const targetKey = fullResetKeyRef.current;
+    const targetChartKey = chartKeyRef.current;
+    const targetSymbol = currentSymbolRef.current;
+    const targetTimeframe = timeframeRef.current;
 
     inFlightRef.current = true;
     if (opts.isBackground) {
@@ -254,11 +299,13 @@ export function StockChartWorkspace({
 
       if (meta?.authExpired) {
         setIsLocalAuthExpired(true);
-        onUpstoxAuthExpired?.(meta.staleWarning || 'Upstox access token expired.');
+        authExpiredActiveRef.current = true;
+        onUpstoxAuthExpiredRef.current?.(meta.staleWarning || 'Upstox access token expired.');
       }
 
       if (incoming.length > 0) {
         retryAttemptRef.current = 0;
+        backoffUntilMsRef.current = 0;
         setBackoffUntilMs(0);
         setLiveCandles(prev => {
           // On symbol/timeframe switch, replace cleanly; on incremental refresh, merge preserving completed history
@@ -268,7 +315,7 @@ export function StockChartWorkspace({
           }
           return mergeCandlesPreserveCompleted(prev, incoming, targetTimeframe, {
             nowMs: Date.now(),
-            sessionState: meta?.marketSessionState || normalizedSession,
+            sessionState: meta?.marketSessionState || normalizedSessionRef.current,
             preserveDevelopingOpen: true,
             allowCompletedCorrection: true,
             maxCount: 80
@@ -276,6 +323,12 @@ export function StockChartWorkspace({
         });
         setLastChartRefreshIST(formatISTTime(Date.now()));
         setCandleFetchError(meta?.staleWarning || null);
+        // Share developing candles across tabs viewing the identical symbol_timeframe
+        onBroadcastCandleUpdateRef.current?.({
+          chartKey: targetChartKey,
+          candles: incoming,
+          meta
+        });
       } else if (loadedChartKeyRef.current !== targetKey) {
         loadedChartKeyRef.current = targetKey;
         setLiveCandles([]);
@@ -287,15 +340,17 @@ export function StockChartWorkspace({
 
       if (meta) {
         setCandleMeta(meta);
-        onChartSyncMeta?.(meta);
+        onChartSyncMetaRef.current?.(meta);
 
         if (meta.errorCode === 'HTTP_429' || meta.errorCode === 'NETWORK_ERROR' || meta.errorCode === 'UPSTREAM_ERROR') {
           const delayMs = computeBackoffDelayMs(retryAttemptRef.current++, {
             retryAfterSeconds: meta.retryAfterSeconds ?? null,
-            baseDelayMs: Math.max(15000, refreshIntervalSec * 1000 || 30000),
+            baseDelayMs: Math.max(15000, refreshIntervalSecRef.current * 1000 || 30000),
             maxDelayMs: 300000
           });
-          setBackoffUntilMs(Date.now() + delayMs);
+          const until = Date.now() + delayMs;
+          backoffUntilMsRef.current = until;
+          setBackoffUntilMs(until);
         }
       }
     } catch (err) {
@@ -311,14 +366,17 @@ export function StockChartWorkspace({
 
       if (status === 401 || status === 403) {
         setIsLocalAuthExpired(true);
-        onUpstoxAuthExpired?.(message);
+        authExpiredActiveRef.current = true;
+        onUpstoxAuthExpiredRef.current?.(message);
       } else {
         const delayMs = computeBackoffDelayMs(retryAttemptRef.current++, {
           retryAfterSeconds: retryAfter,
-          baseDelayMs: Math.max(15000, refreshIntervalSec * 1000 || 30000),
+          baseDelayMs: Math.max(15000, refreshIntervalSecRef.current * 1000 || 30000),
           maxDelayMs: 300000
         });
-        setBackoffUntilMs(Date.now() + delayMs);
+        const until = Date.now() + delayMs;
+        backoffUntilMsRef.current = until;
+        setBackoffUntilMs(until);
       }
 
       // Preserve existing valid candles on background refresh failures — never blank out or fall back to demo
@@ -333,31 +391,53 @@ export function StockChartWorkspace({
         setIsBackgroundRefreshing(false);
       }
     }
-  }, [
-    currentStock?.symbol,
-    isUpstoxMode,
-    fullResetKey,
-    timeframe,
-    authExpiredActive,
-    backoffUntilMs,
-    normalizedSession,
-    refreshIntervalSec,
-    onChartSyncMeta,
-    onUpstoxAuthExpired
-  ]);
+  }, []);
+
+  const loadCandlesRef = useRef(loadCandles);
+  loadCandlesRef.current = loadCandles;
+
+  // Apply developing candle updates broadcast by another open tab viewing the identical symbol_timeframe
+  useEffect(() => {
+    if (!subscribeCandleUpdates) return;
+    return subscribeCandleUpdates((update) => {
+      if (!isUpstoxModeRef.current || update.chartKey !== chartKeyRef.current) return;
+      if (!Array.isArray(update.candles) || update.candles.length === 0) return;
+      const targetTimeframe = timeframeRef.current;
+      const targetKey = fullResetKeyRef.current;
+      setLiveCandles(prev => {
+        if (!prev || prev.length === 0 || loadedChartKeyRef.current !== targetKey) {
+          loadedChartKeyRef.current = targetKey;
+          return update.candles;
+        }
+        return mergeCandlesPreserveCompleted(prev, update.candles, targetTimeframe, {
+          nowMs: Date.now(),
+          sessionState: update.meta?.marketSessionState || normalizedSessionRef.current,
+          preserveDevelopingOpen: true,
+          allowCompletedCorrection: true,
+          maxCount: 80
+        });
+      });
+      if (update.meta) {
+        setCandleMeta(update.meta);
+        onChartSyncMetaRef.current?.(update.meta);
+      }
+      setLastChartRefreshIST(formatISTTime(Date.now()));
+    });
+  }, [subscribeCandleUpdates]);
 
   // Initial load on symbol / timeframe / provider change
   useEffect(() => {
     retryAttemptRef.current = 0;
+    backoffUntilMsRef.current = 0;
     setBackoffUntilMs(0);
     setCandleFetchError(null);
-    if (isUpstoxMode) {
+    if (isUpstoxModeRef.current) {
       // Clear only when switching to a genuinely different symbol/timeframe
       if (loadedChartKeyRef.current !== fullResetKey) {
         setLiveCandles(null);
         setCandleMeta(null);
       }
-      void loadCandles({ mode: 'full', forceRefresh: false, isBackground: false });
+      void loadCandlesRef.current({ mode: 'full', forceRefresh: false, isBackground: false });
     } else {
       loadedChartKeyRef.current = fullResetKey;
       setLiveCandles(null);
@@ -368,11 +448,11 @@ export function StockChartWorkspace({
     return () => {
       activeAbortRef.current?.abort();
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [fullResetKey]);
 
-  // Periodic chart refresh strictly during active market hours when tab is visible & enabled
-  // In 5s price mode, developing chart candles refresh every 10s (multi-rate coordination)
+  // Periodic chart refresh strictly during active market hours when tab is visible & enabled.
+  // Interval depends ONLY on [isChartAutoRefreshActive, effectiveCandleRefreshSec] so 5s parent
+  // quote updates and callback re-creations NEVER starve or restart the 10s chart timer.
   const isChartAutoRefreshActive =
     isUpstoxMode &&
     effectiveCandleRefreshSec > 0 &&
@@ -380,43 +460,50 @@ export function StockChartWorkspace({
     isPageVisible &&
     !authExpiredActive;
 
+  const tickRef = useRef<() => void>(() => {});
+  tickRef.current = () => {
+    if (typeof document !== 'undefined' && document.hidden) return;
+    void loadCandlesRef.current({ mode: 'incremental', forceRefresh: false, isBackground: true });
+  };
+
   useEffect(() => {
     if (!isChartAutoRefreshActive) return;
-
     const intervalMs = Math.max(5000, effectiveCandleRefreshSec * 1000);
-    const timer = window.setInterval(() => {
-      if (typeof document !== 'undefined' && document.hidden) return;
-      void loadCandles({ mode: 'incremental', forceRefresh: false, isBackground: true });
-    }, intervalMs);
-
-    return () => window.clearInterval(timer);
-  }, [isChartAutoRefreshActive, effectiveCandleRefreshSec, loadCandles]);
+    return startStableInterval(intervalMs, tickRef);
+  }, [isChartAutoRefreshActive, effectiveCandleRefreshSec]);
 
   // Handle session open/close lifecycle transitions without page reload
   useEffect(() => {
     const transition = resolveSessionTransition(prevSessionRef.current, normalizedSession);
     prevSessionRef.current = normalizedSession;
 
-    if (!isUpstoxMode || authExpiredActive) return;
+    if (!isUpstoxModeRef.current || authExpiredActiveRef.current) return;
 
     if (transition === 'BECAME_OPEN') {
       // Market just opened — immediately begin fresh developing bar sync
-      void loadCandles({ mode: 'incremental', forceRefresh: true, isBackground: true });
+      void loadCandlesRef.current({ mode: 'incremental', forceRefresh: true, isBackground: true });
     } else if (transition === 'BECAME_CLOSED') {
       // Market just closed — run one final revalidation then automatic polling stops
-      void loadCandles({ mode: 'incremental', forceRefresh: true, isBackground: true });
+      void loadCandlesRef.current({ mode: 'incremental', forceRefresh: true, isBackground: true });
     }
-  }, [normalizedSession, isUpstoxMode, authExpiredActive, loadCandles]);
+  }, [normalizedSession]);
 
   // Resume & refresh immediately when tab returns from hidden to visible during active market hours
   useEffect(() => {
     const wasVisible = prevVisibleRef.current;
     prevVisibleRef.current = isPageVisible;
 
-    if (!wasVisible && isPageVisible && isUpstoxMode && isMarketOpen && refreshIntervalSec > 0 && !authExpiredActive) {
-      void loadCandles({ mode: 'incremental', forceRefresh: false, isBackground: true });
+    if (
+      !wasVisible &&
+      isPageVisible &&
+      isUpstoxModeRef.current &&
+      isMarketOpen &&
+      refreshIntervalSecRef.current > 0 &&
+      !authExpiredActiveRef.current
+    ) {
+      void loadCandlesRef.current({ mode: 'incremental', forceRefresh: false, isBackground: true });
     }
-  }, [isPageVisible, isUpstoxMode, isMarketOpen, refreshIntervalSec, authExpiredActive, loadCandles]);
+  }, [isPageVisible, isMarketOpen]);
 
   // Never fabricate intraday candles from daily OHLCV in production mode
   const activeCandles = useMemo(() => {

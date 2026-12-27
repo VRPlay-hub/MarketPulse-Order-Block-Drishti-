@@ -17,7 +17,10 @@ export interface ChartCandlePoint {
   high: number;
   low: number;
   close: number;
+  volume?: number;
 }
+
+export type SessionCacheBucket = 'open' | 'preopen' | 'closed';
 
 export type CandleUpdatePlan =
   | { type: 'NONE' }
@@ -108,6 +111,111 @@ export function resolveSessionTransition(
 }
 
 /**
+ * Returns a strict cache isolation bucket so closed/pre-open responses
+ * (especially empty pre-open developing arrays) can never contaminate open-session reads.
+ */
+export function getSessionCacheBucket(state?: string | null): SessionCacheBucket {
+  const normalized = normalizeSessionLifecycleState(state);
+  if (normalized === 'MARKET_OPEN') return 'open';
+  if (normalized === 'PRE_OPEN') return 'preopen';
+  return 'closed';
+}
+
+/**
+ * Computes IST minute-of-day (0..1439) and ISO weekday (1=Mon .. 7=Sun) for any epoch ms.
+ */
+export function getISTClockParts(nowMs: number): {
+  istDateISO: string;
+  minuteOfDayIST: number;
+  isoWeekday: number;
+} {
+  const istDateISO = formatISTDateISO(nowMs);
+  const [y, m, d] = istDateISO.split('-').map(Number);
+  const utcDate = new Date(Date.UTC(y || 1970, (m || 1) - 1, d || 1));
+  const isoWeekday = utcDate.getUTCDay() || 7;
+  const parts = new Intl.DateTimeFormat('en-GB', {
+    timeZone: 'Asia/Kolkata',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false
+  }).formatToParts(new Date(nowMs));
+  const hour = Number(parts.find(p => p.type === 'hour')?.value ?? 0) % 24;
+  const minute = Number(parts.find(p => p.type === 'minute')?.value ?? 0);
+  return { istDateISO, minuteOfDayIST: hour * 60 + minute, isoWeekday };
+}
+
+/**
+ * Returns true if the given IST timestamp is within a short session transition window:
+ * - Opening window: 09:14 to 09:20 IST on weekdays
+ * - Closing window: 15:29 to 15:35 IST on weekdays
+ */
+export function isSessionTransitionWindow(nowMs: number): 'OPENING' | 'CLOSING' | null {
+  const { minuteOfDayIST, isoWeekday } = getISTClockParts(nowMs);
+  if (isoWeekday >= 6) return null;
+  if (minuteOfDayIST >= 554 && minuteOfDayIST <= 560) return 'OPENING';
+  if (minuteOfDayIST >= 929 && minuteOfDayIST <= 935) return 'CLOSING';
+  return null;
+}
+
+/**
+ * Determines whether the frontend should immediately force-revalidate /api/market/session?refresh=1
+ * on a local clock boundary (09:15 IST open, 15:30 IST close, or overnight IST date rollover),
+ * while respecting confirmed official holidays (never declaring market open purely from local clock).
+ */
+export function shouldRevalidateSessionBoundary(params: {
+  prevClockState: SessionLifecycleState;
+  nextClockState: SessionLifecycleState;
+  prevIstDateISO: string;
+  nextIstDateISO: string;
+  officialIsHoliday?: boolean;
+  officialDateISO?: string | null;
+}): { shouldRevalidate: boolean; reason: 'DATE_ROLLOVER' | 'OPEN_BOUNDARY' | 'CLOSE_BOUNDARY' | null } {
+  if (params.prevIstDateISO && params.nextIstDateISO && params.prevIstDateISO !== params.nextIstDateISO) {
+    return { shouldRevalidate: true, reason: 'DATE_ROLLOVER' };
+  }
+  const sameOfficialDay = !params.officialDateISO || params.officialDateISO === params.nextIstDateISO;
+  if (params.officialIsHoliday && sameOfficialDay) {
+    return { shouldRevalidate: false, reason: null };
+  }
+  const transition = resolveSessionTransition(params.prevClockState, params.nextClockState);
+  if (transition === 'BECAME_OPEN') {
+    return { shouldRevalidate: true, reason: 'OPEN_BOUNDARY' };
+  }
+  if (transition === 'BECAME_CLOSED') {
+    return { shouldRevalidate: true, reason: 'CLOSE_BOUNDARY' };
+  }
+  return { shouldRevalidate: false, reason: null };
+}
+
+/**
+ * Returns true if the current IST trading week still has remaining regular trading sessions
+ * (accounting for known holidays), so a mid-week evening weekly candle remains marked developing/incomplete.
+ */
+export function hasRemainingTradingSessionsInWeek(
+  nowMs: number,
+  holidays?: Record<string, string>
+): boolean {
+  const { istDateISO, minuteOfDayIST, isoWeekday } = getISTClockParts(nowMs);
+  if (isoWeekday >= 6) return false; // Saturday/Sunday: trading week is over
+
+  const [y, m, d] = istDateISO.split('-').map(Number);
+  // Check if today itself hasn't closed yet (and isn't a holiday)
+  const todayIsHoliday = Boolean(holidays && holidays[istDateISO]);
+  if (!todayIsHoliday && minuteOfDayIST < 930) {
+    return true;
+  }
+  // Check remaining weekdays in this ISO week (through Friday = 5)
+  for (let offset = 1; offset <= 5 - isoWeekday; offset++) {
+    const dt = new Date(Date.UTC(y, m - 1, d + offset));
+    const dateKey = dt.toISOString().slice(0, 10);
+    if (!holidays || !holidays[dateKey]) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
  * Determines whether a genuine candle is still developing (open) or completed (closed)
  * based on its timeframe, IST timestamp, current clock, and market session state.
  */
@@ -115,15 +223,35 @@ export function isCandleDeveloping(
   candle: Pick<OHLCVCandle, 'timestamp' | 'timeUnix'>,
   timeframe: TimeFrame,
   nowMs: number,
-  sessionState: string | null | undefined
+  sessionState: string | null | undefined,
+  options?: { holidays?: Record<string, string> }
 ): boolean {
   const lifecycle = normalizeSessionLifecycleState(sessionState);
-  if (lifecycle !== 'MARKET_OPEN') {
+  const nowSec = Math.floor(nowMs / 1000);
+  const todayIST = formatISTDateISO(nowMs);
+
+  if (timeframe === '1W') {
+    const candleWeek = getISTISOWeekKey(
+      /^\d{4}-\d{2}-\d{2}$/.test(candle.timestamp)
+        ? `${candle.timestamp}T12:00:00+05:30`
+        : candle.timeUnix * 1000
+    );
+    if (!candleWeek || candleWeek !== getISTISOWeekKey(nowMs)) {
+      return false;
+    }
+    if (lifecycle === 'MARKET_OPEN') {
+      return true;
+    }
+    // Keep mid-week candle marked incomplete/developing when regular sessions remain in the week
+    if (lifecycle === 'MARKET_CLOSED' || lifecycle === 'PRE_OPEN' || lifecycle === 'HOLIDAY') {
+      return hasRemainingTradingSessionsInWeek(nowMs, options?.holidays);
+    }
     return false;
   }
 
-  const nowSec = Math.floor(nowMs / 1000);
-  const todayIST = formatISTDateISO(nowMs);
+  if (lifecycle !== 'MARKET_OPEN') {
+    return false;
+  }
 
   if (timeframe === '1D') {
     const candleDate = /^\d{4}-\d{2}-\d{2}$/.test(candle.timestamp)
@@ -132,15 +260,6 @@ export function isCandleDeveloping(
       ? formatISTDateISO(candle.timeUnix * 1000)
       : '';
     return candleDate !== '' && candleDate === todayIST;
-  }
-
-  if (timeframe === '1W') {
-    const candleWeek = getISTISOWeekKey(
-      /^\d{4}-\d{2}-\d{2}$/.test(candle.timestamp)
-        ? `${candle.timestamp}T12:00:00+05:30`
-        : candle.timeUnix * 1000
-    );
-    return candleWeek !== '' && candleWeek === getISTISOWeekKey(nowMs);
   }
 
   if (!Number.isFinite(candle.timeUnix) || candle.timeUnix <= 0) {
@@ -163,12 +282,13 @@ export function annotateDevelopingCandles(
   candles: OHLCVCandle[],
   timeframe: TimeFrame,
   nowMs: number,
-  sessionState: string | null | undefined
+  sessionState: string | null | undefined,
+  options?: { holidays?: Record<string, string> }
 ): OHLCVCandle[] {
   if (!candles || candles.length === 0) return [];
   return candles.map((c, idx) => {
     const isLast = idx === candles.length - 1;
-    const developing = isLast ? isCandleDeveloping(c, timeframe, nowMs, sessionState) : false;
+    const developing = isLast ? isCandleDeveloping(c, timeframe, nowMs, sessionState, options) : false;
     return {
       ...c,
       isDeveloping: developing,
@@ -355,47 +475,143 @@ export function deriveDevelopingDailyCandleFromIntraday(
   };
 }
 
+export interface MergeWeeklyOptions {
+  priorWeekBaseVolume?: number | null;
+  completedWeekDailyBars?: OHLCVCandle[] | null;
+  nowMs?: number;
+  sessionState?: string | null;
+  holidays?: Record<string, string>;
+}
+
+function getCandleISTDateKey(candle: OHLCVCandle): string {
+  if (typeof candle.timestamp === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(candle.timestamp.trim())) {
+    return candle.timestamp.trim();
+  }
+  return formatISTDateISO(candle.timeUnix * 1000);
+}
+
 /**
  * Merges today's genuine developing daily candle into a completed weekly candle series
  * strictly without double-counting OHLCV volume.
- * - If the latest weekly candle belongs to the same ISO week (IST):
- *   preserves original weekly open, expands high/low, updates close, and avoids double-counting today's volume.
- * - If today starts a new ISO week: appends a new weekly candle strictly from today's genuine daily bar.
+ * - Preferred path: pass `completedWeekDailyBars` (authoritative completed daily candles from broker);
+ *   computes weekly OHLCV strictly from completed prior daily bars in the same IST ISO week + `dailyBar`
+ *   (excluding `dailyBar`'s IST date to prevent double-counting, naturally handling shortened holiday weeks).
+ * - Compatible fallback: pass numeric `priorWeekBaseVolume` or `{ priorWeekBaseVolume }`.
+ * - Keeps the weekly candle marked developing/incomplete while the trading week still has remaining sessions.
  */
 export function mergeDevelopingDailyIntoWeekly(
   weeklyCandles: OHLCVCandle[],
   dailyBar: OHLCVCandle | null,
-  priorWeekBaseVolume?: number | null
+  priorWeekOrOptions?: number | null | MergeWeeklyOptions
 ): OHLCVCandle[] {
   if (!dailyBar || !isValidOHLCV(dailyBar)) {
     return weeklyCandles ? [...weeklyCandles] : [];
   }
-  if (!weeklyCandles || weeklyCandles.length === 0) {
-    return [{ ...dailyBar }];
-  }
 
-  const out = weeklyCandles.map(c => ({ ...c }));
+  const opts: MergeWeeklyOptions =
+    typeof priorWeekOrOptions === 'object' && priorWeekOrOptions !== null
+      ? priorWeekOrOptions
+      : { priorWeekBaseVolume: priorWeekOrOptions ?? null };
+
+  const dailyDateKey = getCandleISTDateKey(dailyBar);
   const dailyWeekKey = getISTISOWeekKey(
-    /^\d{4}-\d{2}-\d{2}$/.test(dailyBar.timestamp)
-      ? `${dailyBar.timestamp}T12:00:00+05:30`
+    /^\d{4}-\d{2}-\d{2}$/.test(dailyDateKey)
+      ? `${dailyDateKey}T12:00:00+05:30`
       : dailyBar.timeUnix * 1000
   );
 
+  // Determine whether the current IST week is still developing (either today is live or sessions remain)
+  const weekStillDeveloping =
+    Boolean(dailyBar.isDeveloping) ||
+    (typeof opts.nowMs === 'number'
+      ? isCandleDeveloping(dailyBar, '1W', opts.nowMs, opts.sessionState ?? 'MARKET_CLOSED', {
+          holidays: opts.holidays
+        })
+      : false);
+
+  // Authoritative aggregation from same-week completed daily candles (zero double-counting)
+  const completedSameWeekBars = (opts.completedWeekDailyBars || [])
+    .filter(isValidOHLCV)
+    .filter(b => {
+      const bDate = getCandleISTDateKey(b);
+      if (bDate === dailyDateKey) return false; // Exclude today's date so developing bar is never double-counted
+      const bWeek = getISTISOWeekKey(
+        /^\d{4}-\d{2}-\d{2}$/.test(bDate) ? `${bDate}T12:00:00+05:30` : b.timeUnix * 1000
+      );
+      return bWeek !== '' && bWeek === dailyWeekKey;
+    })
+    .sort((a, b) => a.timeUnix - b.timeUnix);
+
+  // Deduplicate completed same-week bars by IST calendar date
+  const dedupCompletedMap = new Map<string, OHLCVCandle>();
+  for (const bar of completedSameWeekBars) {
+    dedupCompletedMap.set(getCandleISTDateKey(bar), bar);
+  }
+  const uniqueCompletedPrior = Array.from(dedupCompletedMap.values()).sort((a, b) => a.timeUnix - b.timeUnix);
+
+  const buildWeeklyFromDaily = (baseWeekly?: OHLCVCandle): OHLCVCandle => {
+    const allWeekBars = [...uniqueCompletedPrior, dailyBar].sort((a, b) => a.timeUnix - b.timeUnix);
+    const first = allWeekBars[0];
+    const open = first.open;
+    let high = -Infinity;
+    let low = Infinity;
+    let volume = 0;
+    for (const b of allWeekBars) {
+      if (b.high > high) high = b.high;
+      if (b.low < low) low = b.low;
+      volume += Math.round(b.volume);
+    }
+    high = Math.max(high, open, dailyBar.close);
+    low = Math.min(low, open, dailyBar.close);
+    return {
+      ...(baseWeekly || first),
+      timestamp: baseWeekly?.timestamp || first.timestamp,
+      timeUnix: baseWeekly?.timeUnix ?? first.timeUnix,
+      open: Number(open.toFixed(2)),
+      high: Number(high.toFixed(2)),
+      low: Number(low.toFixed(2)),
+      close: Number(dailyBar.close.toFixed(2)),
+      volume: Math.max(0, Math.round(volume)),
+      isDeveloping: weekStillDeveloping,
+      isComplete: !weekStillDeveloping
+    };
+  };
+
+  if (!weeklyCandles || weeklyCandles.length === 0) {
+    return [
+      uniqueCompletedPrior.length > 0
+        ? buildWeeklyFromDaily()
+        : {
+            ...dailyBar,
+            isDeveloping: weekStillDeveloping,
+            isComplete: !weekStillDeveloping
+          }
+    ];
+  }
+
+  const out = weeklyCandles.map(c => ({ ...c }));
   const last = out[out.length - 1];
+  const lastDateKey = getCandleISTDateKey(last);
   const lastWeekKey = getISTISOWeekKey(
-    /^\d{4}-\d{2}-\d{2}$/.test(last.timestamp)
-      ? `${last.timestamp}T12:00:00+05:30`
+    /^\d{4}-\d{2}-\d{2}$/.test(lastDateKey)
+      ? `${lastDateKey}T12:00:00+05:30`
       : last.timeUnix * 1000
   );
 
   if (dailyWeekKey !== '' && dailyWeekKey === lastWeekKey) {
+    if (uniqueCompletedPrior.length > 0) {
+      out[out.length - 1] = buildWeeklyFromDaily(last);
+      return out;
+    }
+
     const high = Math.max(last.high, dailyBar.high);
     const low = Math.min(last.low, dailyBar.low);
     const close = dailyBar.close;
-    // Only add daily volume onto known completed prior-days-in-week base volume to prevent double-counting
     const volume =
-      typeof priorWeekBaseVolume === 'number' && Number.isFinite(priorWeekBaseVolume) && priorWeekBaseVolume >= 0
-        ? Math.round(priorWeekBaseVolume + dailyBar.volume)
+      typeof opts.priorWeekBaseVolume === 'number' &&
+      Number.isFinite(opts.priorWeekBaseVolume) &&
+      opts.priorWeekBaseVolume >= 0
+        ? Math.round(opts.priorWeekBaseVolume + dailyBar.volume)
         : Math.max(last.volume, Math.round(dailyBar.volume));
 
     out[out.length - 1] = {
@@ -404,19 +620,23 @@ export function mergeDevelopingDailyIntoWeekly(
       low: Number(low.toFixed(2)),
       close: Number(close.toFixed(2)),
       volume,
-      isDeveloping: dailyBar.isDeveloping,
-      isComplete: dailyBar.isComplete
+      isDeveloping: weekStillDeveloping,
+      isComplete: !weekStillDeveloping
     };
     return out;
   }
 
-  // New ISO week started — append today's bar as the developing weekly candle
+  // New ISO week started — append authoritative weekly bar built strictly from current week bars
   if (dailyBar.timeUnix > last.timeUnix) {
-    out.push({
-      ...dailyBar,
-      isDeveloping: dailyBar.isDeveloping,
-      isComplete: dailyBar.isComplete
-    });
+    out.push(
+      uniqueCompletedPrior.length > 0
+        ? buildWeeklyFromDaily()
+        : {
+            ...dailyBar,
+            isDeveloping: weekStillDeveloping,
+            isComplete: !weekStillDeveloping
+          }
+    );
   }
   return out;
 }
@@ -441,7 +661,8 @@ export function computeCandleUpdatePlan(
     a.open === b.open &&
     a.high === b.high &&
     a.low === b.low &&
-    a.close === b.close;
+    a.close === b.close &&
+    (a.volume ?? null) === (b.volume ?? null);
 
   // Same length: check if only the last bar changed (developing candle update)
   if (next.length === prev.length) {
@@ -805,3 +1026,28 @@ export function estimateSessionApiUsage(
       worstCaseUpstox30MinHeadroomPercent >= 25
   };
 }
+
+/**
+ * Stable polling scheduler that invokes a callback ref on a fixed cadence without ever
+ * resetting the timer when parent components re-render or callback identities change.
+ */
+export function startStableInterval(
+  intervalMs: number,
+  tickRef: { current: () => void },
+  timerApi: {
+    setInterval: (fn: () => void, ms: number) => unknown;
+    clearInterval: (id: unknown) => void;
+  } = {
+    setInterval: (fn, ms) => globalThis.setInterval(fn, ms),
+    clearInterval: (id) => globalThis.clearInterval(id as ReturnType<typeof setInterval>)
+  }
+): () => void {
+  const safeMs = Math.max(5000, intervalMs);
+  const id = timerApi.setInterval(() => {
+    tickRef.current();
+  }, safeMs);
+  return () => {
+    timerApi.clearInterval(id);
+  };
+}
+

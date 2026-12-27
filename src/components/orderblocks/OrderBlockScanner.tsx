@@ -17,7 +17,9 @@ export function OrderBlockScanner({ stocks, onSelectStock }: OrderBlockScannerPr
 
   // Aggregate all order blocks from the stocks
   const allOrderBlocks = useMemo(() => {
-    return stocks.flatMap(s => s.activeOrderBlocks);
+    return stocks
+      .filter(s => s.dataAvailable !== false && s.analyticsAvailable !== false)
+      .flatMap(s => s.activeOrderBlocks);
   }, [stocks]);
 
   // Filtered order blocks

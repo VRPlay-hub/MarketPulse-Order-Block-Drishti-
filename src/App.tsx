@@ -39,14 +39,17 @@ import {
   type MarketFeedState
 } from './utils/marketFormat.js';
 import {
+  computeBackoffDelayMs,
   loadSavedRefreshInterval,
   normalizeSessionLifecycleState,
   resolveRefreshSchedule,
   resolveSessionTransition,
   saveRefreshInterval,
+  shouldRevalidateSessionBoundary,
   type SessionLifecycleState
 } from './utils/marketSync.ts';
 import { createTabCoordinator } from './utils/tabCoordinator.ts';
+import type { SharedCandleUpdate } from './components/chart/StockChartWorkspace.js';
 import { resolveCanonicalSymbol } from './data/trackedUniverse.ts';
 import {
   initializeAuth,
@@ -73,6 +76,7 @@ import {
   verifyOwnerAccess,
   setOnAuthFailureHandler,
   ApiAuthError,
+  MarketApiError,
   type MarketSnapshotClient,
   type ProviderClientStatus,
   type MarketSessionStatusClient
@@ -102,11 +106,37 @@ export default function App() {
   const isHydratingRef = useRef<boolean>(false);
   const snapshotInFlightRef = useRef<boolean>(false);
   const snapshotAbortRef = useRef<AbortController | null>(null);
+  const snapshotBackoffUntilMsRef = useRef<number>(0);
+  const snapshotRetryAttemptRef = useRef<number>(0);
   const analyticsLastRecalcMsRef = useRef<number>(0);
-  const tabCoordinatorRef = useRef<ReturnType<typeof createTabCoordinator<MarketSnapshotClient>> | null>(null);
+  const tabCoordinatorRef = useRef<ReturnType<typeof createTabCoordinator<MarketSnapshotClient, OHLCVCandle>> | null>(null);
   const dataEpochRef = useRef<number>(0);
   const prevEffectiveSessionRef = useRef<SessionLifecycleState>(clockSessionState);
+  const prevClockDateISORef = useRef<string>(getMarketSessionInfo().istDateISO);
+  const prevClockStateRef = useRef<SessionLifecycleState>(clockSessionState);
+  const sessionStatusRef = useRef<MarketSessionStatusClient | null>(null);
+  sessionStatusRef.current = sessionStatus;
+  const openRecheckAttemptsRef = useRef<number>(0);
+  const closeReconcileTimerRef = useRef<number | null>(null);
   const prevVisibleAppRef = useRef<boolean>(isPageVisible);
+
+  const handleUpstoxAuthExpired = useCallback(() => {
+    setIsUpstoxAuthExpired(true);
+    setFeedState('DATA_UNAVAILABLE');
+  }, []);
+
+  const candleUpdateListenersRef = useRef<Set<(update: SharedCandleUpdate) => void>>(new Set());
+
+  const handleBroadcastCandleUpdate = useCallback((update: SharedCandleUpdate) => {
+    tabCoordinatorRef.current?.broadcastCandleUpdate(update);
+  }, []);
+
+  const handleSubscribeCandleUpdates = useCallback((cb: (update: SharedCandleUpdate) => void) => {
+    candleUpdateListenersRef.current.add(cb);
+    return () => {
+      candleUpdateListenersRef.current.delete(cb);
+    };
+  }, []);
 
   const handleChangeRefreshInterval = useCallback((nextSec: number) => {
     const saved = saveRefreshInterval(nextSec);
@@ -145,6 +175,13 @@ export default function App() {
     isHydratingRef.current = false;
     snapshotAbortRef.current?.abort();
     snapshotInFlightRef.current = false;
+    snapshotBackoffUntilMsRef.current = 0;
+    snapshotRetryAttemptRef.current = 0;
+    openRecheckAttemptsRef.current = 0;
+    if (closeReconcileTimerRef.current !== null) {
+      window.clearTimeout(closeReconcileTimerRef.current);
+      closeReconcileTimerRef.current = null;
+    }
     analyticsLastRecalcMsRef.current = 0;
     setStocks([]);
     setIndices([]);
@@ -296,6 +333,14 @@ export default function App() {
 
     setProviderStatus(status);
     setIsUpstoxAuthExpired(Boolean(status?.authExpired));
+    if (status?.rateLimitUntilMs && status.rateLimitUntilMs > Date.now()) {
+      snapshotBackoffUntilMsRef.current = Math.max(snapshotBackoffUntilMsRef.current, status.rateLimitUntilMs);
+    } else if (!status?.lastError) {
+      snapshotRetryAttemptRef.current = 0;
+      if (snapshotBackoffUntilMsRef.current <= Date.now()) {
+        snapshotBackoffUntilMsRef.current = 0;
+      }
+    }
     if (snapshot.session) {
       setSessionStatus(prev => ({
         state: snapshot.session.state,
@@ -316,7 +361,7 @@ export default function App() {
       setLastTickTime(status.lastTickTime);
     }
 
-    const isUpstoxProvider = status?.providerId === 'upstox' && status?.isConfigured;
+    const isUpstoxProvider = status?.providerId === 'upstox';
     const nextDataSource: DataSourceType = isUpstoxProvider ? 'LIVE_UPSTOX' : 'DEMO_SYNTHETIC';
     setDataSource(nextDataSource);
 
@@ -338,22 +383,47 @@ export default function App() {
         analyticsLastRecalcMsRef.current = nowMs;
       }
 
+      const markPreservedStale = (existing: StockQuote, incoming: StockQuote): StockQuote => ({
+        ...existing,
+        // Preserve last genuine price ONLY with explicit stale/unavailable flags & original timestamp
+        feedStatus: 'STALE',
+        dataAvailable: false,
+        analyticsAvailable: false,
+        serverCheckedAt: incoming.serverCheckedAt || existing.serverCheckedAt,
+        analyticsNotice: incoming.analyticsNotice || 'Quote refresh failed — showing last genuine price (stale).'
+      });
+
       let mergedSnapshot: StockQuote[] = latestQuotes;
       setStocks(prev => {
+        const prevMap = new Map(prev.map(s => [s.symbol, s]));
         if (shouldRecalcAnalytics || prev.length === 0) {
-          mergedSnapshot = mergeStockQuotesPreservingCandles(
+          const baseMerged = mergeStockQuotesPreservingCandles(
             prev,
             latestQuotes,
             deriveStockAnalyticsFromCandles
           );
+          mergedSnapshot = baseMerged.map(item => {
+            if (item.dataAvailable === false) {
+              const existing = prevMap.get(item.symbol);
+              if (existing && existing.lastPrice > 0 && existing.isDemoData === false) {
+                return markPreservedStale(existing, item);
+              }
+            }
+            return item;
+          });
           return mergedSnapshot;
         }
         // Lightweight price-only merge between 30s analytical recalc windows (preserves existing scores/OBs/candles)
-        const prevMap = new Map(prev.map(s => [s.symbol, s]));
         mergedSnapshot = latestQuotes.map(q => {
           const existing = prevMap.get(q.symbol);
-          if (!existing || !existing.candlesAvailable || q.dataAvailable === false) {
-            return existing && q.dataAvailable === false ? existing : q;
+          if (q.dataAvailable === false) {
+            if (existing && existing.lastPrice > 0 && existing.isDemoData === false) {
+              return markPreservedStale(existing, q);
+            }
+            return q;
+          }
+          if (!existing || !existing.candlesAvailable) {
+            return q;
           }
           return {
             ...existing,
@@ -365,6 +435,8 @@ export default function App() {
             change: q.change,
             changePercent: q.changePercent,
             volume: q.volume,
+            dataAvailable: true,
+            analyticsAvailable: existing.candlesAvailable,
             feedStatus: q.feedStatus,
             lastUpdated: q.lastUpdated,
             marketTimestamp: q.marketTimestamp,
@@ -416,8 +488,11 @@ export default function App() {
     forceRefresh = false,
     options: { isPeriodicTick?: boolean } = {}
   ) => {
-    // Prevent overlapping polling requests
+    // Prevent overlapping polling requests & respect upstream 429 cooldown
     if (options.isPeriodicTick && snapshotInFlightRef.current) {
+      return;
+    }
+    if (options.isPeriodicTick && snapshotBackoffUntilMsRef.current > Date.now()) {
       return;
     }
 
@@ -443,6 +518,11 @@ export default function App() {
 
       if (controller.signal.aborted || epochAtStart !== dataEpochRef.current) return;
 
+      if (!snapshot.status?.rateLimitUntilMs || snapshot.status.rateLimitUntilMs <= Date.now()) {
+        snapshotBackoffUntilMsRef.current = 0;
+        snapshotRetryAttemptRef.current = 0;
+      }
+
       applyMarketSnapshot(snapshot, {
         allowHydration: !options.isPeriodicTick || forceRefresh,
         isPeriodicTick: Boolean(options.isPeriodicTick)
@@ -453,6 +533,23 @@ export default function App() {
     } catch (err) {
       if (controller.signal.aborted || err instanceof ApiAuthError) {
         return; // Global auth failure handler locks the screen or abort was intentional
+      }
+      if (err instanceof MarketApiError && err.status === 429) {
+        const delayMs = computeBackoffDelayMs(snapshotRetryAttemptRef.current++, {
+          retryAfterSeconds: err.retryAfterSeconds ?? null,
+          baseDelayMs: 15000,
+          maxDelayMs: 300000
+        });
+        snapshotBackoffUntilMsRef.current = Date.now() + delayMs;
+      } else if (err instanceof MarketApiError && (err.status === 401 || err.status === 403)) {
+        setIsUpstoxAuthExpired(true);
+        setFeedState('DATA_UNAVAILABLE');
+      } else {
+        const delayMs = computeBackoffDelayMs(snapshotRetryAttemptRef.current++, {
+          baseDelayMs: 10000,
+          maxDelayMs: 60000
+        });
+        snapshotBackoffUntilMsRef.current = Date.now() + delayMs;
       }
       console.error('Failed to load market snapshot:', err);
     } finally {
@@ -573,66 +670,166 @@ export default function App() {
     return () => document.removeEventListener('visibilitychange', onVisibilityChange);
   }, []);
 
-  // Multi-tab polling coordinator: elects one visible leader tab to avoid duplicate upstream polling
+  // Multi-tab polling coordinator: strictly enabled ONLY for authorized, visible tabs with polling enabled
+  // so unauthorized, Off, or inactive tabs can never steal the leader lease.
+  const canParticipateInTabCoordination =
+    authGateStatus === 'authorized' &&
+    dataSource === 'LIVE_UPSTOX' &&
+    refreshIntervalSec > 0 &&
+    isPageVisible &&
+    !isUpstoxAuthExpired;
+
   useEffect(() => {
-    const coordinator = createTabCoordinator<MarketSnapshotClient>();
+    const coordinator = createTabCoordinator<MarketSnapshotClient, OHLCVCandle>({
+      enabled: canParticipateInTabCoordination
+    });
     tabCoordinatorRef.current = coordinator;
     const unsubscribe = coordinator.subscribeSnapshots((snapshot) => {
       if (authGateStatus === 'authorized') {
         applyMarketSnapshot(snapshot, { allowHydration: false, isPeriodicTick: true });
       }
     });
+    const unsubscribeCandles = coordinator.subscribeCandleUpdates((update) => {
+      if (authGateStatus === 'authorized') {
+        const shared: SharedCandleUpdate = {
+          chartKey: update.chartKey,
+          candles: update.candles,
+          meta: (update.meta ?? null) as SharedCandleUpdate['meta']
+        };
+        for (const listener of candleUpdateListenersRef.current) {
+          listener(shared);
+        }
+      }
+    });
     return () => {
       unsubscribe();
+      unsubscribeCandles();
       coordinator.release();
       tabCoordinatorRef.current = null;
     };
-  }, [authGateStatus, applyMarketSnapshot]);
+  }, [authGateStatus, canParticipateInTabCoordination, applyMarketSnapshot]);
 
   // Effective session lifecycle combining official Upstox status/holidays with local IST clock transitions
-  const effectiveSessionState: SessionLifecycleState = sessionStatus?.state || clockSessionState;
+  // Never declares market open purely from local clock when official Upstox status reports HOLIDAY/CLOSED for today.
+  const todayISTISO = getMarketSessionInfo().istDateISO;
+  const isOfficialFreshForToday = Boolean(sessionStatus && sessionStatus.istDateISO === todayISTISO);
+  const effectiveSessionState: SessionLifecycleState = isOfficialFreshForToday
+    ? sessionStatus!.state
+    : clockSessionState;
   const isMarketOpen = effectiveSessionState === 'MARKET_OPEN';
 
-  // Lightweight 15s session clock check so opening the app before 09:15 IST auto-starts polling
-  // and crossing 15:30 IST performs one final revalidation and stops polling without reload.
+  // Automatic polling/session fetches are strictly disabled when refreshIntervalSec === 0 (Off)
+  const autoSessionEnabled =
+    authGateStatus === 'authorized' &&
+    dataSource === 'LIVE_UPSTOX' &&
+    refreshIntervalSec > 0 &&
+    isPageVisible &&
+    !isUpstoxAuthExpired;
+
+  // Lightweight 15s session clock check for 09:15 open, 15:30 close, and overnight date rollover boundaries.
+  // Immediately revalidates /api/market/session?refresh=1 on boundary crossings while respecting confirmed holidays.
   useEffect(() => {
     const checkSession = () => {
-      const nextLocal = normalizeSessionLifecycleState(getMarketSessionInfo().sessionState);
+      const info = getMarketSessionInfo();
+      const nextLocal = normalizeSessionLifecycleState(info.sessionState);
+      const nextDateISO = info.istDateISO;
+      const official = sessionStatusRef.current;
+
+      const boundary = shouldRevalidateSessionBoundary({
+        prevClockState: prevClockStateRef.current,
+        nextClockState: nextLocal,
+        prevIstDateISO: prevClockDateISORef.current,
+        nextIstDateISO: nextDateISO,
+        officialIsHoliday: official?.isHoliday,
+        officialDateISO: official?.istDateISO
+      });
+
+      prevClockStateRef.current = nextLocal;
+      prevClockDateISORef.current = nextDateISO;
       setClockSessionState(prev => (prev === nextLocal ? prev : nextLocal));
+
+      if (!autoSessionEnabled) return;
+
+      if (boundary.shouldRevalidate) {
+        openRecheckAttemptsRef.current = 0;
+        fetchMarketSession({ forceRefresh: true })
+          .then(s => setSessionStatus(s))
+          .catch(() => {
+            // Retain existing official status safely on transient error
+          });
+      } else if (
+        nextLocal === 'MARKET_OPEN' &&
+        official?.istDateISO === nextDateISO &&
+        !official.isHoliday &&
+        official.state !== 'MARKET_OPEN' &&
+        openRecheckAttemptsRef.current < 12
+      ) {
+        // Bounded short-interval retry around 09:15 IST while awaiting broker confirmation of open
+        openRecheckAttemptsRef.current += 1;
+        fetchMarketSession({ forceRefresh: true })
+          .then(s => setSessionStatus(s))
+          .catch(() => {});
+      }
     };
     checkSession();
     const clockTimer = window.setInterval(checkSession, 15000);
     return () => window.clearInterval(clockTimer);
-  }, []);
+  }, [autoSessionEnabled]);
 
-  // Refresh official /api/market/session during pre-open or near close (server-cached 60-300s)
+  // Refresh official /api/market/session during pre-open or near close (disabled when Off or hidden)
   useEffect(() => {
-    if (authGateStatus !== 'authorized' || dataSource !== 'LIVE_UPSTOX' || !isPageVisible || isUpstoxAuthExpired) return;
+    if (!autoSessionEnabled) return;
     const pollMs = effectiveSessionState === 'PRE_OPEN' ? 60000 : isMarketOpen ? 120000 : 300000;
     const timer = window.setInterval(() => {
       if (document.hidden) return;
       fetchMarketSession()
         .then(s => setSessionStatus(s))
         .catch(() => {
-          // Keep IST fallback state silently on transient status check error
+          // Keep fallback state silently on transient status check error
         });
     }, pollMs);
     return () => window.clearInterval(timer);
-  }, [authGateStatus, dataSource, isPageVisible, isUpstoxAuthExpired, effectiveSessionState, isMarketOpen]);
+  }, [autoSessionEnabled, effectiveSessionState, isMarketOpen]);
 
-  // React to open/close transitions cleanly
+  // React to open/close transitions cleanly (with bounded +60s close reconciliation)
   useEffect(() => {
     const transition = resolveSessionTransition(prevEffectiveSessionRef.current, effectiveSessionState);
     prevEffectiveSessionRef.current = effectiveSessionState;
 
-    if (authGateStatus !== 'authorized' || dataSource !== 'LIVE_UPSTOX' || isUpstoxAuthExpired) return;
+    if (authGateStatus !== 'authorized' || dataSource !== 'LIVE_UPSTOX' || isUpstoxAuthExpired || refreshIntervalSec === 0) {
+      return;
+    }
 
     if (transition === 'BECAME_OPEN') {
+      openRecheckAttemptsRef.current = 0;
+      if (closeReconcileTimerRef.current !== null) {
+        window.clearTimeout(closeReconcileTimerRef.current);
+        closeReconcileTimerRef.current = null;
+      }
       void loadProtectedMarketData(true);
     } else if (transition === 'BECAME_CLOSED') {
       void loadProtectedMarketData(true);
+      if (closeReconcileTimerRef.current !== null) {
+        window.clearTimeout(closeReconcileTimerRef.current);
+      }
+      closeReconcileTimerRef.current = window.setTimeout(() => {
+        closeReconcileTimerRef.current = null;
+        if (!document.hidden) {
+          void loadProtectedMarketData(true);
+        }
+      }, 60000);
     }
-  }, [effectiveSessionState, authGateStatus, dataSource, isUpstoxAuthExpired, loadProtectedMarketData]);
+  }, [effectiveSessionState, authGateStatus, dataSource, isUpstoxAuthExpired, refreshIntervalSec, loadProtectedMarketData]);
+
+  // Cleanup close reconciliation timer on unmount or when switching to Off
+  useEffect(() => {
+    return () => {
+      if (closeReconcileTimerRef.current !== null) {
+        window.clearTimeout(closeReconcileTimerRef.current);
+        closeReconcileTimerRef.current = null;
+      }
+    };
+  }, [refreshIntervalSec]);
 
   // Immediate refresh when returning from hidden tab to visible during active market hours
   useEffect(() => {
@@ -665,6 +862,7 @@ export default function App() {
     if (!isPollingEligible) return;
     const timer = window.setInterval(() => {
       if (document.hidden || isUpstoxAuthExpired) return;
+      if (snapshotBackoffUntilMsRef.current > Date.now()) return;
       // Only the elected visible leader tab polls /api/market/snapshot; follower tabs receive via BroadcastChannel
       const coordinator = tabCoordinatorRef.current;
       if (coordinator && !coordinator.tryAcquireLeadership()) {
@@ -986,10 +1184,10 @@ export default function App() {
                 holidayName={sessionStatus?.holidayName || providerStatus?.holidayName}
                 isPageVisible={isPageVisible}
                 isUpstoxAuthExpired={isUpstoxAuthExpired}
-                onUpstoxAuthExpired={() => {
-                  setIsUpstoxAuthExpired(true);
-                  setFeedState('DATA_UNAVAILABLE');
-                }}
+                rateLimitUntilMs={providerStatus?.rateLimitUntilMs ?? null}
+                onUpstoxAuthExpired={handleUpstoxAuthExpired}
+                onBroadcastCandleUpdate={handleBroadcastCandleUpdate}
+                subscribeCandleUpdates={handleSubscribeCandleUpdates}
               />
             )}
 
