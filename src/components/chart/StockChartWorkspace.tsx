@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, useMemo } from 'react';
+import { useEffect, useRef, useState, useMemo, useCallback } from 'react';
 import {
   createChart,
   CandlestickSeries,
@@ -7,6 +7,8 @@ import {
   ColorType,
   LineStyle,
   type IChartApi,
+  type IPriceLine,
+  type ISeriesApi,
   type Time,
   type UTCTimestamp
 } from 'lightweight-charts';
@@ -15,7 +17,9 @@ import {
   Layers,
   Search,
   Camera,
-  Clock
+  Clock,
+  RefreshCw,
+  AlertTriangle
 } from 'lucide-react';
 import type { StockQuote, TimeFrame, OHLCVCandle } from '../../types/market.js';
 import {
@@ -25,16 +29,33 @@ import {
 } from '../../utils/calculations.js';
 import { resolveCanonicalSymbol } from '../../data/trackedUniverse.ts';
 import type { UserChartPreferences } from '../../services/persistenceService.ts';
-import { fetchMarketCandles } from '../../services/marketDataClient.ts';
+import {
+  ApiAuthError,
+  MarketApiError,
+  fetchMarketCandlesWithMeta,
+  type CandleResponseMeta
+} from '../../services/marketDataClient.ts';
 import {
   buildLightweightChartSeries,
   formatISTChartCrosshairTime,
   formatISTChartTickMark,
+  formatISTTime,
   formatPriceINR,
   formatSignedPercent,
   getPriceChangeColorClass,
   isIntradayTimeframe
 } from '../../utils/marketFormat.js';
+import {
+  computeBackoffDelayMs,
+  computeCandleUpdatePlan,
+  mergeCandlesPreserveCompleted,
+  normalizeSessionLifecycleState,
+  resolveRefreshSchedule,
+  resolveSessionTransition,
+  type ChartCandlePoint,
+  type SessionLifecycleState
+} from '../../utils/marketSync.ts';
+import { PriceFlash } from '../common/PriceFlash.tsx';
 
 interface StockChartWorkspaceProps {
   stocks: StockQuote[];
@@ -42,17 +63,49 @@ interface StockChartWorkspaceProps {
   onSelectSymbol: (symbol: string) => void;
   preferences?: UserChartPreferences;
   onSavePreferences?: (prefs: Partial<UserChartPreferences>) => void;
+  refreshIntervalSec?: number;
+  candleRefreshIntervalSec?: number;
+  marketSessionState?: SessionLifecycleState | string;
+  isHoliday?: boolean;
+  holidayName?: string;
+  isPageVisible?: boolean;
+  isUpstoxAuthExpired?: boolean;
+  onUpstoxAuthExpired?: (message: string) => void;
+  onChartSyncMeta?: (meta: CandleResponseMeta) => void;
 }
+
+const toChartTime = (t: string | number): Time => (typeof t === 'number' ? (t as UTCTimestamp) : t);
 
 export function StockChartWorkspace({
   stocks,
   selectedSymbol,
   onSelectSymbol,
   preferences,
-  onSavePreferences
+  onSavePreferences,
+  refreshIntervalSec = 5,
+  candleRefreshIntervalSec,
+  marketSessionState = 'MARKET_CLOSED',
+  isHoliday = false,
+  holidayName,
+  isPageVisible = true,
+  isUpstoxAuthExpired = false,
+  onUpstoxAuthExpired,
+  onChartSyncMeta
 }: StockChartWorkspaceProps) {
+  const effectiveCandleRefreshSec =
+    typeof candleRefreshIntervalSec === 'number'
+      ? candleRefreshIntervalSec
+      : resolveRefreshSchedule(refreshIntervalSec).candleSec;
   const chartContainerRef = useRef<HTMLDivElement>(null);
   const chartInstanceRef = useRef<IChartApi | null>(null);
+  const candleSeriesRef = useRef<ISeriesApi<'Candlestick'> | null>(null);
+  const volumeSeriesRef = useRef<ISeriesApi<'Histogram'> | null>(null);
+  const sma20SeriesRef = useRef<ISeriesApi<'Line'> | null>(null);
+  const sma50SeriesRef = useRef<ISeriesApi<'Line'> | null>(null);
+  const priceLinesRef = useRef<IPriceLine[]>([]);
+  const prevSeriesCandlesRef = useRef<ChartCandlePoint[]>([]);
+  const fittedChartKeyRef = useRef<string>('');
+  const mountedChartKeyRef = useRef<string>('');
 
   const [timeframe, setTimeframe] = useState<TimeFrame>((preferences?.timeframe as TimeFrame) || '1D');
   const [showOrderBlocks, setShowOrderBlocks] = useState(preferences?.showOrderBlocks ?? true);
@@ -94,12 +147,6 @@ export function StockChartWorkspace({
     onSavePreferences?.({ showSMA: nextVal });
   };
 
-  const handleToggleVolume = () => {
-    const nextVal = !showVolume;
-    setShowVolume(nextVal);
-    onSavePreferences?.({ showVolume: nextVal });
-  };
-
   const handleTimeframeChange = (tf: TimeFrame) => {
     setTimeframe(tf);
     onSavePreferences?.({ timeframe: tf });
@@ -113,43 +160,263 @@ export function StockChartWorkspace({
     );
   }, [stocks, selectedSymbol]);
 
+  const normalizedSession = normalizeSessionLifecycleState(marketSessionState);
+  const isMarketOpen = normalizedSession === 'MARKET_OPEN';
+  const isUpstoxMode = Boolean(currentStock && currentStock.isDemoData === false);
+  const chartKey = `${currentStock?.symbol ?? ''}_${timeframe}`;
+  const isIntraday = isIntradayTimeframe(timeframe);
+
+  // Live candle data + freshness telemetry (preserved across background refreshes!)
   const [liveCandles, setLiveCandles] = useState<OHLCVCandle[] | null>(null);
+  const [candleMeta, setCandleMeta] = useState<CandleResponseMeta | null>(null);
   const [isLoadingCandles, setIsLoadingCandles] = useState(false);
+  const [isBackgroundRefreshing, setIsBackgroundRefreshing] = useState(false);
   const [candleFetchError, setCandleFetchError] = useState<string | null>(null);
-  const candleFetchReqRef = useRef<number>(0);
+  const [lastChartRefreshIST, setLastChartRefreshIST] = useState<string | null>(null);
+  const [isLocalAuthExpired, setIsLocalAuthExpired] = useState(false);
+  const [backoffUntilMs, setBackoffUntilMs] = useState<number>(0);
+
+  const activeAbortRef = useRef<AbortController | null>(null);
+  const inFlightRef = useRef<boolean>(false);
+  const reqIdRef = useRef<number>(0);
+  const retryAttemptRef = useRef<number>(0);
+  const loadedChartKeyRef = useRef<string>('');
+  const prevSessionRef = useRef<SessionLifecycleState>(normalizedSession);
+  const prevVisibleRef = useRef<boolean>(isPageVisible);
+
+  const authExpiredActive = isUpstoxAuthExpired || isLocalAuthExpired;
+
+  // Reset candles strictly when symbol/timeframe/provider changes (never during background refresh)
+  const providerModeKey = isUpstoxMode ? 'upstox' : 'demo';
+  const fullResetKey = `${chartKey}_${providerModeKey}`;
 
   useEffect(() => {
-    const reqId = ++candleFetchReqRef.current;
-    let isCancelled = false;
-    setCandleFetchError(null);
-    if (currentStock && currentStock.isDemoData === false) {
-      setIsLoadingCandles(true);
+    setIsLocalAuthExpired(isUpstoxAuthExpired);
+  }, [isUpstoxAuthExpired]);
+
+  const loadCandles = useCallback(async (opts: {
+    mode: 'full' | 'incremental';
+    forceRefresh?: boolean;
+    isBackground?: boolean;
+  }) => {
+    if (!currentStock || !isUpstoxMode) {
       setLiveCandles(null);
-      fetchMarketCandles(currentStock.symbol, timeframe, 80)
-        .then((fetched) => {
-          if (!isCancelled && reqId === candleFetchReqRef.current) {
-            setLiveCandles(Array.isArray(fetched) ? fetched : []);
-          }
-        })
-        .catch((err) => {
-          if (!isCancelled && reqId === candleFetchReqRef.current) {
-            setLiveCandles([]);
-            setCandleFetchError(err instanceof Error ? err.message : 'Unable to retrieve genuine candles');
-          }
-        })
-        .finally(() => {
-          if (!isCancelled && reqId === candleFetchReqRef.current) {
-            setIsLoadingCandles(false);
-          }
-        });
+      setCandleMeta(null);
+      setIsLoadingCandles(false);
+      setIsBackgroundRefreshing(false);
+      return;
+    }
+
+    if (opts.isBackground && inFlightRef.current) {
+      return;
+    }
+
+    if (opts.isBackground && authExpiredActive) {
+      return;
+    }
+
+    if (opts.isBackground && backoffUntilMs > Date.now()) {
+      return;
+    }
+
+    // Cancel any obsolete request when switching symbol/timeframe or manually forcing refresh
+    if (activeAbortRef.current && (!opts.isBackground || opts.forceRefresh)) {
+      activeAbortRef.current.abort();
+    }
+
+    const controller = new AbortController();
+    activeAbortRef.current = controller;
+    const reqId = ++reqIdRef.current;
+    const targetKey = fullResetKey;
+    const targetSymbol = currentStock.symbol;
+    const targetTimeframe = timeframe;
+
+    inFlightRef.current = true;
+    if (opts.isBackground) {
+      setIsBackgroundRefreshing(true);
     } else {
+      setIsLoadingCandles(true);
+    }
+
+    try {
+      const result = await fetchMarketCandlesWithMeta(targetSymbol, targetTimeframe, 80, {
+        mode: opts.mode,
+        forceRefresh: opts.forceRefresh,
+        signal: controller.signal
+      });
+
+      if (controller.signal.aborted || reqId !== reqIdRef.current) {
+        return;
+      }
+
+      const incoming = Array.isArray(result.candles) ? result.candles : [];
+      const meta = result.meta;
+
+      if (meta?.authExpired) {
+        setIsLocalAuthExpired(true);
+        onUpstoxAuthExpired?.(meta.staleWarning || 'Upstox access token expired.');
+      }
+
+      if (incoming.length > 0) {
+        retryAttemptRef.current = 0;
+        setBackoffUntilMs(0);
+        setLiveCandles(prev => {
+          // On symbol/timeframe switch, replace cleanly; on incremental refresh, merge preserving completed history
+          if (!prev || prev.length === 0 || loadedChartKeyRef.current !== targetKey) {
+            loadedChartKeyRef.current = targetKey;
+            return incoming;
+          }
+          return mergeCandlesPreserveCompleted(prev, incoming, targetTimeframe, {
+            nowMs: Date.now(),
+            sessionState: meta?.marketSessionState || normalizedSession,
+            preserveDevelopingOpen: true,
+            allowCompletedCorrection: true,
+            maxCount: 80
+          });
+        });
+        setLastChartRefreshIST(formatISTTime(Date.now()));
+        setCandleFetchError(meta?.staleWarning || null);
+      } else if (loadedChartKeyRef.current !== targetKey) {
+        loadedChartKeyRef.current = targetKey;
+        setLiveCandles([]);
+        setCandleFetchError(meta?.staleWarning || `No genuine ${targetTimeframe} candles returned by Upstox v3.`);
+      } else if (meta?.staleWarning) {
+        // Preserve previously loaded genuine candles with visible warning
+        setCandleFetchError(meta.staleWarning);
+      }
+
+      if (meta) {
+        setCandleMeta(meta);
+        onChartSyncMeta?.(meta);
+
+        if (meta.errorCode === 'HTTP_429' || meta.errorCode === 'NETWORK_ERROR' || meta.errorCode === 'UPSTREAM_ERROR') {
+          const delayMs = computeBackoffDelayMs(retryAttemptRef.current++, {
+            retryAfterSeconds: meta.retryAfterSeconds ?? null,
+            baseDelayMs: Math.max(15000, refreshIntervalSec * 1000 || 30000),
+            maxDelayMs: 300000
+          });
+          setBackoffUntilMs(Date.now() + delayMs);
+        }
+      }
+    } catch (err) {
+      if (controller.signal.aborted || reqId !== reqIdRef.current) {
+        return;
+      }
+      if (err instanceof ApiAuthError) {
+        return; // Global app gate handles owner auth lock
+      }
+      const message = err instanceof Error ? err.message : 'Unable to retrieve genuine candles';
+      const retryAfter = err instanceof MarketApiError ? err.retryAfterSeconds ?? null : null;
+      const status = err instanceof MarketApiError ? err.status : 0;
+
+      if (status === 401 || status === 403) {
+        setIsLocalAuthExpired(true);
+        onUpstoxAuthExpired?.(message);
+      } else {
+        const delayMs = computeBackoffDelayMs(retryAttemptRef.current++, {
+          retryAfterSeconds: retryAfter,
+          baseDelayMs: Math.max(15000, refreshIntervalSec * 1000 || 30000),
+          maxDelayMs: 300000
+        });
+        setBackoffUntilMs(Date.now() + delayMs);
+      }
+
+      // Preserve existing valid candles on background refresh failures — never blank out or fall back to demo
+      if (loadedChartKeyRef.current !== targetKey) {
+        setLiveCandles([]);
+      }
+      setCandleFetchError(message);
+    } finally {
+      if (reqId === reqIdRef.current) {
+        inFlightRef.current = false;
+        setIsLoadingCandles(false);
+        setIsBackgroundRefreshing(false);
+      }
+    }
+  }, [
+    currentStock?.symbol,
+    isUpstoxMode,
+    fullResetKey,
+    timeframe,
+    authExpiredActive,
+    backoffUntilMs,
+    normalizedSession,
+    refreshIntervalSec,
+    onChartSyncMeta,
+    onUpstoxAuthExpired
+  ]);
+
+  // Initial load on symbol / timeframe / provider change
+  useEffect(() => {
+    retryAttemptRef.current = 0;
+    setBackoffUntilMs(0);
+    setCandleFetchError(null);
+    if (isUpstoxMode) {
+      // Clear only when switching to a genuinely different symbol/timeframe
+      if (loadedChartKeyRef.current !== fullResetKey) {
+        setLiveCandles(null);
+        setCandleMeta(null);
+      }
+      void loadCandles({ mode: 'full', forceRefresh: false, isBackground: false });
+    } else {
+      loadedChartKeyRef.current = fullResetKey;
       setLiveCandles(null);
+      setCandleMeta(null);
       setIsLoadingCandles(false);
     }
+
     return () => {
-      isCancelled = true;
+      activeAbortRef.current?.abort();
     };
-  }, [currentStock?.symbol, currentStock?.isDemoData, timeframe]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [fullResetKey]);
+
+  // Periodic chart refresh strictly during active market hours when tab is visible & enabled
+  // In 5s price mode, developing chart candles refresh every 10s (multi-rate coordination)
+  const isChartAutoRefreshActive =
+    isUpstoxMode &&
+    effectiveCandleRefreshSec > 0 &&
+    isMarketOpen &&
+    isPageVisible &&
+    !authExpiredActive;
+
+  useEffect(() => {
+    if (!isChartAutoRefreshActive) return;
+
+    const intervalMs = Math.max(5000, effectiveCandleRefreshSec * 1000);
+    const timer = window.setInterval(() => {
+      if (typeof document !== 'undefined' && document.hidden) return;
+      void loadCandles({ mode: 'incremental', forceRefresh: false, isBackground: true });
+    }, intervalMs);
+
+    return () => window.clearInterval(timer);
+  }, [isChartAutoRefreshActive, effectiveCandleRefreshSec, loadCandles]);
+
+  // Handle session open/close lifecycle transitions without page reload
+  useEffect(() => {
+    const transition = resolveSessionTransition(prevSessionRef.current, normalizedSession);
+    prevSessionRef.current = normalizedSession;
+
+    if (!isUpstoxMode || authExpiredActive) return;
+
+    if (transition === 'BECAME_OPEN') {
+      // Market just opened — immediately begin fresh developing bar sync
+      void loadCandles({ mode: 'incremental', forceRefresh: true, isBackground: true });
+    } else if (transition === 'BECAME_CLOSED') {
+      // Market just closed — run one final revalidation then automatic polling stops
+      void loadCandles({ mode: 'incremental', forceRefresh: true, isBackground: true });
+    }
+  }, [normalizedSession, isUpstoxMode, authExpiredActive, loadCandles]);
+
+  // Resume & refresh immediately when tab returns from hidden to visible during active market hours
+  useEffect(() => {
+    const wasVisible = prevVisibleRef.current;
+    prevVisibleRef.current = isPageVisible;
+
+    if (!wasVisible && isPageVisible && isUpstoxMode && isMarketOpen && refreshIntervalSec > 0 && !authExpiredActive) {
+      void loadCandles({ mode: 'incremental', forceRefresh: false, isBackground: true });
+    }
+  }, [isPageVisible, isUpstoxMode, isMarketOpen, refreshIntervalSec, authExpiredActive, loadCandles]);
 
   // Never fabricate intraday candles from daily OHLCV in production mode
   const activeCandles = useMemo(() => {
@@ -166,14 +433,12 @@ export function StockChartWorkspace({
     return aggregateCandlesToTimeframe(currentStock.candles1D, timeframe);
   }, [liveCandles, currentStock, timeframe]);
 
-  const isIntraday = isIntradayTimeframe(timeframe);
-
   // Normalized strictly ascending chart series payload (UTCTimestamp seconds for intraday, YYYY-MM-DD for 1D/1W)
   const chartSeries = useMemo(() => {
     return buildLightweightChartSeries(activeCandles, timeframe, [20, 50]);
   }, [activeCandles, timeframe]);
 
-  // Dynamically compute Order Blocks strictly on the active timeframe
+  // Dynamically compute Order Blocks strictly on the active timeframe (tagging provisional vs confirmed)
   const activeOBs = useMemo(() => {
     if (!currentStock || activeCandles.length === 0) return [];
     return detectOrderBlocks(activeCandles, {
@@ -200,15 +465,35 @@ export function StockChartWorkspace({
     });
   }, [activeCandles, currentStock, isIntraday]);
 
-  // Mount lightweight-chart
+  const hasCandles = chartSeries.candles.length > 0;
+
+  // 1. PERSISTENT CHART LIFECYCLE: create/destroy chart ONLY when container mounts or symbol/timeframe changes
   useEffect(() => {
-    if (!chartContainerRef.current || !currentStock || chartSeries.candles.length === 0) return;
+    const container = chartContainerRef.current;
+    if (!container || !hasCandles || !currentStock) {
+      return;
+    }
 
-    // Clear previous chart container children
-    chartContainerRef.current.innerHTML = '';
+    if (chartInstanceRef.current && mountedChartKeyRef.current === chartKey) {
+      return;
+    }
 
-    const chart = createChart(chartContainerRef.current, {
-      width: chartContainerRef.current.clientWidth,
+    // Tear down any previous chart cleanly before creating a new symbol/timeframe instance
+    if (chartInstanceRef.current) {
+      chartInstanceRef.current.remove();
+      chartInstanceRef.current = null;
+      candleSeriesRef.current = null;
+      volumeSeriesRef.current = null;
+      sma20SeriesRef.current = null;
+      sma50SeriesRef.current = null;
+      priceLinesRef.current = [];
+      prevSeriesCandlesRef.current = [];
+    }
+
+    container.innerHTML = '';
+
+    const chart = createChart(container, {
+      width: container.clientWidth,
       height: 480,
       layout: {
         background: { type: ColorType.Solid, color: '#090d16' },
@@ -249,11 +534,6 @@ export function StockChartWorkspace({
       }
     });
 
-    chartInstanceRef.current = chart;
-
-    const toChartTime = (t: string | number): Time => (typeof t === 'number' ? (t as UTCTimestamp) : t);
-
-    // 1. Candlestick Series
     const candleSeries = chart.addSeries(CandlestickSeries, {
       upColor: '#10b981',
       downColor: '#f43f5e',
@@ -262,170 +542,283 @@ export function StockChartWorkspace({
       wickDownColor: '#f43f5e',
     });
 
-    const candleData = chartSeries.candles.map(c => ({
-      time: toChartTime(c.time),
-      open: c.open,
-      high: c.high,
-      low: c.low,
-      close: c.close,
-    }));
-    candleSeries.setData(candleData);
+    const volumeSeries = chart.addSeries(HistogramSeries, {
+      priceFormat: { type: 'volume' },
+      priceScaleId: '',
+      visible: showVolume
+    });
+    volumeSeries.priceScale().applyOptions({
+      scaleMargins: { top: 0.82, bottom: 0 },
+    });
 
-    // 2. Volume Histogram Series
-    if (showVolume) {
-      const volumeSeries = chart.addSeries(HistogramSeries, {
-        priceFormat: { type: 'volume' },
-        priceScaleId: '', // overlay
-      });
-      volumeSeries.priceScale().applyOptions({
-        scaleMargins: { top: 0.82, bottom: 0 },
-      });
+    const sma20Series = chart.addSeries(LineSeries, {
+      color: '#38bdf8',
+      lineWidth: 2,
+      title: 'SMA 20',
+      visible: showSMA20
+    });
 
-      const volumeData = chartSeries.volumes.map(v => ({
-        time: toChartTime(v.time),
-        value: v.value,
-        color: v.color,
-      }));
-      volumeSeries.setData(volumeData);
-    }
+    const sma50Series = chart.addSeries(LineSeries, {
+      color: '#f59e0b',
+      lineWidth: 2,
+      title: 'SMA 50',
+      visible: showSMA50
+    });
 
-    // 3. SMA 20
-    const sma20Data = chartSeries.smas[20] || [];
-    if (showSMA20 && sma20Data.length > 0) {
-      const sma20Series = chart.addSeries(LineSeries, {
-        color: '#38bdf8',
-        lineWidth: 2,
-        title: 'SMA 20',
-      });
-      sma20Series.setData(sma20Data.map(pt => ({ time: toChartTime(pt.time), value: pt.value })));
-    }
+    chartInstanceRef.current = chart;
+    candleSeriesRef.current = candleSeries;
+    volumeSeriesRef.current = volumeSeries;
+    sma20SeriesRef.current = sma20Series;
+    sma50SeriesRef.current = sma50Series;
+    mountedChartKeyRef.current = chartKey;
+    prevSeriesCandlesRef.current = [];
 
-    // 4. SMA 50
-    const sma50Data = chartSeries.smas[50] || [];
-    if (showSMA50 && sma50Data.length > 0) {
-      const sma50Series = chart.addSeries(LineSeries, {
-        color: '#f59e0b',
-        lineWidth: 2,
-        title: 'SMA 50',
-      });
-      sma50Series.setData(sma50Data.map(pt => ({ time: toChartTime(pt.time), value: pt.value })));
-    }
-
-    // 5. Order Block Zone Price Lines (Upper, Mean 50%, Lower)
-    if (showOrderBlocks && activeOBs.length > 0) {
-      activeOBs.slice(0, 4).forEach(ob => {
-        const isBull = ob.direction === 'BULLISH_DEMAND';
-        const color = isBull ? '#10b981' : '#f43f5e';
-
-        candleSeries.createPriceLine({
-          price: ob.high,
-          color,
-          lineWidth: 1,
-          lineStyle: LineStyle.Solid,
-          axisLabelVisible: true,
-          title: `${isBull ? 'Bull OB' : 'Bear OB'} High Rs.${ob.high}`,
-        });
-
-        candleSeries.createPriceLine({
-          price: ob.meanThreshold,
-          color: isBull ? '#34d399' : '#fb7185',
-          lineWidth: 1,
-          lineStyle: LineStyle.Dotted,
-          axisLabelVisible: false,
-          title: `50% MT Rs.${ob.meanThreshold}`,
-        });
-
-        candleSeries.createPriceLine({
-          price: ob.low,
-          color,
-          lineWidth: 1,
-          lineStyle: LineStyle.Solid,
-          axisLabelVisible: true,
-          title: `${isBull ? 'Bull OB' : 'Bear OB'} Low Rs.${ob.low}`,
-        });
-      });
-    }
-
-    // 6. Fair Value Gap (FVG) Imbalance Lines
-    if (showFVG && activeOBs.length > 0) {
-      activeOBs.slice(0, 3).forEach(ob => {
-        if (ob.fairValueGap) {
-          candleSeries.createPriceLine({
-            price: ob.fairValueGap.high,
-            color: '#eab308',
-            lineWidth: 1,
-            lineStyle: LineStyle.Dashed,
-            axisLabelVisible: true,
-            title: `FVG High Rs.${ob.fairValueGap.high}`,
-          });
-          candleSeries.createPriceLine({
-            price: ob.fairValueGap.low,
-            color: '#ca8a04',
-            lineWidth: 1,
-            lineStyle: LineStyle.Dashed,
-            axisLabelVisible: true,
-            title: `FVG Low Rs.${ob.fairValueGap.low}`,
-          });
-        }
-      });
-    }
-
-    // 7. Liquidity Levels — clearly distinguish Daily Reference (PDH/PDL) vs intraday swings
-    if (showLiquidityLevels) {
-      dailyReferenceLevels.slice(0, 2).forEach(liq => {
-        candleSeries.createPriceLine({
-          price: liq.price,
-          color: liq.isSwept ? '#fbbf24' : '#94a3b8',
-          lineWidth: 1,
-          lineStyle: LineStyle.Dashed,
-          axisLabelVisible: true,
-          title: `Daily ${liq.levelType === 'PREV_DAY_HIGH' ? 'PDH' : 'PDL'} Rs.${liq.price.toFixed(2)}${liq.isSwept ? ' (SWEPT)' : ''}`,
-        });
-      });
-
-      if (isIntraday && activeLiquidityLevels.length > 0) {
-        activeLiquidityLevels.slice(0, 2).forEach(liq => {
-          candleSeries.createPriceLine({
-            price: liq.price,
-            color: liq.isSwept ? '#f59e0b' : '#38bdf8',
-            lineWidth: 1,
-            lineStyle: LineStyle.Dotted,
-            axisLabelVisible: true,
-            title: `${timeframe} ${liq.levelType === 'SWING_HIGH' ? 'SH' : 'SL'} Rs.${liq.price.toFixed(2)}${liq.isSwept ? ' (SWEPT)' : ''}`,
-          });
-        });
-      }
-    }
-
-    // Fit content strictly after valid series data is applied
-    if (candleData.length > 0) {
-      chart.timeScale().fitContent();
-    }
-
-    // Resize handler
     const handleResize = () => {
-      if (chartContainerRef.current) {
-        chart.applyOptions({ width: chartContainerRef.current.clientWidth });
+      if (chartContainerRef.current && chartInstanceRef.current) {
+        chartInstanceRef.current.applyOptions({ width: chartContainerRef.current.clientWidth });
       }
     };
     window.addEventListener('resize', handleResize);
 
     return () => {
       window.removeEventListener('resize', handleResize);
-      chart.remove();
+      if (chartInstanceRef.current) {
+        chartInstanceRef.current.remove();
+        chartInstanceRef.current = null;
+        candleSeriesRef.current = null;
+        volumeSeriesRef.current = null;
+        sma20SeriesRef.current = null;
+        sma50SeriesRef.current = null;
+        priceLinesRef.current = [];
+        prevSeriesCandlesRef.current = [];
+        mountedChartKeyRef.current = '';
+      }
     };
-  }, [currentStock, chartSeries, activeOBs, activeLiquidityLevels, dailyReferenceLevels, showOrderBlocks, showLiquidityLevels, showFVG, showSMA20, showSMA50, showVolume, timeframe, isIntraday]);
+    // Intentionally excludes live candle data and overlay toggles so zoom/scroll/crosshair survive updates
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [chartKey, hasCandles, timeframe, isIntraday]);
+
+  // 2. INCREMENTAL SERIES UPDATE: use .update() when only developing candle changed or 1 bar appended;
+  //    preserve visibleLogicalRange on any setData(); call fitContent() ONLY on initial/symbol/timeframe load.
+  useEffect(() => {
+    const chart = chartInstanceRef.current;
+    const candleSeries = candleSeriesRef.current;
+    const volumeSeries = volumeSeriesRef.current;
+    const sma20Series = sma20SeriesRef.current;
+    const sma50Series = sma50SeriesRef.current;
+
+    if (!chart || !candleSeries || !hasCandles) return;
+
+    const plan = computeCandleUpdatePlan(prevSeriesCandlesRef.current, chartSeries.candles);
+    const isNewChartKey = fittedChartKeyRef.current !== chartKey;
+
+    if (plan.type === 'UPDATE_LAST' || plan.type === 'APPEND_LAST') {
+      const idx = plan.index;
+      const bar = chartSeries.candles[idx];
+      candleSeries.update({
+        time: toChartTime(bar.time),
+        open: bar.open,
+        high: bar.high,
+        low: bar.low,
+        close: bar.close
+      });
+
+      if (volumeSeries && chartSeries.volumes[idx]) {
+        const v = chartSeries.volumes[idx];
+        volumeSeries.update({
+          time: toChartTime(v.time),
+          value: v.value,
+          color: v.color
+        });
+      }
+
+      const sma20Data = chartSeries.smas[20] || [];
+      if (sma20Series && sma20Data.length > 0) {
+        const lastSma20 = sma20Data[sma20Data.length - 1];
+        sma20Series.update({ time: toChartTime(lastSma20.time), value: lastSma20.value });
+      }
+
+      const sma50Data = chartSeries.smas[50] || [];
+      if (sma50Series && sma50Data.length > 0) {
+        const lastSma50 = sma50Data[sma50Data.length - 1];
+        sma50Series.update({ time: toChartTime(lastSma50.time), value: lastSma50.value });
+      }
+    } else if (plan.type === 'SET_DATA') {
+      const savedRange = !isNewChartKey ? chart.timeScale().getVisibleLogicalRange() : null;
+
+      candleSeries.setData(
+        chartSeries.candles.map(c => ({
+          time: toChartTime(c.time),
+          open: c.open,
+          high: c.high,
+          low: c.low,
+          close: c.close
+        }))
+      );
+
+      if (volumeSeries) {
+        volumeSeries.setData(
+          chartSeries.volumes.map(v => ({
+            time: toChartTime(v.time),
+            value: v.value,
+            color: v.color
+          }))
+        );
+      }
+
+      if (sma20Series) {
+        const sma20Data = chartSeries.smas[20] || [];
+        sma20Series.setData(sma20Data.map(pt => ({ time: toChartTime(pt.time), value: pt.value })));
+      }
+
+      if (sma50Series) {
+        const sma50Data = chartSeries.smas[50] || [];
+        sma50Series.setData(sma50Data.map(pt => ({ time: toChartTime(pt.time), value: pt.value })));
+      }
+
+      if (isNewChartKey) {
+        chart.timeScale().fitContent();
+        fittedChartKeyRef.current = chartKey;
+      } else if (savedRange) {
+        chart.timeScale().setVisibleLogicalRange(savedRange);
+      }
+    }
+
+    prevSeriesCandlesRef.current = chartSeries.candles.map(c => ({ ...c }));
+  }, [chartSeries, chartKey, hasCandles]);
+
+  // 3. OVERLAY VISIBILITY TOGGLES (no chart recreation, zero viewport shift)
+  useEffect(() => {
+    volumeSeriesRef.current?.applyOptions({ visible: showVolume });
+  }, [showVolume]);
+
+  useEffect(() => {
+    sma20SeriesRef.current?.applyOptions({ visible: showSMA20 });
+  }, [showSMA20]);
+
+  useEffect(() => {
+    sma50SeriesRef.current?.applyOptions({ visible: showSMA50 });
+  }, [showSMA50]);
+
+  // 4. PRICE LINES (Order Blocks, FVG, Liquidity Levels) updated independently of viewport
+  useEffect(() => {
+    const candleSeries = candleSeriesRef.current;
+    if (!candleSeries) return;
+
+    // Clear previous price lines
+    for (const line of priceLinesRef.current) {
+      try {
+        candleSeries.removePriceLine(line);
+      } catch {
+        // Ignore if series was reset concurrently
+      }
+    }
+    const created: IPriceLine[] = [];
+
+    if (showOrderBlocks && activeOBs.length > 0) {
+      activeOBs.slice(0, 4).forEach(ob => {
+        const isBull = ob.direction === 'BULLISH_DEMAND';
+        const isProv = ob.confirmationStatus === 'PROVISIONAL_INTRABAR';
+        const color = isBull ? '#10b981' : '#f43f5e';
+        const tag = isProv ? ' (PROV)' : '';
+
+        created.push(candleSeries.createPriceLine({
+          price: ob.high,
+          color,
+          lineWidth: 1,
+          lineStyle: isProv ? LineStyle.Dashed : LineStyle.Solid,
+          axisLabelVisible: true,
+          title: `${isBull ? 'Bull OB' : 'Bear OB'}${tag} High Rs.${ob.high}`,
+        }));
+
+        created.push(candleSeries.createPriceLine({
+          price: ob.meanThreshold,
+          color: isBull ? '#34d399' : '#fb7185',
+          lineWidth: 1,
+          lineStyle: LineStyle.Dotted,
+          axisLabelVisible: false,
+          title: `50% MT Rs.${ob.meanThreshold}`,
+        }));
+
+        created.push(candleSeries.createPriceLine({
+          price: ob.low,
+          color,
+          lineWidth: 1,
+          lineStyle: isProv ? LineStyle.Dashed : LineStyle.Solid,
+          axisLabelVisible: true,
+          title: `${isBull ? 'Bull OB' : 'Bear OB'}${tag} Low Rs.${ob.low}`,
+        }));
+      });
+    }
+
+    if (showFVG && activeOBs.length > 0) {
+      activeOBs.slice(0, 3).forEach(ob => {
+        if (ob.fairValueGap) {
+          created.push(candleSeries.createPriceLine({
+            price: ob.fairValueGap.high,
+            color: '#eab308',
+            lineWidth: 1,
+            lineStyle: LineStyle.Dashed,
+            axisLabelVisible: true,
+            title: `FVG High Rs.${ob.fairValueGap.high}`,
+          }));
+          created.push(candleSeries.createPriceLine({
+            price: ob.fairValueGap.low,
+            color: '#ca8a04',
+            lineWidth: 1,
+            lineStyle: LineStyle.Dashed,
+            axisLabelVisible: true,
+            title: `FVG Low Rs.${ob.fairValueGap.low}`,
+          }));
+        }
+      });
+    }
+
+    if (showLiquidityLevels) {
+      dailyReferenceLevels.slice(0, 2).forEach(liq => {
+        created.push(candleSeries.createPriceLine({
+          price: liq.price,
+          color: liq.isSwept ? '#fbbf24' : '#94a3b8',
+          lineWidth: 1,
+          lineStyle: LineStyle.Dashed,
+          axisLabelVisible: true,
+          title: `Daily ${liq.levelType === 'PREV_DAY_HIGH' ? 'PDH' : 'PDL'} Rs.${liq.price.toFixed(2)}${liq.isSwept ? ' (SWEPT)' : ''}`,
+        }));
+      });
+
+      if (isIntraday && activeLiquidityLevels.length > 0) {
+        activeLiquidityLevels.slice(0, 2).forEach(liq => {
+          created.push(candleSeries.createPriceLine({
+            price: liq.price,
+            color: liq.isSwept ? '#f59e0b' : '#38bdf8',
+            lineWidth: 1,
+            lineStyle: LineStyle.Dotted,
+            axisLabelVisible: true,
+            title: `${timeframe} ${liq.levelType === 'SWING_HIGH' ? 'SH' : 'SL'} Rs.${liq.price.toFixed(2)}${liq.isSwept ? ' (SWEPT)' : ''}`,
+          }));
+        });
+      }
+    }
+
+    priceLinesRef.current = created;
+  }, [hasCandles, chartKey, activeOBs, activeLiquidityLevels, dailyReferenceLevels, showOrderBlocks, showLiquidityLevels, showFVG, timeframe, isIntraday]);
 
   const handleCaptureChart = () => {
     if (!chartContainerRef.current) return;
     const canvas = chartContainerRef.current.querySelector('canvas');
-    if (canvas) {
+    if (canvas && currentStock) {
       const imgUrl = canvas.toDataURL('image/png');
       const a = document.createElement('a');
       a.href = imgUrl;
       a.download = `${currentStock.symbol}_chart_${new Date().toISOString().split('T')[0]}.png`;
       a.click();
     }
+  };
+
+  const handleManualRefresh = () => {
+    setBackoffUntilMs(0);
+    retryAttemptRef.current = 0;
+    void loadCandles({ mode: 'incremental', forceRefresh: true, isBackground: hasCandles });
   };
 
   if (!currentStock) {
@@ -438,6 +831,21 @@ export function StockChartWorkspace({
 
   const hasQuote = currentStock.dataAvailable !== false && currentStock.lastPrice > 0;
   const hasAnalytics = hasQuote && currentStock.analyticsAvailable !== false;
+  const latestCandle = activeCandles.length > 0 ? activeCandles[activeCandles.length - 1] : null;
+  const hasLtpCandleDiff = Boolean(
+    hasQuote && latestCandle && Math.abs(currentStock.lastPrice - latestCandle.close) >= 0.01
+  );
+  const isDevelopingLast = Boolean(candleMeta?.isDevelopingLastCandle ?? latestCandle?.isDeveloping);
+  const isStale = Boolean(
+    candleFetchError ||
+    candleMeta?.cacheTier === 'stale_preserved' ||
+    currentStock.feedStatus === 'STALE' ||
+    authExpiredActive
+  );
+  const refreshLabel =
+    refreshIntervalSec > 0
+      ? `Prices ${refreshIntervalSec}s • Candles ${effectiveCandleRefreshSec}s`
+      : 'Auto-refresh Off';
 
   return (
     <div className="space-y-4">
@@ -494,25 +902,39 @@ export function StockChartWorkspace({
           <div className="hidden sm:flex items-center gap-4 text-xs font-mono">
             <div>
               <span className="text-slate-500">{currentStock.isDemoData ? 'Simulated LTP: ' : 'LTP: '}</span>
-              <span className="font-bold text-white tabular-nums">
-                {hasQuote ? formatPriceINR(currentStock.lastPrice) : 'N/A'}
-              </span>
+              <PriceFlash value={hasQuote ? currentStock.lastPrice : null}>
+                <span className="font-bold text-white tabular-nums">
+                  {hasQuote ? formatPriceINR(currentStock.lastPrice) : 'N/A'}
+                </span>
+              </PriceFlash>
+              {hasLtpCandleDiff && latestCandle && (
+                <span
+                  className="ml-1.5 text-[10px] text-slate-400 tabular-nums"
+                  title="Latest broker OHLCV candle close may briefly lag LTP (5s LTP vs 10s candle refresh)"
+                >
+                  (Bar Close {formatPriceINR(latestCandle.close)})
+                </span>
+              )}
               {!currentStock.isDemoData && (
                 <span className={`ml-1.5 px-1.5 py-0.2 rounded text-[9px] font-bold border ${
-                  !hasQuote
+                  !hasQuote || authExpiredActive
                     ? 'bg-rose-500/20 text-rose-300 border-rose-500/40'
-                    : currentStock.feedStatus === 'MARKET_CLOSED'
-                    ? 'bg-sky-500/20 text-sky-300 border-sky-500/40'
-                    : currentStock.feedStatus === 'STALE'
+                    : isStale
                     ? 'bg-amber-500/20 text-amber-300 border-amber-500/40'
+                    : !isMarketOpen
+                    ? 'bg-sky-500/20 text-sky-300 border-sky-500/40'
                     : 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40'
                 }`}>
                   {!hasQuote
                     ? 'UNAVAILABLE'
-                    : currentStock.feedStatus === 'MARKET_CLOSED'
-                    ? 'LAST CLOSE'
-                    : currentStock.feedStatus === 'STALE'
+                    : authExpiredActive
+                    ? 'AUTH EXPIRED'
+                    : isStale
                     ? 'STALE'
+                    : isHoliday
+                    ? 'HOLIDAY'
+                    : !isMarketOpen
+                    ? 'LAST CLOSE'
                     : 'UPSTOX'}
                 </span>
               )}
@@ -618,6 +1040,18 @@ export function StockChartWorkspace({
             {zoneBasis === 'FULL_RANGE' ? 'Zones: Full Wick' : 'Zones: Body Only'}
           </button>
 
+          {isUpstoxMode && (
+            <button
+              onClick={handleManualRefresh}
+              disabled={isLoadingCandles || isBackgroundRefreshing}
+              className="flex items-center gap-1 px-2 py-1 text-xs font-mono rounded border border-slate-700 bg-slate-900 text-slate-200 hover:text-white hover:border-sky-500 transition-colors cursor-pointer disabled:opacity-50"
+              title="Revalidate chart candles from Upstox v3 (rate-limit protected)"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${(isLoadingCandles || isBackgroundRefreshing) ? 'animate-spin text-sky-400' : ''}`} />
+              <span>Refresh</span>
+            </button>
+          )}
+
           <button
             onClick={handleCaptureChart}
             className="p-1.5 text-slate-400 hover:text-white rounded bg-slate-900 border border-slate-800 transition-colors cursor-pointer"
@@ -628,7 +1062,7 @@ export function StockChartWorkspace({
         </div>
       </div>
 
-      {/* Prominent Accurate Feed State Notice Callout */}
+      {/* Prominent Accurate Feed State & Freshness Callout */}
       {currentStock.isDemoData ? (
         <div className="flex items-center justify-between px-3 py-1.5 rounded bg-amber-950/40 border border-amber-600/40 text-[11px] text-amber-200">
           <div className="flex items-center gap-2">
@@ -656,24 +1090,74 @@ export function StockChartWorkspace({
           <span className="font-mono text-rose-400 hidden sm:inline text-[10px]">NO SYNTHETIC FALLBACK</span>
         </div>
       ) : (
-        <div className={`flex items-center justify-between px-3 py-1.5 rounded text-[11px] ${
-          currentStock.feedStatus === 'MARKET_CLOSED'
+        <div className={`flex flex-col sm:flex-row sm:items-center justify-between gap-2 px-3 py-1.5 rounded text-[11px] ${
+          authExpiredActive
+            ? 'bg-rose-950/40 border border-rose-600/40 text-rose-200'
+            : isStale
+            ? 'bg-amber-950/40 border border-amber-600/40 text-amber-200'
+            : !isMarketOpen
             ? 'bg-sky-950/40 border border-sky-600/40 text-sky-200'
             : 'bg-emerald-950/40 border border-emerald-600/40 text-emerald-200'
         }`}>
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <span className={`px-1.5 py-0.5 rounded text-[10px] font-bold uppercase shrink-0 ${
-              currentStock.feedStatus === 'MARKET_CLOSED' ? 'bg-sky-500 text-slate-950' : 'bg-emerald-500 text-slate-950'
+              authExpiredActive
+                ? 'bg-rose-500 text-white'
+                : isStale
+                ? 'bg-amber-500 text-slate-950'
+                : !isMarketOpen
+                ? 'bg-sky-500 text-slate-950'
+                : 'bg-emerald-500 text-slate-950'
             }`}>
-              {currentStock.feedStatus === 'MARKET_CLOSED' ? 'MARKET CLOSED — UPSTOX v3' : 'UPSTOX API v3'}
+              {authExpiredActive
+                ? 'UPSTOX TOKEN EXPIRED'
+                : isStale
+                ? 'STALE DATA WARNING'
+                : isHoliday
+                ? `NSE HOLIDAY${holidayName ? ` — ${holidayName}` : ''}`
+                : !isMarketOpen
+                ? 'MARKET CLOSED — UPSTOX v3'
+                : `UPSTOX v3 • ${refreshLabel}`}
             </span>
+
+            <span className={`px-1.5 py-0.5 rounded text-[10px] font-mono border shrink-0 ${
+              isDevelopingLast
+                ? 'bg-amber-500/15 text-amber-300 border-amber-500/40'
+                : 'bg-slate-900/70 text-slate-300 border-slate-700'
+            }`}>
+              {isDevelopingLast ? 'DEVELOPING BAR' : 'CONFIRMED CLOSE'}
+            </span>
+
             <span className="text-slate-300">
-              Genuine {timeframe} candlestick bars ({chartSeries.candles.length} plotted{isIntraday ? ', IST axis' : ''}) and rule-based order blocks for {currentStock.symbol}.
+              {chartSeries.candles.length} {timeframe} bars
+              {latestCandle?.timestamp ? ` • Broker bar: ${latestCandle.timestamp}${isIntraday ? ' IST' : ''}` : ''}
+              {lastChartRefreshIST ? ` • Checked: ${lastChartRefreshIST}` : ''}
             </span>
           </div>
-          <span className={`font-mono hidden sm:inline text-[10px] ${currentStock.feedStatus === 'MARKET_CLOSED' ? 'text-sky-400' : 'text-emerald-400'}`}>
-            {isIntraday ? 'UNIX IST SERIES' : 'DAILY/WEEKLY OHLCV'}
-          </span>
+
+          <div className="flex items-center gap-2 font-mono text-[10px] shrink-0">
+            {isBackgroundRefreshing && (
+              <span className="text-sky-300 flex items-center gap-1">
+                <RefreshCw className="w-3 h-3 animate-spin" />
+                Refreshing
+              </span>
+            )}
+            {candleFetchError && (
+              <span className="text-amber-300 flex items-center gap-1" title={candleFetchError}>
+                <AlertTriangle className="w-3 h-3" />
+                Preserved last valid bars
+              </span>
+            )}
+            <span className="text-slate-400">
+              {isChartAutoRefreshActive
+                ? `Price: ${refreshIntervalSec}s • Bar: ${effectiveCandleRefreshSec}s`
+                : refreshIntervalSec === 0
+                ? 'Manual refresh'
+                : isMarketOpen
+                ? isPageVisible ? 'Paused (backoff/auth)' : 'Paused (tab hidden)'
+                : 'Polling paused'}
+            </span>
+          </div>
         </div>
       )}
 
@@ -724,12 +1208,20 @@ export function StockChartWorkspace({
             <div className="space-y-2.5">
               {activeOBs.slice(0, 6).map(ob => {
                 const isBull = ob.direction === 'BULLISH_DEMAND';
+                const isProv = ob.confirmationStatus === 'PROVISIONAL_INTRABAR';
                 return (
                   <div key={ob.id} className="p-2.5 bg-slate-950/80 border border-slate-800 rounded text-xs space-y-1 font-mono">
-                    <div className="flex justify-between items-center">
-                      <span className={`font-bold ${isBull ? 'text-emerald-400' : 'text-rose-400'}`}>
-                        {isBull ? 'Bullish Demand Zone' : 'Bearish Supply Zone'}
-                      </span>
+                    <div className="flex justify-between items-center gap-2">
+                      <div className="flex items-center gap-1.5">
+                        <span className={`font-bold ${isBull ? 'text-emerald-400' : 'text-rose-400'}`}>
+                          {isBull ? 'Bullish Demand Zone' : 'Bearish Supply Zone'}
+                        </span>
+                        {isProv && (
+                          <span className="px-1.5 py-0.2 rounded text-[9px] font-bold bg-amber-500/20 text-amber-300 border border-amber-500/40">
+                            PROVISIONAL
+                          </span>
+                        )}
+                      </div>
                       <span className="text-slate-400 text-[11px]">Formed: {ob.formationTime}</span>
                     </div>
                     <div className="flex justify-between text-slate-300">
@@ -739,7 +1231,7 @@ export function StockChartWorkspace({
                     <div className="text-[11px] text-slate-400 pt-1 border-t border-slate-900 flex justify-between">
                       <span>Displacement: {formatSignedPercent(ob.displacementPercent)}</span>
                       <span>Retests: {ob.retestCount}</span>
-                      <span>Status: {ob.status}</span>
+                      <span>Status: {ob.status}{isProv ? ' (Intrabar)' : ''}</span>
                     </div>
                   </div>
                 );

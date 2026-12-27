@@ -10,6 +10,8 @@ export interface OHLCVCandle {
   low: number;
   close: number;
   volume: number;
+  isDeveloping?: boolean;
+  isComplete?: boolean;
 }
 
 export type OrderBlockType = 'BULLISH_DEMAND' | 'BEARISH_SUPPLY';
@@ -44,6 +46,7 @@ export interface OrderBlockZone {
   fairValueGap?: { high: number; low: number; size: number };
   volumeSpikeRatio: number;
   ruleVersion: string;
+  confirmationStatus?: 'CONFIRMED' | 'PROVISIONAL_INTRABAR';
   explanation: string;
 }
 

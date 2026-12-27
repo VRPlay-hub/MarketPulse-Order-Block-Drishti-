@@ -22,6 +22,15 @@ import {
   parseUpstreamTimestampMs,
   type MarketFeedState
 } from '../utils/marketFormat.ts';
+import {
+  annotateDevelopingCandles,
+  deriveDevelopingDailyCandleFromIntraday,
+  mergeCandlesPreserveCompleted,
+  mergeDevelopingDailyIntoWeekly,
+  normalizeSessionLifecycleState,
+  parseRetryAfterSeconds,
+  type SessionLifecycleState
+} from '../utils/marketSync.ts';
 
 export const DEMO_DATA_NOTICE = 'DEMO DATA — NOT LIVE MARKET DATA';
 
@@ -94,11 +103,41 @@ export const globalMarketCache = new MarketCacheManager();
 let lastUpstreamTickMs: number | null = null;
 let lastServerCheckMs: number | null = null;
 let lastUpstreamError: string | null = null;
+let upstoxAuthExpired = false;
+let upstoxAuthExpiredTokenFingerprint: string | null = null;
+let upstoxRateLimitUntilMs: number | null = null;
+const manualRefreshThrottleMs = new Map<string, number>();
+
+export const CACHE_TTL_SECONDS = {
+  QUOTES_OPEN: 3, // 3s TTL ensures 5s price polls always fetch a fresh broker snapshot
+  INDICES_OPEN: 3, // 3s TTL aligned with combined 5s snapshot polling
+  QUOTES_CLOSED: 180,
+  HISTORICAL_OPEN: 21600, // 6h for immutable completed prior-day bars
+  HISTORICAL_CLOSED: 86400, // 24h outside regular market hours
+  DEVELOPING_OPEN: 8, // 8s TTL ensures 10s developing chart refreshes in 5s mode stay fresh
+  DEVELOPING_CLOSED: 21600, // 6h outside regular market hours
+  SESSION_STATUS_TRANSITION: 60, // pre-open / transition windows
+  SESSION_STATUS_OPEN: 120,
+  SESSION_STATUS_CLOSED: 300,
+  HOLIDAYS: 86400, // 24h calendar cache
+  MANUAL_REFRESH_COOLDOWN: 3 // minimum 3s guard between forced refreshes per symbol
+} as const;
+
+function getTokenFingerprint(token?: string | null): string | null {
+  if (!token || token.trim().length < 6) return null;
+  const clean = token.trim();
+  // Non-reversible short length+tail tag strictly for in-memory change detection (never returned/logged)
+  return `${clean.length}:${clean.slice(-4)}`;
+}
 
 export function resetProviderTelemetryForTests(): void {
   lastUpstreamTickMs = null;
   lastServerCheckMs = null;
   lastUpstreamError = null;
+  upstoxAuthExpired = false;
+  upstoxAuthExpiredTokenFingerprint = null;
+  upstoxRateLimitUntilMs = null;
+  manualRefreshThrottleMs.clear();
   globalMarketCache.clear();
 }
 
@@ -226,7 +265,12 @@ export interface ProviderStatus {
   cacheHitRatePercent: number;
   feedHealth: 'HEALTHY' | 'STALE' | 'OFFLINE' | 'SYNTHETIC_SIMULATION' | 'MARKET_CLOSED';
   feedState?: MarketFeedState;
-  marketSessionState?: 'OPEN' | 'PRE_OPEN' | 'CLOSED' | 'WEEKEND';
+  marketSessionState?: 'OPEN' | 'PRE_OPEN' | 'CLOSED' | 'WEEKEND' | 'HOLIDAY';
+  lifecycleState?: SessionLifecycleState;
+  isHoliday?: boolean;
+  holidayName?: string;
+  authExpired?: boolean;
+  rateLimitUntilMs?: number | null;
   demoNotice: string;
   lastTickTime: string;
   lastMarketTimestamp?: string | null;
@@ -235,6 +279,22 @@ export interface ProviderStatus {
   latencyMs: number;
   candlesCachedCount?: number;
   trackedUniverseCount?: number;
+}
+
+export interface MarketSessionStatus {
+  state: SessionLifecycleState;
+  sessionState: 'OPEN' | 'PRE_OPEN' | 'CLOSED' | 'WEEKEND' | 'HOLIDAY';
+  isOpen: boolean;
+  isWeekend: boolean;
+  isHoliday: boolean;
+  holidayName?: string;
+  istDateISO: string;
+  istTimeDisplay: string;
+  istFullDisplay: string;
+  source: 'upstox_api' | 'time_fallback';
+  rawBrokerStatus?: string;
+  checkedAtIST: string;
+  nextPollHintMs: number;
 }
 
 export type UpstoxErrorCode =
@@ -246,6 +306,36 @@ export type UpstoxErrorCode =
   | 'NETWORK_ERROR'
   | 'VALIDATION_ERROR'
   | 'UPSTREAM_ERROR';
+
+export interface GetCandlesOptions {
+  forceRefresh?: boolean;
+  mode?: 'full' | 'incremental';
+}
+
+export interface CandleResponseMeta {
+  symbol: string;
+  timeframe: TimeFrame;
+  mode: 'full' | 'incremental';
+  marketSessionState: SessionLifecycleState;
+  sessionSource: 'upstox_api' | 'time_fallback' | 'demo';
+  isDevelopingLastCandle: boolean;
+  developingBarStatus: 'DEVELOPING' | 'CONFIRMED' | 'UNAVAILABLE';
+  latestCandleTimeUnix: number | null;
+  latestCandleTimestampIST: string | null;
+  serverFetchedAtIST: string;
+  serverFetchedAtMs: number;
+  cacheTier: 'live_developing' | 'cached_developing' | 'cached_historical' | 'full_fetch' | 'stale_preserved' | 'demo' | 'unavailable';
+  historicalCached: boolean;
+  staleWarning?: string;
+  errorCode?: UpstoxErrorCode | 'RATE_LIMITED_COOLDOWN';
+  retryAfterSeconds?: number;
+  authExpired?: boolean;
+}
+
+export interface CandlesWithMetaResult {
+  candles: OHLCVCandle[];
+  meta: CandleResponseMeta;
+}
 
 export interface FeedDiagnosticCheck {
   id: string;
@@ -261,7 +351,7 @@ export interface FeedDiagnosticsReport {
   overallStatus: 'HEALTHY' | 'DEGRADED' | 'FAILED' | 'DEMO_MODE';
   providerId: string;
   providerName: string;
-  marketSessionState: 'OPEN' | 'PRE_OPEN' | 'CLOSED' | 'WEEKEND';
+  marketSessionState: 'OPEN' | 'PRE_OPEN' | 'CLOSED' | 'WEEKEND' | 'HOLIDAY';
   checkedAtIST: string;
   totalLatencyMs: number;
   lastMarketTimestampIST: string | null;
@@ -310,13 +400,27 @@ export interface GetQuotesOptions {
   forceRefresh?: boolean;
 }
 
+export interface MarketSnapshotResult {
+  quotes: StockQuote[];
+  indices: MarketIndexSummary[];
+  status: ProviderStatus;
+  session: Pick<MarketSessionStatus, 'state' | 'sessionState' | 'isOpen' | 'isWeekend' | 'isHoliday' | 'holidayName' | 'istDateISO' | 'istTimeDisplay' | 'istFullDisplay' | 'source' | 'checkedAtIST'>;
+  batchedUpstoxCalls: number;
+  usedIndexFallback: boolean;
+  fromCache: boolean;
+  serverCheckedAt: string;
+}
+
 export interface IMarketDataProvider {
   readonly providerId: string;
   readonly providerName: string;
   readonly isConfigured: boolean;
   getStatus(): ProviderStatus;
+  getMarketSessionStatus(options?: { forceRefresh?: boolean }): Promise<MarketSessionStatus>;
   getQuotes(symbols: string[], options?: GetQuotesOptions): Promise<StockQuote[]>;
-  getCandles(symbol: string, timeframe: TimeFrame, count?: number): Promise<OHLCVCandle[]>;
+  getSnapshot(symbols?: string[], options?: GetQuotesOptions): Promise<MarketSnapshotResult>;
+  getCandles(symbol: string, timeframe: TimeFrame, count?: number, options?: GetCandlesOptions): Promise<OHLCVCandle[]>;
+  getCandlesWithMeta(symbol: string, timeframe: TimeFrame, count?: number, options?: GetCandlesOptions): Promise<CandlesWithMetaResult>;
   getIndices(): Promise<MarketIndexSummary[]>;
   runDiagnostics(): Promise<FeedDiagnosticsReport>;
 }
@@ -344,10 +448,17 @@ async function mapWithConcurrency<T, R>(
   return results;
 }
 
+function getDailyCandleCacheKey(canonical: string, istDateISO: string): string {
+  return `upstox_v3_hist_${canonical}_1D_${istDateISO}`;
+}
+
 function getCachedDailyCandlesCount(): number {
+  const istDateISO = formatISTDateISO(Date.now());
   let count = 0;
   for (const meta of TRACKED_UNIVERSE_METADATA) {
-    const cached = globalMarketCache.peek<OHLCVCandle[]>(`upstox_v3_daily_candles_${meta.symbol}`);
+    const cached =
+      globalMarketCache.peek<OHLCVCandle[]>(getDailyCandleCacheKey(meta.symbol, istDateISO)) ||
+      globalMarketCache.peek<OHLCVCandle[]>(`upstox_v3_daily_candles_${meta.symbol}`);
     if (cached && cached.length > 0) count++;
   }
   return count;
@@ -627,9 +738,58 @@ export class DemonstrationMarketProvider implements IMarketDataProvider {
     });
   }
 
+  async getMarketSessionStatus(): Promise<MarketSessionStatus> {
+    const now = Date.now();
+    const session = getMarketSessionInfo(now);
+    return {
+      state: normalizeSessionLifecycleState(session.sessionState),
+      sessionState: session.sessionState,
+      isOpen: session.isOpen,
+      isWeekend: session.isWeekend,
+      isHoliday: Boolean(session.isHoliday),
+      holidayName: session.holidayName,
+      istDateISO: session.istDateISO,
+      istTimeDisplay: session.istTimeDisplay,
+      istFullDisplay: session.istFullDisplay,
+      source: 'time_fallback',
+      checkedAtIST: formatISTTimestamp(now),
+      nextPollHintMs: session.isOpen ? 120000 : session.sessionState === 'PRE_OPEN' ? 30000 : 300000
+    };
+  }
+
   async getCandles(symbol: string, _timeframe: TimeFrame, count = 60): Promise<OHLCVCandle[]> {
     const stock = MOCK_STOCKS.find(s => s.symbol === symbol) || MOCK_STOCKS[0];
     return stock.candles1D.slice(-count);
+  }
+
+  async getCandlesWithMeta(
+    symbol: string,
+    timeframe: TimeFrame,
+    count = 60,
+    options: GetCandlesOptions = {}
+  ): Promise<CandlesWithMetaResult> {
+    const now = Date.now();
+    const session = getMarketSessionInfo(now);
+    const candles = await this.getCandles(symbol, timeframe, count);
+    const last = candles[candles.length - 1];
+    return {
+      candles,
+      meta: {
+        symbol: resolveCanonicalSymbol(symbol),
+        timeframe,
+        mode: options.mode || 'full',
+        marketSessionState: normalizeSessionLifecycleState(session.sessionState),
+        sessionSource: 'demo',
+        isDevelopingLastCandle: false,
+        developingBarStatus: candles.length > 0 ? 'CONFIRMED' : 'UNAVAILABLE',
+        latestCandleTimeUnix: last?.timeUnix ?? null,
+        latestCandleTimestampIST: last?.timestamp ?? null,
+        serverFetchedAtIST: formatISTTimestamp(now),
+        serverFetchedAtMs: now,
+        cacheTier: 'demo',
+        historicalCached: true
+      }
+    };
   }
 
   async getIndices(): Promise<MarketIndexSummary[]> {
@@ -645,6 +805,36 @@ export class DemonstrationMarketProvider implements IMarketDataProvider {
       serverCheckedAt: checkedAt,
       dataSource: 'Synthetic Demonstration Provider'
     }));
+  }
+
+  async getSnapshot(symbols: string[] = []): Promise<MarketSnapshotResult> {
+    const [quotes, indices, session] = await Promise.all([
+      this.getQuotes(symbols),
+      this.getIndices(),
+      this.getMarketSessionStatus()
+    ]);
+    return {
+      quotes,
+      indices,
+      status: this.getStatus(),
+      session: {
+        state: session.state,
+        sessionState: session.sessionState,
+        isOpen: session.isOpen,
+        isWeekend: session.isWeekend,
+        isHoliday: session.isHoliday,
+        holidayName: session.holidayName,
+        istDateISO: session.istDateISO,
+        istTimeDisplay: session.istTimeDisplay,
+        istFullDisplay: session.istFullDisplay,
+        source: session.source,
+        checkedAtIST: session.checkedAtIST
+      },
+      batchedUpstoxCalls: 0,
+      usedIndexFallback: false,
+      fromCache: false,
+      serverCheckedAt: formatISTTimestamp(Date.now())
+    };
   }
 
   async runDiagnostics(): Promise<FeedDiagnosticsReport> {
@@ -727,10 +917,13 @@ export class UpstoxMarketProvider implements IMarketDataProvider {
       };
     }
 
+    const tokenFp = getTokenFingerprint(this.accessToken);
+    const isAuthExpired = upstoxAuthExpired && upstoxAuthExpiredTokenFingerprint === tokenFp;
+
     let feedHealth: ProviderStatus['feedHealth'] = 'HEALTHY';
     let feedState: MarketFeedState = 'CONNECTED_UPSTOX';
 
-    if (lastUpstreamError) {
+    if (isAuthExpired || lastUpstreamError) {
       feedHealth = 'OFFLINE';
       feedState = 'DATA_UNAVAILABLE';
     } else if (!session.isOpen) {
@@ -747,23 +940,35 @@ export class UpstoxMarketProvider implements IMarketDataProvider {
       feedState = 'LIVE_QUOTES';
     }
 
+    const cachedHolidayMap = globalMarketCache.peek<Record<string, string>>(`upstox_market_holidays_${session.istDateISO.slice(0, 4)}`);
+    const sessionWithHolidays = cachedHolidayMap ? getMarketSessionInfo(Date.now(), { holidays: cachedHolidayMap }) : session;
+
     return {
       providerId: this.providerId,
       providerName: this.providerName,
       isConfigured: true,
-      isRealTime: !lastUpstreamError && session.isOpen && !staleness.isStale && lastUpstreamTickMs !== null,
-      rateLimitRemaining: 50,
+      isRealTime: !isAuthExpired && !lastUpstreamError && sessionWithHolidays.isOpen && !staleness.isStale && lastUpstreamTickMs !== null,
+      rateLimitRemaining: upstoxRateLimitUntilMs && Date.now() < upstoxRateLimitUntilMs ? 0 : 50,
       cacheHitRatePercent: hitRate,
       feedHealth,
       feedState,
-      marketSessionState: session.sessionState,
-      demoNotice: lastUpstreamError
+      marketSessionState: sessionWithHolidays.sessionState,
+      lifecycleState: normalizeSessionLifecycleState(sessionWithHolidays.sessionState),
+      isHoliday: Boolean(sessionWithHolidays.isHoliday),
+      holidayName: sessionWithHolidays.holidayName,
+      authExpired: isAuthExpired,
+      rateLimitUntilMs: upstoxRateLimitUntilMs,
+      demoNotice: isAuthExpired
+        ? 'UPSTOX CREDENTIALS EXPIRED — RECONNECT OR ROTATE TOKEN'
+        : lastUpstreamError
         ? `Upstox Error: ${lastUpstreamError}`
-        : !session.isOpen
+        : sessionWithHolidays.isHoliday
+        ? `NSE HOLIDAY${sessionWithHolidays.holidayName ? ` (${sessionWithHolidays.holidayName})` : ''} — SHOWING LAST AVAILABLE UPSTOX PRICES`
+        : !sessionWithHolidays.isOpen
         ? 'NSE MARKET CLOSED — SHOWING LAST AVAILABLE UPSTOX PRICES'
         : staleness.isStale
         ? 'UPSTOX DATA STALE'
-        : 'CONNECTED TO UPSTOX API v2 (CACHED POLLING)',
+        : 'CONNECTED TO UPSTOX API v2 (PERIODIC REFRESH)',
       lastTickTime: lastUpstreamTickMs ? formatISTTimestamp(lastUpstreamTickMs) : 'Awaiting first quote',
       lastMarketTimestamp: lastUpstreamTickMs ? new Date(lastUpstreamTickMs).toISOString() : null,
       serverCheckedAt: lastServerCheckMs ? formatISTTimestamp(lastServerCheckMs) : formatISTTimestamp(Date.now()),
@@ -774,76 +979,259 @@ export class UpstoxMarketProvider implements IMarketDataProvider {
     };
   }
 
-  private async fetchJsonWithHandling(url: string): Promise<
+  private async fetchJsonWithHandling(
+    url: string,
+    options: { maxRetries?: number } = {}
+  ): Promise<
     | { ok: true; json: any; latencyMs: number }
-    | { ok: false; status: number; code: UpstoxErrorCode; error: string; latencyMs: number }
+    | { ok: false; status: number; code: UpstoxErrorCode; error: string; latencyMs: number; retryAfterSeconds?: number | null }
   > {
-    const startedAt = Date.now();
-    try {
-      const res = await fetch(url, {
-        headers: {
-          'Accept': 'application/json',
-          'Authorization': `Bearer ${this.accessToken}`
-        }
-      });
-      const latencyMs = Math.max(0, Date.now() - startedAt);
-
-      if (res.status === 401) {
-        const error = 'HTTP 401: Invalid or expired Upstox access token';
-        lastUpstreamError = error;
-        return { ok: false, status: 401, code: 'HTTP_401', error, latencyMs };
-      }
-
-      if (res.status === 403) {
-        const error = 'HTTP 403: Upstox API access forbidden (check token permissions or API plan)';
-        lastUpstreamError = error;
-        return { ok: false, status: 403, code: 'HTTP_403', error, latencyMs };
-      }
-
-      if (res.status === 429) {
-        const error = 'HTTP 429: Upstox API rate limit reached';
-        lastUpstreamError = error;
-        return { ok: false, status: 429, code: 'HTTP_429', error, latencyMs };
-      }
-
-      if (!res.ok) {
-        let details = '';
-        try {
-          const errBody = await res.json();
-          details = errBody.message || (errBody.errors && JSON.stringify(errBody.errors)) || '';
-        } catch {
-          details = res.statusText;
-        }
-        const safeDetails = redactSecret(details || res.statusText, this.accessToken);
-        const code = classifyUpstoxStatusCode(res.status, safeDetails);
-        const error = `Upstox API returned status ${res.status}: ${safeDetails}`;
-        return { ok: false, status: res.status, code, error, latencyMs };
-      }
-
-      const json = await res.json();
-      return { ok: true, json, latencyMs };
-    } catch (err) {
-      const latencyMs = Math.max(0, Date.now() - startedAt);
-      const raw = err instanceof Error ? err.message : 'Network error contacting Upstox API';
-      const safeMsg = redactSecret(raw, this.accessToken);
-      return { ok: false, status: 0, code: 'NETWORK_ERROR', error: safeMsg, latencyMs };
+    const tokenFp = getTokenFingerprint(this.accessToken);
+    // Reset expired-auth circuit breaker automatically if a new token was supplied
+    if (upstoxAuthExpired && upstoxAuthExpiredTokenFingerprint !== tokenFp) {
+      upstoxAuthExpired = false;
+      upstoxAuthExpiredTokenFingerprint = null;
     }
+
+    // Halt repeated unauthorized requests once broker returned 401/403 for this exact token
+    if (upstoxAuthExpired && upstoxAuthExpiredTokenFingerprint === tokenFp) {
+      return {
+        ok: false,
+        status: 401,
+        code: 'HTTP_401',
+        error: lastUpstreamError || 'HTTP 401: Upstox credentials expired — polling paused to prevent repeated unauthorized requests.',
+        latencyMs: 0
+      };
+    }
+
+    // Honor active upstream rate-limit window
+    const now = Date.now();
+    if (upstoxRateLimitUntilMs && now < upstoxRateLimitUntilMs) {
+      const waitSec = Math.max(1, Math.ceil((upstoxRateLimitUntilMs - now) / 1000));
+      return {
+        ok: false,
+        status: 429,
+        code: 'HTTP_429',
+        error: `HTTP 429: Upstox rate limit active — retry after ${waitSec}s`,
+        latencyMs: 0,
+        retryAfterSeconds: waitSec
+      };
+    }
+
+    const maxRetries = Math.max(0, Math.min(1, options.maxRetries ?? 1));
+    let totalLatencyMs = 0;
+
+    for (let attempt = 0; attempt <= maxRetries; attempt++) {
+      const startedAt = Date.now();
+      try {
+        const res = await fetch(url, {
+          headers: {
+            'Accept': 'application/json',
+            'Authorization': `Bearer ${this.accessToken}`
+          }
+        });
+        totalLatencyMs += Math.max(0, Date.now() - startedAt);
+
+        if (res.status === 401) {
+          const error = 'HTTP 401: Invalid or expired Upstox access token';
+          lastUpstreamError = error;
+          upstoxAuthExpired = true;
+          upstoxAuthExpiredTokenFingerprint = tokenFp;
+          return { ok: false, status: 401, code: 'HTTP_401', error, latencyMs: totalLatencyMs };
+        }
+
+        if (res.status === 403) {
+          const error = 'HTTP 403: Upstox API access forbidden (check token permissions or API plan)';
+          lastUpstreamError = error;
+          upstoxAuthExpired = true;
+          upstoxAuthExpiredTokenFingerprint = tokenFp;
+          return { ok: false, status: 403, code: 'HTTP_403', error, latencyMs: totalLatencyMs };
+        }
+
+        if (res.status === 429) {
+          const retryAfterSeconds = parseRetryAfterSeconds(res.headers.get('Retry-After')) ?? 30;
+          upstoxRateLimitUntilMs = Date.now() + retryAfterSeconds * 1000;
+          const error = `HTTP 429: Upstox API rate limit reached (retry after ${retryAfterSeconds}s)`;
+          lastUpstreamError = error;
+          return {
+            ok: false,
+            status: 429,
+            code: 'HTTP_429',
+            error,
+            latencyMs: totalLatencyMs,
+            retryAfterSeconds
+          };
+        }
+
+        // Bounded retry on transient 5xx responses
+        if (res.status >= 500 && attempt < maxRetries) {
+          const retryDelay = Math.min(800, 200 * Math.pow(2, attempt));
+          await new Promise(resolve => setTimeout(resolve, retryDelay));
+          continue;
+        }
+
+        if (!res.ok) {
+          let details = '';
+          try {
+            const errBody = await res.json();
+            details = errBody.message || (errBody.errors && JSON.stringify(errBody.errors)) || '';
+          } catch {
+            details = res.statusText;
+          }
+          const safeDetails = redactSecret(details || res.statusText, this.accessToken);
+          const code = classifyUpstoxStatusCode(res.status, safeDetails);
+          const error = `Upstox API returned status ${res.status}: ${safeDetails}`;
+          return { ok: false, status: res.status, code, error, latencyMs: totalLatencyMs };
+        }
+
+        const json = await res.json();
+        upstoxRateLimitUntilMs = null;
+        return { ok: true, json, latencyMs: totalLatencyMs };
+      } catch (err) {
+        totalLatencyMs += Math.max(0, Date.now() - startedAt);
+        if (attempt < maxRetries) {
+          await new Promise(resolve => setTimeout(resolve, 200));
+          continue;
+        }
+        const raw = err instanceof Error ? err.message : 'Network error contacting Upstox API';
+        const safeMsg = redactSecret(raw, this.accessToken);
+        return { ok: false, status: 0, code: 'NETWORK_ERROR', error: safeMsg, latencyMs: totalLatencyMs };
+      }
+    }
+
+    return {
+      ok: false,
+      status: 0,
+      code: 'NETWORK_ERROR',
+      error: 'Unable to reach Upstox API after bounded retry.',
+      latencyMs: totalLatencyMs
+    };
   }
 
   /**
-   * Fetches and caches genuine Upstox API v3 daily OHLCV candles for a single symbol.
-   * Returns empty array if unavailable (never substitutes synthetic demo candles).
+   * Loads official Upstox NSE market holidays cached for 24h per calendar year.
+   * Returns an empty map cleanly on failure so time-based fallback remains available.
    */
-  private async fetchDailyCandlesForSymbol(symbol: string, count = 80): Promise<OHLCVCandle[]> {
-    const canonical = resolveCanonicalSymbol(symbol);
-    const cacheKey = `upstox_v3_daily_candles_${canonical}`;
-    const cached = globalMarketCache.get<OHLCVCandle[]>(cacheKey);
-    if (cached && cached.length > 0) {
-      return cached.slice(-count);
+  private async getHolidayCalendar(year: string): Promise<Record<string, string>> {
+    const cacheKey = `upstox_market_holidays_${year}`;
+    const cached = globalMarketCache.get<Record<string, string>>(cacheKey);
+    if (cached) return cached;
+
+    if (!this.isConfigured) return {};
+
+    const resp = await this.fetchJsonWithHandling('https://api.upstox.com/v2/market/holidays', { maxRetries: 0 });
+    if (!resp.ok) return {};
+
+    const list: Array<{ date?: string; description?: string; holiday_type?: string }> =
+      Array.isArray(resp.json?.data) ? resp.json.data : [];
+    const map: Record<string, string> = {};
+    for (const item of list) {
+      if (!item?.date || !/^\d{4}-\d{2}-\d{2}$/.test(item.date)) continue;
+      // Treat TRADING_HOLIDAY (and entries lacking holiday_type) as market closures
+      if (!item.holiday_type || item.holiday_type.toUpperCase().includes('TRADING')) {
+        map[item.date] = item.description || 'NSE Trading Holiday';
+      }
+    }
+    globalMarketCache.set(cacheKey, map, CACHE_TTL_SECONDS.HOLIDAYS);
+    return map;
+  }
+
+  /**
+   * Returns official Upstox NSE market session status (GET /v2/market/status/NSE + holidays),
+   * cached appropriately, with documented Asia/Kolkata time-based fallback.
+   */
+  async getMarketSessionStatus(options: { forceRefresh?: boolean } = {}): Promise<MarketSessionStatus> {
+    const now = Date.now();
+    const baseSession = getMarketSessionInfo(now);
+    const cacheKey = `upstox_market_status_NSE_${baseSession.istDateISO}`;
+
+    if (!options.forceRefresh) {
+      const cached = globalMarketCache.get<MarketSessionStatus>(cacheKey);
+      if (cached) return cached;
     }
 
+    const holidays = await this.getHolidayCalendar(baseSession.istDateISO.slice(0, 4));
+    const sessionWithHolidays = getMarketSessionInfo(now, { holidays });
+
+    let state: SessionLifecycleState = normalizeSessionLifecycleState(sessionWithHolidays.sessionState);
+    let sessionState: MarketSessionStatus['sessionState'] = sessionWithHolidays.sessionState;
+    let source: MarketSessionStatus['source'] = 'time_fallback';
+    let rawBrokerStatus: string | undefined;
+
+    if (this.isConfigured && !sessionWithHolidays.isWeekend) {
+      const resp = await this.fetchJsonWithHandling('https://api.upstox.com/v2/market/status/NSE', { maxRetries: 0 });
+      if (resp.ok && resp.json?.data?.status) {
+        const brokerRaw = String(resp.json.data.status).toUpperCase().trim();
+        rawBrokerStatus = brokerRaw;
+        source = 'upstox_api';
+        if (brokerRaw === 'NORMAL_OPEN') {
+          state = 'MARKET_OPEN';
+          sessionState = 'OPEN';
+        } else if (brokerRaw === 'PRE_OPEN_START' || brokerRaw === 'PRE_OPEN_END') {
+          state = 'PRE_OPEN';
+          sessionState = 'PRE_OPEN';
+        } else if (sessionWithHolidays.isHoliday) {
+          state = 'HOLIDAY';
+          sessionState = 'HOLIDAY';
+        } else {
+          state = 'MARKET_CLOSED';
+          sessionState = 'CLOSED';
+        }
+      }
+    }
+
+    const isOpen = state === 'MARKET_OPEN';
+    const isTransitionWindow =
+      state === 'PRE_OPEN' ||
+      (sessionWithHolidays.minuteOfDayIST >= 550 && sessionWithHolidays.minuteOfDayIST <= 560) ||
+      (sessionWithHolidays.minuteOfDayIST >= 925 && sessionWithHolidays.minuteOfDayIST <= 935);
+
+    const ttl = isTransitionWindow
+      ? CACHE_TTL_SECONDS.SESSION_STATUS_TRANSITION
+      : isOpen
+      ? CACHE_TTL_SECONDS.SESSION_STATUS_OPEN
+      : CACHE_TTL_SECONDS.SESSION_STATUS_CLOSED;
+
+    const result: MarketSessionStatus = {
+      state,
+      sessionState,
+      isOpen,
+      isWeekend: sessionWithHolidays.isWeekend,
+      isHoliday: state === 'HOLIDAY' || Boolean(sessionWithHolidays.isHoliday),
+      holidayName: sessionWithHolidays.holidayName,
+      istDateISO: sessionWithHolidays.istDateISO,
+      istTimeDisplay: sessionWithHolidays.istTimeDisplay,
+      istFullDisplay: sessionWithHolidays.istFullDisplay,
+      source,
+      rawBrokerStatus,
+      checkedAtIST: formatISTTimestamp(now),
+      nextPollHintMs: isTransitionWindow ? 30000 : isOpen ? 120000 : 300000
+    };
+
+    globalMarketCache.set(cacheKey, result, ttl);
+    return result;
+  }
+
+  /**
+   * Fetches and caches genuine Upstox API v3 completed historical daily OHLCV candles
+   * keyed by IST trading date so new sessions invalidate stale caches cleanly.
+   */
+  private async fetchHistoricalDailyCandles(symbol: string, count = 80): Promise<{
+    candles: OHLCVCandle[];
+    fromCache: boolean;
+    error?: { code: UpstoxErrorCode; message: string; retryAfterSeconds?: number | null };
+  }> {
+    const canonical = resolveCanonicalSymbol(symbol);
     const session = getMarketSessionInfo();
-    const ttlSeconds = session.isOpen ? 1800 : 21600; // 30m during session, 6h when closed
+    const cacheKey = getDailyCandleCacheKey(canonical, session.istDateISO);
+    const cached = globalMarketCache.get<OHLCVCandle[]>(cacheKey);
+    if (cached && cached.length > 0) {
+      return { candles: cached, fromCache: true };
+    }
+
+    const ttlSeconds = session.isOpen
+      ? CACHE_TTL_SECONDS.HISTORICAL_OPEN
+      : CACHE_TTL_SECONDS.HISTORICAL_CLOSED;
 
     const instrumentKey = getUpstoxInstrumentKey(canonical);
     const fetchCount = Math.max(count, 80);
@@ -853,10 +1241,11 @@ export class UpstoxMarketProvider implements IMarketDataProvider {
     try {
       const resp = await this.fetchJsonWithHandling(url);
       if (!resp.ok) {
-        if (resp.status === 401 || resp.status === 403 || resp.status === 429) {
-          throw new Error(resp.error);
-        }
-        return [];
+        return {
+          candles: [],
+          fromCache: false,
+          error: { code: resp.code, message: resp.error, retryAfterSeconds: resp.retryAfterSeconds }
+        };
       }
 
       const rawCandles: [string, number, number, number, number, number][] = resp.json?.data?.candles || [];
@@ -868,14 +1257,86 @@ export class UpstoxMarketProvider implements IMarketDataProvider {
       const validation = validateMarketCandles(parsed);
       if (validation.sanitized.length > 0) {
         globalMarketCache.set(cacheKey, validation.sanitized, ttlSeconds);
-        return validation.sanitized.slice(-count);
+        // Keep legacy cache key synced for compatibility with diagnostics/tests checking peeks
+        globalMarketCache.set(`upstox_v3_daily_candles_${canonical}`, validation.sanitized, ttlSeconds);
+        return { candles: validation.sanitized, fromCache: false };
       }
-      return [];
+      return {
+        candles: [],
+        fromCache: false,
+        error: { code: 'EMPTY_RESPONSE', message: 'No valid historical daily candles returned by Upstox v3.' }
+      };
     } catch (err) {
       const msg = err instanceof Error ? redactSecret(err.message, this.accessToken) : String(err);
       console.warn(`Upstox v3 daily candle fetch failed for ${canonical}:`, msg);
-      return [];
+      return { candles: [], fromCache: false, error: { code: 'UPSTREAM_ERROR', message: msg } };
     }
+  }
+
+  private async fetchDailyCandlesForSymbol(symbol: string, count = 80): Promise<OHLCVCandle[]> {
+    const res = await this.fetchHistoricalDailyCandles(symbol, count);
+    return res.candles.slice(-count);
+  }
+
+  /**
+   * Fetches and caches ONLY the developing current-session Upstox v3 intraday candles
+   * with short TTL (12s) during active market hours and longer TTL (6h) when closed.
+   */
+  private async fetchDevelopingIntradayBars(
+    canonical: string,
+    unitPath: 'minutes/15' | 'hours/1',
+    istDateISO: string,
+    isMarketOpen: boolean,
+    forceRefresh: boolean
+  ): Promise<{
+    candles: OHLCVCandle[];
+    fromCache: boolean;
+    error?: { code: UpstoxErrorCode; message: string; retryAfterSeconds?: number | null };
+  }> {
+    const unitKey = unitPath.replace('/', '_');
+    const cacheKey = `upstox_v3_intra_${canonical}_${unitKey}_${istDateISO}`;
+    if (!forceRefresh) {
+      const cached = globalMarketCache.get<OHLCVCandle[]>(cacheKey);
+      if (cached) {
+        return { candles: cached, fromCache: true };
+      }
+    }
+
+    const instrumentKey = getUpstoxInstrumentKey(canonical);
+    const intradayUrl = `https://api.upstox.com/v3/historical-candle/intraday/${encodeURIComponent(instrumentKey)}/${unitPath}`;
+    const resp = await this.fetchJsonWithHandling(intradayUrl);
+
+    if (!resp.ok) {
+      const stale = globalMarketCache.peek<OHLCVCandle[]>(cacheKey);
+      return {
+        candles: stale || [],
+        fromCache: Boolean(stale),
+        error: { code: resp.code, message: resp.error, retryAfterSeconds: resp.retryAfterSeconds }
+      };
+    }
+
+    const rows: [string, number, number, number, number, number][] = resp.json?.data?.candles || [];
+    const parsed = rows
+      .map(row => parseUpstoxCandleRow(row, true))
+      .filter((c): c is OHLCVCandle => c !== null)
+      .sort((a, b) => a.timeUnix - b.timeUnix);
+
+    const ttl = isMarketOpen
+      ? CACHE_TTL_SECONDS.DEVELOPING_OPEN
+      : CACHE_TTL_SECONDS.DEVELOPING_CLOSED;
+    globalMarketCache.set(cacheKey, parsed, ttl);
+    return { candles: parsed, fromCache: false };
+  }
+
+  private isManualRefreshRateLimited(symbol: string, timeframe: TimeFrame): number | null {
+    const key = `${symbol}_${timeframe}`;
+    const lastMs = manualRefreshThrottleMs.get(key) || 0;
+    const elapsedSec = (Date.now() - lastMs) / 1000;
+    if (elapsedSec < CACHE_TTL_SECONDS.MANUAL_REFRESH_COOLDOWN) {
+      return Math.ceil(CACHE_TTL_SECONDS.MANUAL_REFRESH_COOLDOWN - elapsedSec);
+    }
+    manualRefreshThrottleMs.set(key, Date.now());
+    return null;
   }
 
   async getQuotes(symbols: string[], options: GetQuotesOptions = {}): Promise<StockQuote[]> {
@@ -890,8 +1351,8 @@ export class UpstoxMarketProvider implements IMarketDataProvider {
         : TRACKED_UNIVERSE_METADATA.map(s => s.symbol);
 
     const session = getMarketSessionInfo();
-    const quoteTtl = session.isOpen ? 15 : 180; // 15s during market hours, 3m when closed
-    const cacheKey = `upstox_quotes_raw_${targetSymbols.slice().sort().join('_')}`;
+    const quoteTtl = session.isOpen ? CACHE_TTL_SECONDS.QUOTES_OPEN : CACHE_TTL_SECONDS.QUOTES_CLOSED; // 12s open, 3m closed
+    const cacheKey = `upstox_quotes_raw_${session.istDateISO}_${targetSymbols.slice().sort().join('_')}`;
     const serverCheckedAt = formatISTTimestamp(Date.now());
     lastServerCheckMs = Date.now();
 
@@ -944,7 +1405,7 @@ export class UpstoxMarketProvider implements IMarketDataProvider {
       const slice = targetSymbols.slice(offset, offset + limit);
       const uncachedSlice = slice.filter(sym => {
         const canonical = resolveCanonicalSymbol(sym);
-        return !globalMarketCache.peek(`upstox_v3_daily_candles_${canonical}`);
+        return !globalMarketCache.peek(getDailyCandleCacheKey(canonical, session.istDateISO));
       });
 
       if (uncachedSlice.length > 0) {
@@ -1005,8 +1466,11 @@ export class UpstoxMarketProvider implements IMarketDataProvider {
         feedStatus = 'STALE';
       }
 
-      // Compute ALL analytical fields strictly from genuine cached historical candles
-      const cachedCandles = globalMarketCache.peek<OHLCVCandle[]>(`upstox_v3_daily_candles_${symbol}`) || [];
+      // Compute ALL analytical fields strictly from genuine cached historical candles (IST-date-keyed)
+      const cachedCandles =
+        globalMarketCache.peek<OHLCVCandle[]>(getDailyCandleCacheKey(symbol, session.istDateISO)) ||
+        globalMarketCache.peek<OHLCVCandle[]>(`upstox_v3_daily_candles_${symbol}`) ||
+        [];
       const analytics = deriveStockAnalyticsFromCandles({
         symbol,
         currentVolume: volume,
@@ -1057,103 +1521,339 @@ export class UpstoxMarketProvider implements IMarketDataProvider {
     return results;
   }
 
-  async getCandles(symbol: string, timeframe: TimeFrame, count = 60): Promise<OHLCVCandle[]> {
-    if (!this.isConfigured) {
-      const demoProvider = new DemonstrationMarketProvider();
-      return demoProvider.getCandles(symbol, timeframe, count);
-    }
+  async getCandles(
+    symbol: string,
+    timeframe: TimeFrame,
+    count = 60,
+    options: GetCandlesOptions = {}
+  ): Promise<OHLCVCandle[]> {
+    const result = await this.getCandlesWithMeta(symbol, timeframe, count, options);
+    return result.candles;
+  }
 
+  async getCandlesWithMeta(
+    symbol: string,
+    timeframe: TimeFrame,
+    count = 60,
+    options: GetCandlesOptions = {}
+  ): Promise<CandlesWithMetaResult> {
+    const now = Date.now();
     const safeCount = Math.max(1, Math.min(365, Math.floor(count) || 60));
     const canonical = resolveCanonicalSymbol(symbol);
-    if (timeframe === '1D') {
-      return this.fetchDailyCandlesForSymbol(canonical, safeCount);
+    const mode = options.mode === 'incremental' ? 'incremental' : 'full';
+
+    if (!this.isConfigured) {
+      const demoProvider = new DemonstrationMarketProvider();
+      return demoProvider.getCandlesWithMeta(canonical, timeframe, safeCount, options);
     }
 
-    const cacheKey = `upstox_v3_candles_${canonical}_${timeframe}`;
-    const cached = globalMarketCache.get<OHLCVCandle[]>(cacheKey);
-    if (cached && cached.length > 0) {
-      // Always apply identical trailing slice on cache hits and fresh fetches
-      return cached.slice(-safeCount);
+    const session = await this.getMarketSessionStatus();
+    const istDateISO = session.istDateISO;
+    const isMarketOpen = session.isOpen;
+
+    let forceRefresh = Boolean(options.forceRefresh);
+    let rateLimitedCooldownSec: number | undefined;
+    if (forceRefresh) {
+      const waitSec = this.isManualRefreshRateLimited(canonical, timeframe);
+      if (waitSec !== null) {
+        forceRefresh = false;
+        rateLimitedCooldownSec = waitSec;
+      }
     }
 
-    const session = getMarketSessionInfo();
+    const buildMeta = (
+      candles: OHLCVCandle[],
+      params: {
+        cacheTier: CandleResponseMeta['cacheTier'];
+        historicalCached: boolean;
+        staleWarning?: string;
+        errorCode?: CandleResponseMeta['errorCode'];
+        retryAfterSeconds?: number;
+      }
+    ): CandleResponseMeta => {
+      const last = candles[candles.length - 1];
+      const developing = Boolean(last?.isDeveloping);
+      return {
+        symbol: canonical,
+        timeframe,
+        mode,
+        marketSessionState: session.state,
+        sessionSource: session.source,
+        isDevelopingLastCandle: developing,
+        developingBarStatus: !last ? 'UNAVAILABLE' : developing ? 'DEVELOPING' : 'CONFIRMED',
+        latestCandleTimeUnix: last?.timeUnix ?? null,
+        latestCandleTimestampIST: last?.timestamp ?? null,
+        serverFetchedAtIST: formatISTTimestamp(Date.now()),
+        serverFetchedAtMs: Date.now(),
+        cacheTier: params.cacheTier,
+        historicalCached: params.historicalCached,
+        staleWarning: params.staleWarning,
+        errorCode: params.errorCode,
+        retryAfterSeconds: params.retryAfterSeconds,
+        authExpired: upstoxAuthExpired && upstoxAuthExpiredTokenFingerprint === getTokenFingerprint(this.accessToken)
+      };
+    };
+
     const instrumentKey = getUpstoxInstrumentKey(canonical);
 
     try {
-      if (timeframe === '1W') {
-        const { toDate, fromDate } = buildISTDateRange('1W', Math.max(safeCount, 80));
-        const url = `https://api.upstox.com/v3/historical-candle/${encodeURIComponent(instrumentKey)}/weeks/1/${toDate}/${fromDate}`;
-        const resp = await this.fetchJsonWithHandling(url);
-        if (!resp.ok) return [];
+      // ---- DAILY (1D): long-cached completed history + short-TTL developing intraday bar ----
+      if (timeframe === '1D') {
+        const histRes = await this.fetchHistoricalDailyCandles(canonical, Math.max(safeCount, 80));
+        let baseBars = histRes.candles;
+        let cacheTier: CandleResponseMeta['cacheTier'] = histRes.fromCache ? 'cached_historical' : 'full_fetch';
+        let staleWarning: string | undefined;
+        let errorCode: CandleResponseMeta['errorCode'] | undefined = histRes.error?.code;
+        let retryAfterSeconds: number | undefined = histRes.error?.retryAfterSeconds ?? undefined;
 
-        const raw: [string, number, number, number, number, number][] = resp.json?.data?.candles || [];
-        const parsed = raw
-          .map(row => parseUpstoxCandleRow(row, false))
-          .filter((c): c is OHLCVCandle => c !== null)
-          .sort((a, b) => a.timeUnix - b.timeUnix);
-        const validation = validateMarketCandles(parsed);
-        if (validation.sanitized.length > 0) {
-          const ttl = session.isOpen ? 1800 : 21600;
-          globalMarketCache.set(cacheKey, validation.sanitized, ttl);
-          return validation.sanitized.slice(-safeCount);
-        }
-        return [];
-      }
-
-      // Upstox API v3 native intraday endpoints:
-      // - 15M -> minutes/15 (max 1 month historical)
-      // - 1H  -> hours/1    (max 1 quarter historical)
-      // - 4H  -> hours/1 aggregated per IST trading day anchored to 09:15 IST (never crosses day boundaries)
-      const unitPath = timeframe === '15M' ? 'minutes/15' : 'hours/1';
-      const { toDate, fromDate } = buildISTDateRange(timeframe, Math.max(safeCount, 80));
-      const histUrl = `https://api.upstox.com/v3/historical-candle/${encodeURIComponent(instrumentKey)}/${unitPath}/${toDate}/${fromDate}`;
-      const intradayUrl = `https://api.upstox.com/v3/historical-candle/intraday/${encodeURIComponent(instrumentKey)}/${unitPath}`;
-
-      const [histResp, intradayResp] = await Promise.all([
-        this.fetchJsonWithHandling(histUrl),
-        this.fetchJsonWithHandling(intradayUrl)
-      ]);
-
-      const combinedMap = new Map<number, OHLCVCandle>();
-      const ingest = (
-        resp:
-          | { ok: true; json: any; latencyMs: number }
-          | { ok: false; status: number; code: UpstoxErrorCode; error: string; latencyMs: number }
-      ) => {
-        if (!resp.ok) return;
-        const rows: [string, number, number, number, number, number][] = resp.json?.data?.candles || [];
-        for (const row of rows) {
-          const parsed = parseUpstoxCandleRow(row, true);
-          if (parsed) {
-            combinedMap.set(parsed.timeUnix, parsed);
+        if (isMarketOpen || forceRefresh) {
+          const intraRes = await this.fetchDevelopingIntradayBars(
+            canonical,
+            'minutes/15',
+            istDateISO,
+            isMarketOpen,
+            forceRefresh
+          );
+          if (intraRes.candles.length > 0) {
+            const devDaily = deriveDevelopingDailyCandleFromIntraday(
+              intraRes.candles,
+              istDateISO,
+              now,
+              session.state
+            );
+            if (devDaily) {
+              baseBars = mergeCandlesPreserveCompleted(baseBars, [devDaily], '1D', {
+                nowMs: now,
+                sessionState: session.state,
+                preserveDevelopingOpen: true
+              });
+              cacheTier = intraRes.fromCache ? 'cached_developing' : 'live_developing';
+            }
+          }
+          if (intraRes.error) {
+            staleWarning = intraRes.error.message;
+            errorCode = intraRes.error.code;
+            retryAfterSeconds = intraRes.error.retryAfterSeconds ?? undefined;
+            if (baseBars.length > 0) cacheTier = 'stale_preserved';
           }
         }
-      };
 
-      ingest(histResp);
-      ingest(intradayResp);
+        const validation = validateMarketCandles(baseBars);
+        const annotated = annotateDevelopingCandles(validation.sanitized, '1D', now, session.state).slice(-safeCount);
+        if (rateLimitedCooldownSec && !staleWarning) {
+          staleWarning = `Manual refresh throttled — retry in ${rateLimitedCooldownSec}s.`;
+          errorCode = 'RATE_LIMITED_COOLDOWN';
+          retryAfterSeconds = rateLimitedCooldownSec;
+        }
+        return {
+          candles: annotated,
+          meta: buildMeta(annotated, {
+            cacheTier: annotated.length === 0 ? 'unavailable' : cacheTier,
+            historicalCached: histRes.fromCache,
+            staleWarning: annotated.length === 0 ? (staleWarning || histRes.error?.message) : staleWarning,
+            errorCode,
+            retryAfterSeconds
+          })
+        };
+      }
 
-      const baseBars = Array.from(combinedMap.values()).sort((a, b) => a.timeUnix - b.timeUnix);
-      if (baseBars.length === 0) {
-        return [];
+      // ---- WEEKLY (1W): long-cached completed weeks + developing current-week candle without double counting ----
+      if (timeframe === '1W') {
+        const weekHistKey = `upstox_v3_hist_${canonical}_1W_${istDateISO}`;
+        let weeklyBars = globalMarketCache.get<OHLCVCandle[]>(weekHistKey) || [];
+        let histFromCache = weeklyBars.length > 0;
+        let staleWarning: string | undefined;
+        let errorCode: CandleResponseMeta['errorCode'] | undefined;
+        let retryAfterSeconds: number | undefined;
+        let cacheTier: CandleResponseMeta['cacheTier'] = histFromCache ? 'cached_historical' : 'full_fetch';
+
+        if (!histFromCache) {
+          const { toDate, fromDate } = buildISTDateRange('1W', Math.max(safeCount, 80));
+          const url = `https://api.upstox.com/v3/historical-candle/${encodeURIComponent(instrumentKey)}/weeks/1/${toDate}/${fromDate}`;
+          const resp = await this.fetchJsonWithHandling(url);
+          if (resp.ok) {
+            const raw: [string, number, number, number, number, number][] = resp.json?.data?.candles || [];
+            const parsed = raw
+              .map(row => parseUpstoxCandleRow(row, false))
+              .filter((c): c is OHLCVCandle => c !== null)
+              .sort((a, b) => a.timeUnix - b.timeUnix);
+            const validation = validateMarketCandles(parsed);
+            if (validation.sanitized.length > 0) {
+              weeklyBars = validation.sanitized;
+              const ttl = isMarketOpen ? CACHE_TTL_SECONDS.HISTORICAL_OPEN : CACHE_TTL_SECONDS.HISTORICAL_CLOSED;
+              globalMarketCache.set(weekHistKey, weeklyBars, ttl);
+            }
+          } else {
+            staleWarning = resp.error;
+            errorCode = resp.code;
+            retryAfterSeconds = resp.retryAfterSeconds ?? undefined;
+          }
+        }
+
+        if (isMarketOpen || forceRefresh) {
+          const intraRes = await this.fetchDevelopingIntradayBars(
+            canonical,
+            'minutes/15',
+            istDateISO,
+            isMarketOpen,
+            forceRefresh
+          );
+          if (intraRes.candles.length > 0) {
+            const devDaily = deriveDevelopingDailyCandleFromIntraday(
+              intraRes.candles,
+              istDateISO,
+              now,
+              session.state
+            );
+            if (devDaily) {
+              weeklyBars = mergeDevelopingDailyIntoWeekly(weeklyBars, devDaily, null);
+              cacheTier = intraRes.fromCache ? 'cached_developing' : 'live_developing';
+            }
+          }
+          if (intraRes.error) {
+            staleWarning = intraRes.error.message;
+            errorCode = intraRes.error.code;
+            retryAfterSeconds = intraRes.error.retryAfterSeconds ?? undefined;
+            if (weeklyBars.length > 0) cacheTier = 'stale_preserved';
+          }
+        }
+
+        const validation = validateMarketCandles(weeklyBars);
+        const annotated = annotateDevelopingCandles(validation.sanitized, '1W', now, session.state).slice(-safeCount);
+        if (rateLimitedCooldownSec && !staleWarning) {
+          staleWarning = `Manual refresh throttled — retry in ${rateLimitedCooldownSec}s.`;
+          errorCode = 'RATE_LIMITED_COOLDOWN';
+          retryAfterSeconds = rateLimitedCooldownSec;
+        }
+        return {
+          candles: annotated,
+          meta: buildMeta(annotated, {
+            cacheTier: annotated.length === 0 ? 'unavailable' : cacheTier,
+            historicalCached: histFromCache,
+            staleWarning,
+            errorCode,
+            retryAfterSeconds
+          })
+        };
+      }
+
+      // ---- INTRADAY (15M, 1H, 4H): split completed historical cache (6h/24h) + developing session cache (12s/6h) ----
+      const unitPath: 'minutes/15' | 'hours/1' = timeframe === '15M' ? 'minutes/15' : 'hours/1';
+      const histCacheKey = `upstox_v3_hist_${canonical}_${unitPath.replace('/', '_')}_${istDateISO}`;
+      let historicalBars = globalMarketCache.get<OHLCVCandle[]>(histCacheKey) || [];
+      let histFromCache = historicalBars.length > 0;
+      let staleWarning: string | undefined;
+      let errorCode: CandleResponseMeta['errorCode'] | undefined;
+      let retryAfterSeconds: number | undefined;
+
+      // Only download full historical range if missing (cold cache or new IST trading day), never on warm incremental ticks
+      const shouldFetchHistorical = !histFromCache && !(mode === 'incremental' && forceRefresh === false && histFromCache);
+      let intraRespPromise: ReturnType<UpstoxMarketProvider['fetchDevelopingIntradayBars']>;
+
+      if (shouldFetchHistorical) {
+        const { toDate, fromDate } = buildISTDateRange(timeframe, Math.max(safeCount, 80));
+        const histUrl = `https://api.upstox.com/v3/historical-candle/${encodeURIComponent(instrumentKey)}/${unitPath}/${toDate}/${fromDate}`;
+        intraRespPromise = this.fetchDevelopingIntradayBars(canonical, unitPath, istDateISO, isMarketOpen, forceRefresh);
+        const histResp = await this.fetchJsonWithHandling(histUrl);
+
+        if (histResp.ok) {
+          const rows: [string, number, number, number, number, number][] = histResp.json?.data?.candles || [];
+          const parsed = rows
+            .map(row => parseUpstoxCandleRow(row, true))
+            .filter((c): c is OHLCVCandle => c !== null)
+            .sort((a, b) => a.timeUnix - b.timeUnix);
+          const validatedHist = validateMarketCandles(parsed).sanitized;
+          if (validatedHist.length > 0) {
+            historicalBars = validatedHist;
+            const histTtl = isMarketOpen
+              ? CACHE_TTL_SECONDS.HISTORICAL_OPEN
+              : CACHE_TTL_SECONDS.HISTORICAL_CLOSED;
+            globalMarketCache.set(histCacheKey, historicalBars, histTtl);
+          }
+        } else {
+          staleWarning = histResp.error;
+          errorCode = histResp.code;
+          retryAfterSeconds = histResp.retryAfterSeconds ?? undefined;
+        }
+      } else {
+        intraRespPromise = this.fetchDevelopingIntradayBars(canonical, unitPath, istDateISO, isMarketOpen, forceRefresh);
+      }
+
+      const intraRes = await intraRespPromise;
+      if (intraRes.error) {
+        staleWarning = intraRes.error.message;
+        errorCode = intraRes.error.code;
+        retryAfterSeconds = intraRes.error.retryAfterSeconds ?? undefined;
+      }
+
+      // Merge completed historical bars with short-lived developing session intraday bars
+      const mergedBase = mergeCandlesPreserveCompleted(
+        historicalBars,
+        intraRes.candles,
+        timeframe === '4H' ? '1H' : timeframe,
+        {
+          nowMs: now,
+          sessionState: session.state,
+          preserveDevelopingOpen: true,
+          allowCompletedCorrection: true
+        }
+      );
+
+      if (mergedBase.length === 0) {
+        return {
+          candles: [],
+          meta: buildMeta([], {
+            cacheTier: 'unavailable',
+            historicalCached: histFromCache,
+            staleWarning: staleWarning || 'No valid intraday candles returned by Upstox v3.',
+            errorCode,
+            retryAfterSeconds
+          })
+        };
       }
 
       const finalBars = timeframe === '4H'
-        ? aggregateIntradayCandles(baseBars, 240)
-        : baseBars;
+        ? aggregateIntradayCandles(mergedBase, 240)
+        : mergedBase;
       const validation = validateMarketCandles(finalBars);
+      const annotated = annotateDevelopingCandles(validation.sanitized, timeframe, now, session.state).slice(-safeCount);
 
-      if (validation.sanitized.length > 0) {
-        const ttl = session.isOpen ? 300 : 3600;
-        globalMarketCache.set(cacheKey, validation.sanitized, ttl);
-        return validation.sanitized.slice(-safeCount);
+      let cacheTier: CandleResponseMeta['cacheTier'] = histFromCache
+        ? intraRes.fromCache
+          ? 'cached_developing'
+          : 'live_developing'
+        : 'full_fetch';
+      if (intraRes.error && annotated.length > 0) {
+        cacheTier = 'stale_preserved';
+      }
+      if (rateLimitedCooldownSec && !staleWarning) {
+        staleWarning = `Manual refresh throttled — retry in ${rateLimitedCooldownSec}s.`;
+        errorCode = 'RATE_LIMITED_COOLDOWN';
+        retryAfterSeconds = rateLimitedCooldownSec;
       }
 
-      return [];
+      return {
+        candles: annotated,
+        meta: buildMeta(annotated, {
+          cacheTier,
+          historicalCached: histFromCache,
+          staleWarning,
+          errorCode,
+          retryAfterSeconds
+        })
+      };
     } catch (err) {
       const msg = err instanceof Error ? redactSecret(err.message, this.accessToken) : String(err);
       console.warn(`Upstox v3 candle fetch failed for ${canonical} (${timeframe}):`, msg);
-      return [];
+      return {
+        candles: [],
+        meta: buildMeta([], {
+          cacheTier: 'unavailable',
+          historicalCached: false,
+          staleWarning: msg,
+          errorCode: 'UPSTREAM_ERROR'
+        })
+      };
     }
   }
 
@@ -1246,7 +1946,7 @@ export class UpstoxMarketProvider implements IMarketDataProvider {
         lastUpstreamTickMs = newestUpstreamMs;
       }
 
-      const ttl = session.isOpen ? 15 : 180;
+      const ttl = session.isOpen ? CACHE_TTL_SECONDS.INDICES_OPEN : CACHE_TTL_SECONDS.QUOTES_CLOSED;
       globalMarketCache.set(cacheKey, results, ttl);
       return results;
     } catch (err) {
@@ -1254,6 +1954,332 @@ export class UpstoxMarketProvider implements IMarketDataProvider {
       lastUpstreamError = msg;
       return TRACKED_INDEX_METADATA.map(meta => buildUnavailableIndex(meta, msg, serverCheckedAt));
     }
+  }
+
+  /**
+   * Combined low-latency market snapshot for 5s polling:
+   * - Batches all tracked equities (24) AND benchmark indices (3) into ONE Upstox v2 quote request.
+   * - Automatically falls back to a separate batched index call only if the combined call omits indices.
+   * - Caches raw response strictly for QUOTES_OPEN (3s) when open or QUOTES_CLOSED (180s) when closed.
+   * - Never fabricates missing prices or substitutes server clock for broker market timestamp.
+   */
+  async getSnapshot(
+    symbols: string[] = [],
+    options: GetQuotesOptions = {}
+  ): Promise<MarketSnapshotResult> {
+    if (!this.isConfigured) {
+      const demoProvider = new DemonstrationMarketProvider();
+      return demoProvider.getSnapshot(symbols);
+    }
+
+    const targetSymbols =
+      symbols && symbols.length > 0
+        ? symbols.map(s => s.toUpperCase().trim()).filter(Boolean)
+        : TRACKED_UNIVERSE_METADATA.map(s => s.symbol);
+
+    const nowMs = Date.now();
+    const baseSession = getMarketSessionInfo(nowMs);
+    const cachedHolidayMap = globalMarketCache.peek<Record<string, string>>(
+      `upstox_market_holidays_${baseSession.istDateISO.slice(0, 4)}`
+    );
+    const sessionInfo = cachedHolidayMap
+      ? getMarketSessionInfo(nowMs, { holidays: cachedHolidayMap })
+      : baseSession;
+    const cachedSessionStatus = globalMarketCache.peek<MarketSessionStatus>(
+      `upstox_market_status_NSE_${baseSession.istDateISO}`
+    );
+    const isMarketOpen = cachedSessionStatus ? cachedSessionStatus.isOpen : sessionInfo.isOpen;
+    const quoteTtl = isMarketOpen ? CACHE_TTL_SECONDS.QUOTES_OPEN : CACHE_TTL_SECONDS.QUOTES_CLOSED;
+
+    const combinedCacheKey = `upstox_snapshot_raw_${sessionInfo.istDateISO}_${targetSymbols.slice().sort().join('_')}`;
+    const serverCheckedAt = formatISTTimestamp(nowMs);
+    lastServerCheckMs = nowMs;
+
+    const cachedRaw = options.forceRefresh
+      ? null
+      : globalMarketCache.get<Record<string, any>>(combinedCacheKey);
+    let rawDataObj: Record<string, any> = cachedRaw ? { ...cachedRaw } : {};
+    let fromCache = Boolean(cachedRaw);
+    let batchedUpstoxCalls = 0;
+    let usedIndexFallback = false;
+    let snapshotError: string | null = null;
+
+    if (!cachedRaw) {
+      const equityKeys: string[] = [];
+      for (const sym of targetSymbols) {
+        const key = getUpstoxInstrumentKey(sym);
+        if (NSE_INSTRUMENT_MAP[sym] || /^NSE_(EQ\|INE[A-Z0-9]{9}|INDEX\|.+)$/.test(key)) {
+          equityKeys.push(encodeURIComponent(key));
+        }
+      }
+      const indexKeys = TRACKED_INDEX_METADATA.map(idx => encodeURIComponent(idx.instrumentKey));
+      const allEncodedKeys = Array.from(new Set([...equityKeys, ...indexKeys]));
+
+      batchedUpstoxCalls += 1;
+      const resp = await this.fetchJsonWithHandling(
+        `https://api.upstox.com/v2/market-quote/quotes?instrument_key=${allEncodedKeys.join(',')}`
+      );
+
+      if (!resp.ok) {
+        snapshotError = resp.error;
+        lastUpstreamError = resp.error;
+        rawDataObj = {};
+      } else {
+        rawDataObj = { ...(resp.json?.data || {}) };
+        lastUpstreamError = null;
+      }
+    }
+
+    const buildIndicesFromMap = (dataObj: Record<string, any>): {
+      items: MarketIndexSummary[];
+      missingAny: boolean;
+      newestMs: number | null;
+    } => {
+      let missingAny = false;
+      let newestMs: number | null = null;
+      const lookup = buildQuoteLookupIndex(dataObj);
+
+      const items: MarketIndexSummary[] = TRACKED_INDEX_METADATA.map(meta => {
+        const colonKey = meta.instrumentKey.replace('|', ':').toUpperCase();
+        const pipeKey = meta.instrumentKey.toUpperCase();
+        const item =
+          lookup.get(colonKey) ||
+          lookup.get(pipeKey) ||
+          Object.entries(dataObj).find(([k]) => k.toLowerCase() === meta.instrumentKey.replace('|', ':').toLowerCase())?.[1];
+
+        if (!item || typeof item.last_price !== 'number' || !Number.isFinite(item.last_price) || item.last_price <= 0) {
+          missingAny = true;
+          return buildUnavailableIndex(meta, snapshotError || `${meta.name} quote unavailable from Upstox API.`, serverCheckedAt);
+        }
+
+        const lastPrice = Number(item.last_price);
+        const netChange = typeof item.net_change === 'number' && Number.isFinite(item.net_change) ? item.net_change : null;
+        const ohlcClose = typeof item.ohlc?.close === 'number' && item.ohlc.close > 0 ? item.ohlc.close : null;
+        const prevClose = ohlcClose ?? (netChange !== null ? Number((lastPrice - netChange).toFixed(2)) : 0);
+        const change = netChange !== null
+          ? Number(netChange.toFixed(2))
+          : prevClose > 0
+          ? Number((lastPrice - prevClose).toFixed(2))
+          : 0;
+        const changePercent = prevClose > 0 ? Number(((change / prevClose) * 100).toFixed(2)) : 0;
+
+        const upstreamMs =
+          parseUpstreamTimestampMs(item.last_trade_time) ??
+          parseUpstreamTimestampMs(item.timestamp);
+
+        if (upstreamMs !== null && (newestMs === null || upstreamMs > newestMs)) {
+          newestMs = upstreamMs;
+        }
+
+        const staleness = checkFeedStaleness(upstreamMs);
+        let feedStatus: MarketIndexSummary['feedStatus'] = 'LIVE';
+        if (!isMarketOpen) feedStatus = 'MARKET_CLOSED';
+        else if (staleness.isStale) feedStatus = 'STALE';
+
+        return {
+          name: meta.name,
+          symbol: meta.symbol,
+          lastPrice: Number(lastPrice.toFixed(2)),
+          change,
+          changePercent,
+          dayHigh: typeof item.ohlc?.high === 'number' && item.ohlc.high > 0 ? Number(item.ohlc.high) : 0,
+          dayLow: typeof item.ohlc?.low === 'number' && item.ohlc.low > 0 ? Number(item.ohlc.low) : 0,
+          advancingCount: 0,
+          decliningCount: 0,
+          unchangedCount: 0,
+          isDemoData: false,
+          dataAvailable: true,
+          feedStatus,
+          lastUpdated: upstreamMs ? formatISTTimestamp(upstreamMs) : 'Timestamp unavailable',
+          marketTimestamp: upstreamMs ? new Date(upstreamMs).toISOString() : undefined,
+          serverCheckedAt,
+          dataSource: 'Upstox Developer API v2 (NSE)'
+        };
+      });
+
+      return { items, missingAny, newestMs };
+    };
+
+    let indicesResult = buildIndicesFromMap(rawDataObj);
+
+    // Fallback: if the combined call succeeded without error (not auth-expired/rate-limited) but omitted any index,
+    // fetch benchmark indices in one separate batched request and merge them into the cached snapshot.
+    if (!fromCache && !snapshotError && indicesResult.missingAny) {
+      const encodedIdxKeys = TRACKED_INDEX_METADATA.map(idx => encodeURIComponent(idx.instrumentKey)).join(',');
+      batchedUpstoxCalls += 1;
+      usedIndexFallback = true;
+      const idxResp = await this.fetchJsonWithHandling(
+        `https://api.upstox.com/v2/market-quote/quotes?instrument_key=${encodedIdxKeys}`
+      );
+      if (idxResp.ok && idxResp.json?.data && typeof idxResp.json.data === 'object') {
+        rawDataObj = { ...rawDataObj, ...idxResp.json.data };
+        indicesResult = buildIndicesFromMap(rawDataObj);
+      }
+    }
+
+    if (!fromCache && !snapshotError) {
+      globalMarketCache.set(combinedCacheKey, rawDataObj, quoteTtl);
+      globalMarketCache.set(
+        `upstox_quotes_raw_${sessionInfo.istDateISO}_${targetSymbols.slice().sort().join('_')}`,
+        rawDataObj,
+        quoteTtl
+      );
+      if (!indicesResult.missingAny) {
+        globalMarketCache.set('upstox_indices_snapshot', indicesResult.items, quoteTtl);
+      }
+    }
+
+    // Optional bounded candle hydration batch (default max 8 symbols/request)
+    if (options.hydrateCandles && !snapshotError) {
+      const offset = Math.max(0, options.batchOffset ?? 0);
+      const limit = Math.max(1, Math.min(12, options.batchLimit ?? 8));
+      const slice = targetSymbols.slice(offset, offset + limit);
+      const uncachedSlice = slice.filter(sym => {
+        const canonical = resolveCanonicalSymbol(sym);
+        return !globalMarketCache.peek(getDailyCandleCacheKey(canonical, sessionInfo.istDateISO));
+      });
+      if (uncachedSlice.length > 0) {
+        batchedUpstoxCalls += uncachedSlice.length;
+        await mapWithConcurrency(uncachedSlice, 4, async sym => {
+          await this.fetchDailyCandlesForSymbol(sym, 80);
+        });
+      }
+    }
+
+    const quoteIndex = buildQuoteLookupIndex(rawDataObj);
+    let newestUpstreamMs: number | null = indicesResult.newestMs;
+    const quotes: StockQuote[] = [];
+
+    for (const rawSymbol of targetSymbols) {
+      const symbol = resolveCanonicalSymbol(rawSymbol);
+      const meta = TRACKED_UNIVERSE_BY_SYMBOL[symbol];
+      const item = lookupQuoteItem(quoteIndex, rawSymbol);
+
+      if (!item || typeof item.last_price !== 'number' || !Number.isFinite(item.last_price) || item.last_price <= 0) {
+        quotes.push(
+          buildUnavailableQuote(symbol, snapshotError || 'Quote missing or invalid in Upstox API response.', serverCheckedAt)
+        );
+        continue;
+      }
+
+      const lastPrice = Number(item.last_price);
+      const netChange = typeof item.net_change === 'number' && Number.isFinite(item.net_change) ? item.net_change : null;
+      const ohlcClose = typeof item.ohlc?.close === 'number' && item.ohlc.close > 0 ? item.ohlc.close : null;
+      const prevClose = ohlcClose ?? (netChange !== null ? Number((lastPrice - netChange).toFixed(2)) : 0);
+      const change = netChange !== null
+        ? Number(netChange.toFixed(2))
+        : prevClose > 0
+        ? Number((lastPrice - prevClose).toFixed(2))
+        : 0;
+      const changePercent = prevClose > 0 ? Number(((change / prevClose) * 100).toFixed(2)) : 0;
+
+      const open = typeof item.ohlc?.open === 'number' && item.ohlc.open > 0 ? Number(item.ohlc.open) : 0;
+      const dayHigh = typeof item.ohlc?.high === 'number' && item.ohlc.high > 0 ? Number(item.ohlc.high) : 0;
+      const dayLow = typeof item.ohlc?.low === 'number' && item.ohlc.low > 0 ? Number(item.ohlc.low) : 0;
+      const volume = typeof item.volume === 'number' && Number.isFinite(item.volume) && item.volume >= 0 ? Math.round(item.volume) : 0;
+
+      const upstreamMs =
+        parseUpstreamTimestampMs(item.last_trade_time) ??
+        parseUpstreamTimestampMs(item.timestamp);
+
+      if (upstreamMs !== null && (newestUpstreamMs === null || upstreamMs > newestUpstreamMs)) {
+        newestUpstreamMs = upstreamMs;
+      }
+
+      const staleness = checkFeedStaleness(upstreamMs);
+      let feedStatus: StockQuote['feedStatus'] = 'LIVE';
+      if (!isMarketOpen) feedStatus = 'MARKET_CLOSED';
+      else if (staleness.isStale) feedStatus = 'STALE';
+
+      const cachedCandles =
+        globalMarketCache.peek<OHLCVCandle[]>(getDailyCandleCacheKey(symbol, sessionInfo.istDateISO)) ||
+        globalMarketCache.peek<OHLCVCandle[]>(`upstox_v3_daily_candles_${symbol}`) ||
+        [];
+      const analytics = deriveStockAnalyticsFromCandles({
+        symbol,
+        currentVolume: volume,
+        changePercent,
+        candles: cachedCandles
+      });
+
+      quotes.push({
+        symbol,
+        companyName: meta?.companyName || symbol,
+        sector: meta?.sector || 'Unclassified',
+        marketCapCr: 0,
+        lastPrice: Number(lastPrice.toFixed(2)),
+        previousClose: Number(prevClose.toFixed(2)),
+        open: Number(open.toFixed(2)),
+        dayHigh: Number(dayHigh.toFixed(2)),
+        dayLow: Number(dayLow.toFixed(2)),
+        change,
+        changePercent,
+        volume,
+        avgVolume20D: analytics.avgVolume20D,
+        relativeVolume: analytics.relativeVolume,
+        volatilityPercent: analytics.volatilityPercent,
+        trend: analytics.trend,
+        bias: analytics.bias,
+        score: analytics.score,
+        activeOrderBlocks: analytics.activeOrderBlocks,
+        liquidityLevels: analytics.liquidityLevels,
+        candles1D: cachedCandles,
+        isDemoData: false,
+        dataAvailable: true,
+        analyticsAvailable: analytics.analyticsAvailable,
+        candlesAvailable: analytics.candlesAvailable,
+        candleCount: analytics.candleCount,
+        analyticsNotice: analytics.analyticsNotice,
+        feedStatus,
+        lastUpdated: upstreamMs ? formatISTTimestamp(upstreamMs) : 'Timestamp unavailable',
+        marketTimestamp: upstreamMs ? new Date(upstreamMs).toISOString() : undefined,
+        serverCheckedAt,
+        dataSource: 'Upstox Developer API v2 (NSE)'
+      });
+    }
+
+    if (newestUpstreamMs !== null) {
+      lastUpstreamTickMs = newestUpstreamMs;
+    }
+
+    const sessionSummary: MarketSnapshotResult['session'] = cachedSessionStatus
+      ? {
+          state: cachedSessionStatus.state,
+          sessionState: cachedSessionStatus.sessionState,
+          isOpen: cachedSessionStatus.isOpen,
+          isWeekend: cachedSessionStatus.isWeekend,
+          isHoliday: cachedSessionStatus.isHoliday,
+          holidayName: cachedSessionStatus.holidayName,
+          istDateISO: cachedSessionStatus.istDateISO,
+          istTimeDisplay: cachedSessionStatus.istTimeDisplay,
+          istFullDisplay: cachedSessionStatus.istFullDisplay,
+          source: cachedSessionStatus.source,
+          checkedAtIST: cachedSessionStatus.checkedAtIST
+        }
+      : {
+          state: normalizeSessionLifecycleState(sessionInfo.sessionState),
+          sessionState: sessionInfo.sessionState,
+          isOpen: sessionInfo.isOpen,
+          isWeekend: sessionInfo.isWeekend,
+          isHoliday: Boolean(sessionInfo.isHoliday),
+          holidayName: sessionInfo.holidayName,
+          istDateISO: sessionInfo.istDateISO,
+          istTimeDisplay: sessionInfo.istTimeDisplay,
+          istFullDisplay: sessionInfo.istFullDisplay,
+          source: 'time_fallback',
+          checkedAtIST: serverCheckedAt
+        };
+
+    return {
+      quotes,
+      indices: indicesResult.items,
+      status: this.getStatus(),
+      session: sessionSummary,
+      batchedUpstoxCalls,
+      usedIndexFallback,
+      fromCache,
+      serverCheckedAt
+    };
   }
 
   /**
@@ -1558,6 +2584,9 @@ export class UpstoxSessionManager {
     UpstoxSessionManager.verifiedSymbol = verifiedSymbol;
     UpstoxSessionManager.samplePrice = samplePrice ?? null;
     lastUpstreamError = null;
+    upstoxAuthExpired = false;
+    upstoxAuthExpiredTokenFingerprint = null;
+    upstoxRateLimitUntilMs = null;
     globalMarketCache.clear();
   }
 
@@ -1570,6 +2599,9 @@ export class UpstoxSessionManager {
     lastUpstreamTickMs = null;
     lastServerCheckMs = null;
     lastUpstreamError = null;
+    upstoxAuthExpired = false;
+    upstoxAuthExpiredTokenFingerprint = null;
+    upstoxRateLimitUntilMs = null;
     globalMarketCache.clear();
   }
 

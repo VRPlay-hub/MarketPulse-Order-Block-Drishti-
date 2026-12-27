@@ -14,6 +14,7 @@ import type {
   DataSourceType
 } from '../../types/market.js';
 import { DataSourceStatus } from '../common/DataSourceStatus.js';
+import { PriceFlash } from '../common/PriceFlash.tsx';
 import {
   calculateMarketBreadthAndSentiment,
   formatPriceINR,
@@ -219,13 +220,15 @@ export function OverviewDashboard({
                 </span>
               </div>
               <div className="mt-2 flex items-baseline justify-between gap-2">
-                <span className={`text-2xl font-bold font-mono tabular-nums ${isAvailable ? 'text-white' : 'text-slate-500'}`}>
-                  {isAvailable
-                    ? isVix
-                      ? idx.lastPrice.toFixed(2)
-                      : `Rs. ${idx.lastPrice.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
-                    : 'N/A'}
-                </span>
+                <PriceFlash value={isAvailable ? idx.lastPrice : null}>
+                  <span className={`text-2xl font-bold font-mono tabular-nums ${isAvailable ? 'text-white' : 'text-slate-500'}`}>
+                    {isAvailable
+                      ? isVix
+                        ? idx.lastPrice.toFixed(2)
+                        : `Rs. ${idx.lastPrice.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
+                      : 'N/A'}
+                  </span>
+                </PriceFlash>
                 {isAvailable ? (
                   <span className={`text-sm font-semibold font-mono tabular-nums ${getPriceChangeColorClass(idx.change)}`}>
                     {formatSignedNumber(idx.change)} ({formatSignedPercent(idx.changePercent)})

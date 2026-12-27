@@ -17,6 +17,7 @@ import {
   getPriceChangeColorClass,
   getScoreColorClass
 } from '../../utils/marketFormat.js';
+import { PriceFlash } from '../common/PriceFlash.tsx';
 
 interface MarketScannerProps {
   stocks: StockQuote[];
@@ -442,7 +443,11 @@ export function MarketScanner({
                         {stock.sector}
                       </td>
                       <td className="py-2 px-3 text-right text-white font-medium tabular-nums">
-                        {hasQuote ? formatPriceINR(stock.lastPrice) : 'N/A'}
+                        {hasQuote ? (
+                          <PriceFlash value={stock.lastPrice}>
+                            {formatPriceINR(stock.lastPrice)}
+                          </PriceFlash>
+                        ) : 'N/A'}
                       </td>
                       <td className={`py-2 px-3 text-right font-semibold tabular-nums ${hasQuote ? getPriceChangeColorClass(stock.change) : 'text-slate-500'}`}>
                         {hasQuote ? formatSignedPercent(stock.changePercent) : 'N/A'}

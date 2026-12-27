@@ -38,6 +38,15 @@ import {
   resolveCollectionFeedState,
   type MarketFeedState
 } from './utils/marketFormat.js';
+import {
+  loadSavedRefreshInterval,
+  normalizeSessionLifecycleState,
+  resolveRefreshSchedule,
+  resolveSessionTransition,
+  saveRefreshInterval,
+  type SessionLifecycleState
+} from './utils/marketSync.ts';
+import { createTabCoordinator } from './utils/tabCoordinator.ts';
 import { resolveCanonicalSymbol } from './data/trackedUniverse.ts';
 import {
   initializeAuth,
@@ -59,12 +68,14 @@ import {
 import { testConnection } from './services/firebase.ts';
 import {
   fetchMarketQuotes,
-  fetchMarketIndices,
-  fetchProviderStatus,
+  fetchMarketSnapshot,
+  fetchMarketSession,
   verifyOwnerAccess,
   setOnAuthFailureHandler,
   ApiAuthError,
-  type ProviderClientStatus
+  type MarketSnapshotClient,
+  type ProviderClientStatus,
+  type MarketSessionStatusClient
 } from './services/marketDataClient.ts';
 
 export default function App() {
@@ -77,13 +88,30 @@ export default function App() {
   const [lastTickTime, setLastTickTime] = useState<string | undefined>(undefined);
   const [providerStatus, setProviderStatus] = useState<ProviderClientStatus | null>(null);
   const [feedState, setFeedState] = useState<MarketFeedState>('DEMO_MODE');
-  const [refreshIntervalSec, setRefreshIntervalSec] = useState<number>(30);
+  const [refreshIntervalSec, setRefreshIntervalSec] = useState<number>(() => loadSavedRefreshInterval());
+  const refreshSchedule = useMemo(() => resolveRefreshSchedule(refreshIntervalSec), [refreshIntervalSec]);
   const [isRefreshing, setIsRefreshing] = useState<boolean>(false);
   const [isPageVisible, setIsPageVisible] = useState<boolean>(
     typeof document !== 'undefined' ? !document.hidden : true
   );
+  const [sessionStatus, setSessionStatus] = useState<MarketSessionStatusClient | null>(null);
+  const [clockSessionState, setClockSessionState] = useState<SessionLifecycleState>(() =>
+    normalizeSessionLifecycleState(getMarketSessionInfo().sessionState)
+  );
+  const [isUpstoxAuthExpired, setIsUpstoxAuthExpired] = useState<boolean>(false);
   const isHydratingRef = useRef<boolean>(false);
+  const snapshotInFlightRef = useRef<boolean>(false);
+  const snapshotAbortRef = useRef<AbortController | null>(null);
+  const analyticsLastRecalcMsRef = useRef<number>(0);
+  const tabCoordinatorRef = useRef<ReturnType<typeof createTabCoordinator<MarketSnapshotClient>> | null>(null);
   const dataEpochRef = useRef<number>(0);
+  const prevEffectiveSessionRef = useRef<SessionLifecycleState>(clockSessionState);
+  const prevVisibleAppRef = useRef<boolean>(isPageVisible);
+
+  const handleChangeRefreshInterval = useCallback((nextSec: number) => {
+    const saved = saveRefreshInterval(nextSec);
+    setRefreshIntervalSec(saved);
+  }, []);
   const [candleLoadState, setCandleLoadState] = useState<{
     isHydrating: boolean;
     total: number;
@@ -115,6 +143,9 @@ export default function App() {
   const clearPrivateState = useCallback(() => {
     dataEpochRef.current += 1;
     isHydratingRef.current = false;
+    snapshotAbortRef.current?.abort();
+    snapshotInFlightRef.current = false;
+    analyticsLastRecalcMsRef.current = 0;
     setStocks([]);
     setIndices([]);
     setWatchlists([]);
@@ -125,6 +156,8 @@ export default function App() {
     setFeedState('DEMO_MODE');
     setDataSource('DEMO_SYNTHETIC');
     setCandleLoadState({ isHydrating: false, total: 0, loaded: 0, failed: 0, failedSymbols: [] });
+    setSessionStatus(null);
+    setIsUpstoxAuthExpired(false);
     setIsCloudConnected(false);
     setIsAuthModalOpen(false);
     setIsImporterOpen(false);
@@ -252,90 +285,183 @@ export default function App() {
     }
   }, []);
 
-  // Fetch protected market data from backend after authorization succeeds
-  const loadProtectedMarketData = useCallback(async (forceRefresh = false) => {
-    const epochAtStart = ++dataEpochRef.current;
-    isHydratingRef.current = false;
-    setIsRefreshing(true);
-    try {
-      const [status, latestIndices, latestQuotes] = await Promise.all([
-        fetchProviderStatus(),
-        fetchMarketIndices(),
-        fetchMarketQuotes(undefined, { forceRefresh })
-      ]);
+  // Applies a combined market snapshot (either fetched directly or received from leader tab via BroadcastChannel)
+  const applyMarketSnapshot = useCallback((
+    snapshot: MarketSnapshotClient,
+    options: { allowHydration?: boolean; isPeriodicTick?: boolean } = {}
+  ) => {
+    const status = snapshot.status;
+    const latestIndices = snapshot.indices || [];
+    const latestQuotes = snapshot.quotes || [];
 
-      if (epochAtStart !== dataEpochRef.current) return;
+    setProviderStatus(status);
+    setIsUpstoxAuthExpired(Boolean(status?.authExpired));
+    if (snapshot.session) {
+      setSessionStatus(prev => ({
+        state: snapshot.session.state,
+        sessionState: snapshot.session.sessionState,
+        isOpen: snapshot.session.isOpen,
+        isWeekend: snapshot.session.isWeekend,
+        isHoliday: snapshot.session.isHoliday,
+        holidayName: snapshot.session.holidayName,
+        istDateISO: snapshot.session.istDateISO,
+        istTimeDisplay: snapshot.session.istTimeDisplay,
+        istFullDisplay: snapshot.session.istFullDisplay,
+        source: snapshot.session.source,
+        checkedAtIST: snapshot.session.checkedAtIST,
+        nextPollHintMs: prev?.nextPollHintMs ?? 120000
+      }));
+    }
+    if (status?.lastTickTime) {
+      setLastTickTime(status.lastTickTime);
+    }
 
-      setProviderStatus(status);
-      if (status?.lastTickTime) {
-        setLastTickTime(status.lastTickTime);
+    const isUpstoxProvider = status?.providerId === 'upstox' && status?.isConfigured;
+    const nextDataSource: DataSourceType = isUpstoxProvider ? 'LIVE_UPSTOX' : 'DEMO_SYNTHETIC';
+    setDataSource(nextDataSource);
+
+    if (latestIndices.length > 0) {
+      setIndices(latestIndices);
+    }
+
+    if (latestQuotes.length > 0) {
+      // Multi-rate optimisation: recalculate candle-derived analytical scores every ~analyticsSec (30s in 5s mode)
+      // while updating LTP, % change, day range, and volume on every 5s tick.
+      const nowMs = Date.now();
+      const analyticsIntervalMs = Math.max(30000, refreshSchedule.analyticsSec * 1000 || 30000);
+      const shouldRecalcAnalytics =
+        !options.isPeriodicTick ||
+        analyticsLastRecalcMsRef.current === 0 ||
+        nowMs - analyticsLastRecalcMsRef.current >= analyticsIntervalMs;
+
+      if (shouldRecalcAnalytics) {
+        analyticsLastRecalcMsRef.current = nowMs;
       }
 
-      const isUpstoxProvider = status?.providerId === 'upstox' && status?.isConfigured;
-      const nextDataSource: DataSourceType = isUpstoxProvider ? 'LIVE_UPSTOX' : 'DEMO_SYNTHETIC';
-      setDataSource(nextDataSource);
-
-      if (latestIndices && latestIndices.length > 0) {
-        setIndices(latestIndices);
-      }
-
-      if (latestQuotes && latestQuotes.length > 0) {
-        // Compute merged snapshot using functional update so previously hydrated genuine candles survive quote refreshes
-        let mergedSnapshot: StockQuote[] = latestQuotes;
-        setStocks(prev => {
+      let mergedSnapshot: StockQuote[] = latestQuotes;
+      setStocks(prev => {
+        if (shouldRecalcAnalytics || prev.length === 0) {
           mergedSnapshot = mergeStockQuotesPreservingCandles(
             prev,
             latestQuotes,
             deriveStockAnalyticsFromCandles
           );
           return mergedSnapshot;
-        });
-
-        if (isUpstoxProvider) {
-          const allUnavailable = latestQuotes.every(q => q.dataAvailable === false);
-          if (allUnavailable) {
-            setFeedState('DATA_UNAVAILABLE');
-          } else {
-            const resolved = resolveCollectionFeedState({
-              dataSource: nextDataSource,
-              stocks: mergedSnapshot,
-              indices: latestIndices || [],
-              feedState: status?.feedState,
-              isPollingActive: refreshIntervalSec > 0 && getMarketSessionInfo().isOpen
-            });
-            setFeedState(resolved);
-
-            const missingCandles = mergedSnapshot.filter(q => q.dataAvailable !== false && !q.candlesAvailable);
-            setCandleLoadState(prev => ({
-              ...prev,
-              total: mergedSnapshot.length,
-              loaded: mergedSnapshot.length - missingCandles.length
-            }));
-            // Trigger bounded real candle hydration strictly for securities still missing candles
-            if (missingCandles.length > 0) {
-              void hydrateAllCandlesBounded(mergedSnapshot, missingCandles.map(q => q.symbol));
-            }
-          }
-        } else {
-          setFeedState('DEMO_MODE');
-          setCandleLoadState({ isHydrating: false, total: latestQuotes.length, loaded: latestQuotes.length, failed: 0, failedSymbols: [] });
         }
-      } else if (isUpstoxProvider) {
-        setFeedState('DATA_UNAVAILABLE');
+        // Lightweight price-only merge between 30s analytical recalc windows (preserves existing scores/OBs/candles)
+        const prevMap = new Map(prev.map(s => [s.symbol, s]));
+        mergedSnapshot = latestQuotes.map(q => {
+          const existing = prevMap.get(q.symbol);
+          if (!existing || !existing.candlesAvailable || q.dataAvailable === false) {
+            return existing && q.dataAvailable === false ? existing : q;
+          }
+          return {
+            ...existing,
+            lastPrice: q.lastPrice,
+            previousClose: q.previousClose,
+            open: q.open,
+            dayHigh: q.dayHigh,
+            dayLow: q.dayLow,
+            change: q.change,
+            changePercent: q.changePercent,
+            volume: q.volume,
+            feedStatus: q.feedStatus,
+            lastUpdated: q.lastUpdated,
+            marketTimestamp: q.marketTimestamp,
+            serverCheckedAt: q.serverCheckedAt
+          };
+        });
+        return mergedSnapshot;
+      });
+
+      if (isUpstoxProvider) {
+        const allUnavailable = latestQuotes.every(q => q.dataAvailable === false);
+        if (allUnavailable) {
+          setFeedState('DATA_UNAVAILABLE');
+        } else {
+          const resolved = resolveCollectionFeedState({
+            dataSource: nextDataSource,
+            stocks: mergedSnapshot,
+            indices: latestIndices,
+            feedState: status?.feedState,
+            isPollingActive:
+              refreshIntervalSec > 0 &&
+              Boolean(snapshot.session ? snapshot.session.isOpen : getMarketSessionInfo().isOpen)
+          });
+          setFeedState(resolved);
+
+          const missingCandles = mergedSnapshot.filter(q => q.dataAvailable !== false && !q.candlesAvailable);
+          setCandleLoadState(prev => ({
+            ...prev,
+            total: mergedSnapshot.length,
+            loaded: mergedSnapshot.length - missingCandles.length
+          }));
+          if (options.allowHydration && missingCandles.length > 0) {
+            void hydrateAllCandlesBounded(mergedSnapshot, missingCandles.map(q => q.symbol));
+          }
+        }
       } else {
         setFeedState('DEMO_MODE');
+        setCandleLoadState({ isHydrating: false, total: latestQuotes.length, loaded: latestQuotes.length, failed: 0, failedSymbols: [] });
       }
+    } else if (isUpstoxProvider) {
+      setFeedState('DATA_UNAVAILABLE');
+    } else {
+      setFeedState('DEMO_MODE');
+    }
+  }, [hydrateAllCandlesBounded, refreshIntervalSec, refreshSchedule.analyticsSec]);
+
+  // Fetch protected market snapshot (1 Worker invocation, 1 batched Upstox call for 24 equities + 3 indices)
+  const loadProtectedMarketData = useCallback(async (
+    forceRefresh = false,
+    options: { isPeriodicTick?: boolean } = {}
+  ) => {
+    // Prevent overlapping polling requests
+    if (options.isPeriodicTick && snapshotInFlightRef.current) {
+      return;
+    }
+
+    if (forceRefresh && snapshotAbortRef.current) {
+      snapshotAbortRef.current.abort();
+    }
+
+    const controller = new AbortController();
+    snapshotAbortRef.current = controller;
+    snapshotInFlightRef.current = true;
+
+    const epochAtStart = options.isPeriodicTick ? dataEpochRef.current : ++dataEpochRef.current;
+    if (!options.isPeriodicTick) {
+      isHydratingRef.current = false;
+      setIsRefreshing(true);
+    }
+
+    try {
+      const snapshot = await fetchMarketSnapshot(undefined, {
+        forceRefresh,
+        signal: options.isPeriodicTick ? controller.signal : undefined
+      });
+
+      if (controller.signal.aborted || epochAtStart !== dataEpochRef.current) return;
+
+      applyMarketSnapshot(snapshot, {
+        allowHydration: !options.isPeriodicTick || forceRefresh,
+        isPeriodicTick: Boolean(options.isPeriodicTick)
+      });
+
+      // Broadcast snapshot to any open follower tabs so they avoid duplicate upstream requests
+      tabCoordinatorRef.current?.broadcastSnapshot(snapshot);
     } catch (err) {
-      if (err instanceof ApiAuthError) {
-        return; // Global auth failure handler locks the screen
+      if (controller.signal.aborted || err instanceof ApiAuthError) {
+        return; // Global auth failure handler locks the screen or abort was intentional
       }
-      console.error('Failed to load market data:', err);
+      console.error('Failed to load market snapshot:', err);
     } finally {
-      if (epochAtStart === dataEpochRef.current) {
+      snapshotInFlightRef.current = false;
+      if (!options.isPeriodicTick && epochAtStart === dataEpochRef.current) {
         setIsRefreshing(false);
       }
     }
-  }, [hydrateAllCandlesBounded, refreshIntervalSec]);
+  }, [applyMarketSnapshot]);
 
   // Verify signed-in Google user against backend /api/market/auth/verify
   const runServerAuthorization = useCallback(async (user: AppUser) => {
@@ -447,23 +573,107 @@ export default function App() {
     return () => document.removeEventListener('visibilitychange', onVisibilityChange);
   }, []);
 
-  // Periodic quote refresh strictly during NSE market hours when tab is visible and Upstox is configured
+  // Multi-tab polling coordinator: elects one visible leader tab to avoid duplicate upstream polling
+  useEffect(() => {
+    const coordinator = createTabCoordinator<MarketSnapshotClient>();
+    tabCoordinatorRef.current = coordinator;
+    const unsubscribe = coordinator.subscribeSnapshots((snapshot) => {
+      if (authGateStatus === 'authorized') {
+        applyMarketSnapshot(snapshot, { allowHydration: false, isPeriodicTick: true });
+      }
+    });
+    return () => {
+      unsubscribe();
+      coordinator.release();
+      tabCoordinatorRef.current = null;
+    };
+  }, [authGateStatus, applyMarketSnapshot]);
+
+  // Effective session lifecycle combining official Upstox status/holidays with local IST clock transitions
+  const effectiveSessionState: SessionLifecycleState = sessionStatus?.state || clockSessionState;
+  const isMarketOpen = effectiveSessionState === 'MARKET_OPEN';
+
+  // Lightweight 15s session clock check so opening the app before 09:15 IST auto-starts polling
+  // and crossing 15:30 IST performs one final revalidation and stops polling without reload.
+  useEffect(() => {
+    const checkSession = () => {
+      const nextLocal = normalizeSessionLifecycleState(getMarketSessionInfo().sessionState);
+      setClockSessionState(prev => (prev === nextLocal ? prev : nextLocal));
+    };
+    checkSession();
+    const clockTimer = window.setInterval(checkSession, 15000);
+    return () => window.clearInterval(clockTimer);
+  }, []);
+
+  // Refresh official /api/market/session during pre-open or near close (server-cached 60-300s)
+  useEffect(() => {
+    if (authGateStatus !== 'authorized' || dataSource !== 'LIVE_UPSTOX' || !isPageVisible || isUpstoxAuthExpired) return;
+    const pollMs = effectiveSessionState === 'PRE_OPEN' ? 60000 : isMarketOpen ? 120000 : 300000;
+    const timer = window.setInterval(() => {
+      if (document.hidden) return;
+      fetchMarketSession()
+        .then(s => setSessionStatus(s))
+        .catch(() => {
+          // Keep IST fallback state silently on transient status check error
+        });
+    }, pollMs);
+    return () => window.clearInterval(timer);
+  }, [authGateStatus, dataSource, isPageVisible, isUpstoxAuthExpired, effectiveSessionState, isMarketOpen]);
+
+  // React to open/close transitions cleanly
+  useEffect(() => {
+    const transition = resolveSessionTransition(prevEffectiveSessionRef.current, effectiveSessionState);
+    prevEffectiveSessionRef.current = effectiveSessionState;
+
+    if (authGateStatus !== 'authorized' || dataSource !== 'LIVE_UPSTOX' || isUpstoxAuthExpired) return;
+
+    if (transition === 'BECAME_OPEN') {
+      void loadProtectedMarketData(true);
+    } else if (transition === 'BECAME_CLOSED') {
+      void loadProtectedMarketData(true);
+    }
+  }, [effectiveSessionState, authGateStatus, dataSource, isUpstoxAuthExpired, loadProtectedMarketData]);
+
+  // Immediate refresh when returning from hidden tab to visible during active market hours
+  useEffect(() => {
+    const wasVisible = prevVisibleAppRef.current;
+    prevVisibleAppRef.current = isPageVisible;
+
+    if (
+      !wasVisible &&
+      isPageVisible &&
+      authGateStatus === 'authorized' &&
+      dataSource === 'LIVE_UPSTOX' &&
+      isMarketOpen &&
+      refreshIntervalSec > 0 &&
+      !isUpstoxAuthExpired
+    ) {
+      void loadProtectedMarketData(false);
+    }
+  }, [isPageVisible, authGateStatus, dataSource, isMarketOpen, refreshIntervalSec, isUpstoxAuthExpired, loadProtectedMarketData]);
+
+  // Periodic quote refresh strictly during NSE market hours when tab is visible, Upstox is configured & credentials valid
   const isPollingEligible =
     authGateStatus === 'authorized' &&
     dataSource === 'LIVE_UPSTOX' &&
     refreshIntervalSec > 0 &&
     isPageVisible &&
-    getMarketSessionInfo().isOpen;
+    isMarketOpen &&
+    !isUpstoxAuthExpired;
 
   useEffect(() => {
     if (!isPollingEligible) return;
     const timer = window.setInterval(() => {
-      if (!document.hidden && getMarketSessionInfo().isOpen) {
-        void loadProtectedMarketData(false);
+      if (document.hidden || isUpstoxAuthExpired) return;
+      // Only the elected visible leader tab polls /api/market/snapshot; follower tabs receive via BroadcastChannel
+      const coordinator = tabCoordinatorRef.current;
+      if (coordinator && !coordinator.tryAcquireLeadership()) {
+        return;
       }
+      void loadProtectedMarketData(false, { isPeriodicTick: true });
     }, refreshIntervalSec * 1000);
     return () => window.clearInterval(timer);
-  }, [isPollingEligible, refreshIntervalSec, loadProtectedMarketData]);
+  }, [isPollingEligible, refreshIntervalSec, isUpstoxAuthExpired, loadProtectedMarketData]);
 
   // Dynamic sectors derived strictly from active stocks list (never hardcoded MOCK_SECTORS in production)
   const derivedSectors = useMemo(() => deriveSectorsFromStocks(stocks), [stocks]);
@@ -769,6 +979,17 @@ export default function App() {
                 onSelectSymbol={(sym) => setActiveSymbol(sym)}
                 preferences={chartPreferences}
                 onSavePreferences={handleSavePreferences}
+                refreshIntervalSec={refreshIntervalSec}
+                candleRefreshIntervalSec={refreshSchedule.candleSec}
+                marketSessionState={effectiveSessionState}
+                isHoliday={Boolean(sessionStatus?.isHoliday || providerStatus?.isHoliday)}
+                holidayName={sessionStatus?.holidayName || providerStatus?.holidayName}
+                isPageVisible={isPageVisible}
+                isUpstoxAuthExpired={isUpstoxAuthExpired}
+                onUpstoxAuthExpired={() => {
+                  setIsUpstoxAuthExpired(true);
+                  setFeedState('DATA_UNAVAILABLE');
+                }}
               />
             )}
 
@@ -807,7 +1028,7 @@ export default function App() {
               <SettingsDataSources
                 dataSource={dataSource}
                 refreshIntervalSec={refreshIntervalSec}
-                onChangeRefreshInterval={setRefreshIntervalSec}
+                onChangeRefreshInterval={handleChangeRefreshInterval}
                 isPollingActive={isPollingEligible}
                 lastMarketTimestamp={effectiveLastMarketTimestamp}
                 candleLoadState={candleLoadState}

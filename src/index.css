@@ -31,3 +31,44 @@
 ::-webkit-scrollbar-thumb:hover {
   background: rgba(148, 163, 184, 0.4);
 }
+
+/* Subtle 400ms price-change flash highlights (kept distinct from daily % colour) */
+@keyframes mp-flash-up {
+  0% {
+    background-color: rgba(16, 185, 129, 0.28);
+    box-shadow: 0 0 0 1px rgba(16, 185, 129, 0.25);
+  }
+  100% {
+    background-color: transparent;
+    box-shadow: 0 0 0 1px transparent;
+  }
+}
+
+@keyframes mp-flash-down {
+  0% {
+    background-color: rgba(244, 63, 94, 0.28);
+    box-shadow: 0 0 0 1px rgba(244, 63, 94, 0.25);
+  }
+  100% {
+    background-color: transparent;
+    box-shadow: 0 0 0 1px transparent;
+  }
+}
+
+.mp-flash-up {
+  animation: mp-flash-up 400ms ease-out;
+  border-radius: 0.25rem;
+}
+
+.mp-flash-down {
+  animation: mp-flash-down 400ms ease-out;
+  border-radius: 0.25rem;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .mp-flash-up,
+  .mp-flash-down {
+    animation: none;
+  }
+}
+

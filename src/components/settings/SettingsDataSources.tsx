@@ -28,6 +28,10 @@ import {
   type UpstoxClientSessionStatus,
   type FeedDiagnosticsClientReport
 } from '../../services/marketDataClient.ts';
+import {
+  REFRESH_INTERVAL_OPTIONS,
+  resolveRefreshSchedule
+} from '../../utils/marketSync.ts';
 import { formatISTTimestamp } from '../../utils/marketFormat.ts';
 
 interface SettingsDataSourcesProps {
@@ -90,7 +94,10 @@ export function SettingsDataSources({
 
   useEffect(() => {
     loadStatus();
-    const interval = setInterval(loadStatus, 15000);
+    const interval = setInterval(() => {
+      if (typeof document !== 'undefined' && document.hidden) return;
+      loadStatus();
+    }, 30000);
     return () => clearInterval(interval);
   }, []);
 
@@ -398,38 +405,40 @@ export function SettingsDataSources({
         )}
 
         {/* Periodic Refresh Settings */}
-        {onChangeRefreshInterval && (
-          <div className="pt-3 border-t border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-            <div>
-              <div className="text-xs font-medium text-slate-200">Market-Hours Quote Refresh Interval</div>
-              <p className="text-[11px] text-slate-400 mt-0.5">
-                Automatically refreshes quotes only during NSE regular hours (Mon–Fri, 09:15–15:30 IST) and pauses when the tab is hidden.
-              </p>
+        {onChangeRefreshInterval && (() => {
+          const schedule = resolveRefreshSchedule(refreshIntervalSec);
+          return (
+            <div className="pt-3 border-t border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div>
+                <div className="text-xs font-medium text-slate-200">Market-Hours Price Refresh Interval</div>
+                <p className="text-[11px] text-slate-400 mt-0.5">
+                  REST polling only during NSE regular hours (Mon–Fri, 09:15–15:30 IST). Pauses when hidden or outside market hours.
+                </p>
+                <p className="text-[11px] font-mono text-sky-400/90 mt-1">
+                  {schedule.priceSec === 0
+                    ? 'Manual refresh only — automatic polling paused.'
+                    : `Prices & indices: ${schedule.priceSec}s • Chart candles: ${schedule.candleSec}s • Scores: ${schedule.analyticsSec}s`}
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-1 bg-slate-950 p-1 rounded border border-slate-800 font-mono text-xs shrink-0">
+                {REFRESH_INTERVAL_OPTIONS.map(val => (
+                  <button
+                    key={val}
+                    type="button"
+                    onClick={() => onChangeRefreshInterval(val)}
+                    className={`px-2.5 py-1 rounded transition-colors cursor-pointer ${
+                      refreshIntervalSec === val
+                        ? 'bg-sky-600 text-white font-semibold'
+                        : 'text-slate-400 hover:text-white'
+                    }`}
+                  >
+                    {val === 0 ? 'Off' : `${val}s`}
+                  </button>
+                ))}
+              </div>
             </div>
-            <div className="flex items-center gap-1 bg-slate-950 p-1 rounded border border-slate-800 font-mono text-xs shrink-0">
-              {[
-                { label: 'Off', val: 0 },
-                { label: '15s', val: 15 },
-                { label: '30s', val: 30 },
-                { label: '60s', val: 60 },
-                { label: '120s', val: 120 }
-              ].map(opt => (
-                <button
-                  key={opt.val}
-                  type="button"
-                  onClick={() => onChangeRefreshInterval(opt.val)}
-                  className={`px-2.5 py-1 rounded transition-colors cursor-pointer ${
-                    refreshIntervalSec === opt.val
-                      ? 'bg-sky-600 text-white font-semibold'
-                      : 'text-slate-400 hover:text-white'
-                  }`}
-                >
-                  {opt.label}
-                </button>
-              ))}
-            </div>
-          </div>
-        )}
+          );
+        })()}
       </div>
 
       {/* ================= CONNECT YOUR UPSTOX ACCOUNT ================= */}
@@ -718,7 +727,7 @@ export function SettingsDataSources({
           <div><span className="text-sky-400">MARKET_DATA_PROVIDER</span>=upstox</div>
           <div><span className="text-sky-400">UPSTOX_API_KEY</span>=your_upstox_app_key</div>
           <div><span className="text-sky-400">UPSTOX_ACCESS_TOKEN</span>=your_daily_session_token</div>
-          <div><span className="text-sky-400">MARKET_CACHE_TTL_SECONDS</span>=30</div>
+          <div><span className="text-sky-400">MARKET_CACHE_TTL_SECONDS</span>=3 <span className="text-slate-500"># Quotes 3s / developing bars 8s (market open)</span></div>
         </div>
         <p className="text-[11px] text-slate-400 leading-relaxed">
           Browser code communicates exclusively through server routes (<code className="text-sky-300">/api/market/*</code>). Private broker tokens, API secrets, and sensitive exchange keys are never loaded into client JavaScript bundles.

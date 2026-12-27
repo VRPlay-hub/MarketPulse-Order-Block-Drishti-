@@ -263,13 +263,20 @@ export function OrderBlockScanner({ stocks, onSelectStock }: OrderBlockScannerPr
                         {ob.retestCount}x
                       </td>
                       <td className="py-2.5 px-3">
-                        <span className={`text-[11px] px-2 py-0.5 rounded font-semibold ${
-                          ob.status === 'FRESH'
-                            ? 'bg-emerald-950 text-emerald-400 border border-emerald-800'
-                            : 'bg-slate-800 text-slate-300'
-                        }`}>
-                          {ob.status}
-                        </span>
+                        <div className="flex items-center gap-1.5">
+                          <span className={`text-[11px] px-2 py-0.5 rounded font-semibold ${
+                            ob.status === 'FRESH'
+                              ? 'bg-emerald-950 text-emerald-400 border border-emerald-800'
+                              : 'bg-slate-800 text-slate-300'
+                          }`}>
+                            {ob.status}
+                          </span>
+                          {ob.confirmationStatus === 'PROVISIONAL_INTRABAR' && (
+                            <span className="text-[9px] px-1.5 py-0.5 rounded font-bold bg-amber-500/20 text-amber-300 border border-amber-500/40">
+                              PROV
+                            </span>
+                          )}
+                        </div>
                       </td>
                       <td className="py-2.5 px-3 text-right">
                         <button

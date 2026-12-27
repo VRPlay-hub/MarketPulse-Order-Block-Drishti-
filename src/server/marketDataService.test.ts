@@ -764,3 +764,357 @@ test('verifyUpstoxToken rejects invalid, empty, or malformed tokens safely', asy
   assert.equal(resInvalid.message.includes(fakeToken), false);
 });
 
+test('Phase 10.2: split cache serves warm incremental 15M updates without re-fetching full historical dataset', async () => {
+  const {
+    UpstoxMarketProvider,
+    CACHE_TTL_SECONDS,
+    resetProviderTelemetryForTests,
+    UpstoxSessionManager
+  } = await import('./marketDataService.ts');
+  UpstoxSessionManager.clearToken();
+  resetProviderTelemetryForTests();
+  process.env.UPSTOX_ACCESS_TOKEN = 'valid_mock_phase102_split_cache';
+
+  // Confirm live developing TTL is short (8s in Phase 10.2.1 for 10s chart refresh; eliminates 300s/1800s lag)
+  assert.ok(CACHE_TTL_SECONDS.DEVELOPING_OPEN >= 5 && CACHE_TTL_SECONDS.DEVELOPING_OPEN <= 15);
+  assert.ok(CACHE_TTL_SECONDS.QUOTES_OPEN <= 15);
+  assert.ok(CACHE_TTL_SECONDS.HISTORICAL_OPEN >= 3600);
+
+  const originalFetch = globalThis.fetch;
+  const originalDateNow = Date.now;
+  let mockNowMs = Date.parse('2026-03-10T10:30:00+05:30'); // Tuesday during NSE active hours
+  Date.now = () => mockNowMs;
+
+  let histCalls = 0;
+  let intraCalls = 0;
+  let statusCalls = 0;
+
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const url = String(input);
+    if (url.includes('/v2/market/holidays')) {
+      return new Response(JSON.stringify({ status: 'success', data: [] }), { status: 200 });
+    }
+    if (url.includes('/v2/market/status/NSE')) {
+      statusCalls++;
+      return new Response(JSON.stringify({ status: 'success', data: { status: 'NORMAL_OPEN' } }), { status: 200 });
+    }
+    if (url.includes('/v3/historical-candle/intraday/')) {
+      intraCalls++;
+      return new Response(JSON.stringify({
+        status: 'success',
+        data: {
+          candles: [
+            ['2026-03-10T09:30:00+05:30', 105, 108 + intraCalls, 104, 107 + intraCalls, 500 + intraCalls * 100, 0]
+          ]
+        }
+      }), { status: 200 });
+    }
+    if (url.includes('/v3/historical-candle/')) {
+      histCalls++;
+      return new Response(JSON.stringify({
+        status: 'success',
+        data: {
+          candles: [
+            ['2026-03-09T15:15:00+05:30', 100, 105, 99, 104, 1000, 0]
+          ]
+        }
+      }), { status: 200 });
+    }
+    return new Response('{}', { status: 404 });
+  }) as typeof fetch;
+
+  try {
+    const provider = new UpstoxMarketProvider();
+    // 1. Initial full fetch pulls historical + developing intraday
+    const first = await provider.getCandlesWithMeta('RELIANCE', '15M', 80, { mode: 'full' });
+    assert.equal(first.candles.length, 2);
+    assert.equal(first.meta.marketSessionState, 'MARKET_OPEN');
+    assert.equal(first.meta.sessionSource, 'upstox_api');
+    assert.equal(histCalls, 1);
+    assert.equal(intraCalls, 1);
+
+    // 2. Warm incremental request within 12s cache window uses BOTH caches (0 new Upstox calls)
+    const second = await provider.getCandlesWithMeta('RELIANCE', '15M', 80, { mode: 'incremental' });
+    assert.equal(second.meta.historicalCached, true);
+    assert.equal(second.meta.cacheTier, 'cached_developing');
+    assert.equal(histCalls, 1);
+    assert.equal(intraCalls, 1);
+    assert.equal(statusCalls, 1);
+
+    // 3. Forced refresh bypasses ONLY developing intraday cache while keeping historical cached!
+    const third = await provider.getCandlesWithMeta('RELIANCE', '15M', 80, { mode: 'incremental', forceRefresh: true });
+    assert.equal(third.meta.historicalCached, true);
+    assert.equal(third.meta.cacheTier, 'live_developing');
+    assert.equal(histCalls, 1); // historical NOT re-downloaded
+    assert.equal(intraCalls, 2); // only developing endpoint revalidated
+    assert.equal(third.candles[1].close, 109); // updated live bar
+
+    // 4. Advance clock by 15s (past 12s developing TTL, well inside 6h historical TTL)
+    mockNowMs += 15 * 1000;
+    const fourth = await provider.getCandlesWithMeta('RELIANCE', '15M', 80, { mode: 'incremental' });
+    assert.equal(fourth.meta.historicalCached, true);
+    assert.equal(fourth.meta.cacheTier, 'live_developing');
+    assert.equal(histCalls, 1); // historical still cached!
+    assert.equal(intraCalls, 3); // developing bar refreshed automatically!
+
+    // 5. Advance to next IST trading day (Wednesday 2026-03-11 09:20 IST) -> stale session caches invalidated
+    mockNowMs = Date.parse('2026-03-11T09:20:00+05:30');
+    const fifth = await provider.getCandlesWithMeta('RELIANCE', '15M', 80, { mode: 'incremental' });
+    assert.equal(fifth.meta.historicalCached, false);
+    assert.equal(histCalls, 2); // new day fetches fresh historical baseline
+    assert.equal(intraCalls, 4);
+  } finally {
+    Date.now = originalDateNow;
+    globalThis.fetch = originalFetch;
+    resetProviderTelemetryForTests();
+    delete process.env.UPSTOX_ACCESS_TOKEN;
+  }
+});
+
+test('Phase 10.2: 401 circuit breaker stops repeated unauthorized calls & 429 honors Retry-After', async () => {
+  const {
+    UpstoxMarketProvider,
+    resetProviderTelemetryForTests,
+    UpstoxSessionManager
+  } = await import('./marketDataService.ts');
+  UpstoxSessionManager.clearToken();
+  resetProviderTelemetryForTests();
+  process.env.UPSTOX_ACCESS_TOKEN = 'expired_phase102_token_xyz';
+
+  const originalFetch = globalThis.fetch;
+  let fetchCount = 0;
+  let mode: '401' | '429' = '401';
+
+  globalThis.fetch = (async () => {
+    fetchCount++;
+    if (mode === '401') {
+      return new Response(JSON.stringify({ message: 'Invalid token' }), { status: 401 });
+    }
+    return new Response(JSON.stringify({ message: 'Rate limited' }), {
+      status: 429,
+      headers: { 'Retry-After': '45' }
+    });
+  }) as typeof fetch;
+
+  try {
+    const provider = new UpstoxMarketProvider();
+    // First 401 sets expired breaker
+    const q1 = await provider.getQuotes(['RELIANCE']);
+    assert.equal(q1[0].dataAvailable, false);
+    assert.equal(fetchCount, 1);
+    assert.equal(provider.getStatus().authExpired, true);
+
+    // Second request with SAME expired token does NOT hit Upstox again
+    const q2 = await provider.getQuotes(['RELIANCE']);
+    assert.equal(q2[0].dataAvailable, false);
+    assert.equal(fetchCount, 1); // halted!
+
+    // Rotate token -> breaker resets and hits upstream cleanly; test 429 Retry-After
+    mode = '429';
+    process.env.UPSTOX_ACCESS_TOKEN = 'rotated_phase102_token_rate';
+    const rotatedProvider = new UpstoxMarketProvider();
+    const res429 = await rotatedProvider.getCandlesWithMeta('RELIANCE', '15M', 20);
+    assert.equal(res429.candles.length, 0);
+    assert.equal(res429.meta.errorCode, 'HTTP_429');
+    assert.equal(res429.meta.retryAfterSeconds, 45);
+    const countAfter429 = fetchCount;
+
+    // Subsequent call within active Retry-After window short-circuits without hitting upstream
+    const qDuringWindow = await rotatedProvider.getQuotes(['RELIANCE']);
+    assert.equal(qDuringWindow[0].dataAvailable, false);
+    assert.equal(fetchCount, countAfter429);
+  } finally {
+    globalThis.fetch = originalFetch;
+    resetProviderTelemetryForTests();
+    delete process.env.UPSTOX_ACCESS_TOKEN;
+  }
+});
+
+test('Phase 10.2.1: cache TTLs align with 5s price & 10s developing chart polling and getSnapshot batches 24 equities + 3 indices', async () => {
+  const {
+    CACHE_TTL_SECONDS,
+    UpstoxMarketProvider,
+    UpstoxSessionManager,
+    resetProviderTelemetryForTests
+  } = await import('./marketDataService.ts');
+  const { TRACKED_UNIVERSE_METADATA, TRACKED_INDEX_METADATA } = await import('../data/trackedUniverse.ts');
+
+  assert.equal(CACHE_TTL_SECONDS.QUOTES_OPEN, 3);
+  assert.equal(CACHE_TTL_SECONDS.INDICES_OPEN, 3);
+  assert.equal(CACHE_TTL_SECONDS.DEVELOPING_OPEN, 8);
+
+  UpstoxSessionManager.clearToken();
+  resetProviderTelemetryForTests();
+  process.env.UPSTOX_ACCESS_TOKEN = 'test_phase1021_snapshot_token';
+
+  // Mock weekday open session: Tuesday 2026-03-10 10:30 IST
+  const originalDateNow = Date.now;
+  let mockNowMs = Date.parse('2026-03-10T10:30:00+05:30');
+  Date.now = () => mockNowMs;
+
+  const originalFetch = globalThis.fetch;
+  let fetchCalls = 0;
+  let omitIndices = false;
+  const requestedUrls: string[] = [];
+
+  globalThis.fetch = (async (input: string | URL | Request) => {
+    fetchCalls++;
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    requestedUrls.push(url);
+
+    if (url.includes('/v2/market-quote/quotes')) {
+      const data: Record<string, unknown> = {};
+      const parsedUrl = new URL(url);
+      const keys = (parsedUrl.searchParams.get('instrument_key') || '').split(',').map(k => decodeURIComponent(k));
+      const tsIso = new Date(mockNowMs - 1000).toISOString();
+
+      for (const key of keys) {
+        if (omitIndices && key.startsWith('NSE_INDEX|') && keys.length > 3) {
+          continue; // Simulate combined call omitting indices to verify fallback
+        }
+        const colonKey = key.replace('|', ':');
+        data[colonKey] = {
+          instrument_token: key,
+          last_price: 1000 + fetchCalls,
+          net_change: 12.5,
+          volume: 500000,
+          ohlc: { open: 990, high: 1020, low: 985, close: 987.5 },
+          last_trade_time: tsIso
+        };
+      }
+      return new Response(JSON.stringify({ status: 'success', data }), { status: 200 });
+    }
+    return new Response('{}', { status: 404 });
+  }) as typeof fetch;
+
+  try {
+    const provider = new UpstoxMarketProvider();
+
+    // 1. Combined snapshot batches ALL 24 equities + ALL 3 indices into ONE Upstox v2 quote call
+    const snap1 = await provider.getSnapshot();
+    assert.equal(snap1.quotes.length, TRACKED_UNIVERSE_METADATA.length);
+    assert.equal(snap1.indices.length, TRACKED_INDEX_METADATA.length);
+    assert.equal(snap1.batchedUpstoxCalls, 1);
+    assert.equal(snap1.usedIndexFallback, false);
+    assert.equal(snap1.fromCache, false);
+    assert.equal(fetchCalls, 1);
+    assert.ok(snap1.quotes.every(q => q.dataAvailable === true && q.isDemoData === false));
+    assert.ok(snap1.indices.every(i => i.dataAvailable === true && i.isDemoData === false));
+
+    // Verify all 27 keys were requested together
+    const firstParams = new URL(requestedUrls[0]).searchParams.get('instrument_key') || '';
+    const sentKeyCount = firstParams.split(',').filter(Boolean).length;
+    assert.equal(sentKeyCount, TRACKED_UNIVERSE_METADATA.length + TRACKED_INDEX_METADATA.length);
+
+    // 2. Poll +1s later hits the 3s cache (0 extra Upstox calls)
+    mockNowMs += 1000;
+    const snap2 = await provider.getSnapshot();
+    assert.equal(snap2.fromCache, true);
+    assert.equal(snap2.batchedUpstoxCalls, 0);
+    assert.equal(fetchCalls, 1);
+
+    // 3. Poll at +5s (past 3s QUOTES_OPEN TTL) fetches a fresh snapshot with 1 Upstox call
+    mockNowMs += 4000;
+    const snap3 = await provider.getSnapshot();
+    assert.equal(snap3.fromCache, false);
+    assert.equal(snap3.batchedUpstoxCalls, 1);
+    assert.equal(fetchCalls, 2);
+    assert.equal(snap3.quotes[0].lastPrice, 1002);
+
+    // 4. Fallback: if combined response omits indices, automatically executes 1 separate index call
+    omitIndices = true;
+    mockNowMs += 5000;
+    const snap4 = await provider.getSnapshot();
+    assert.equal(snap4.usedIndexFallback, true);
+    assert.equal(snap4.batchedUpstoxCalls, 2);
+    assert.equal(fetchCalls, 4);
+    assert.ok(snap4.indices.every(i => i.dataAvailable === true));
+  } finally {
+    Date.now = originalDateNow;
+    globalThis.fetch = originalFetch;
+    resetProviderTelemetryForTests();
+    delete process.env.UPSTOX_ACCESS_TOKEN;
+  }
+});
+
+test('Phase 10.2.1: developing candle 8s TTL refreshes cleanly on 10s cadence while keeping historical cached', async () => {
+  const {
+    UpstoxMarketProvider,
+    UpstoxSessionManager,
+    resetProviderTelemetryForTests
+  } = await import('./marketDataService.ts');
+
+  UpstoxSessionManager.clearToken();
+  resetProviderTelemetryForTests();
+  process.env.UPSTOX_ACCESS_TOKEN = 'test_phase1021_candle_ttl_token';
+
+  const originalDateNow = Date.now;
+  let mockNowMs = Date.parse('2026-03-10T10:30:00+05:30');
+  Date.now = () => mockNowMs;
+
+  const originalFetch = globalThis.fetch;
+  let histCalls = 0;
+  let intraCalls = 0;
+
+  globalThis.fetch = (async (input: string | URL | Request) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    if (url.includes('/v2/market/holidays')) {
+      return new Response(JSON.stringify({ status: 'success', data: [] }), { status: 200 });
+    }
+    if (url.includes('/v2/market/status/NSE')) {
+      return new Response(JSON.stringify({ status: 'success', data: { status: 'NORMAL_OPEN' } }), { status: 200 });
+    }
+    if (url.includes('/v3/historical-candle/intraday/')) {
+      intraCalls++;
+      return new Response(JSON.stringify({
+        status: 'success',
+        data: {
+          candles: [
+            ['2026-03-10T10:15:00+05:30', 100, 105 + intraCalls, 99, 104 + intraCalls, 1000 * intraCalls, 0]
+          ]
+        }
+      }), { status: 200 });
+    }
+    if (url.includes('/v3/historical-candle/')) {
+      histCalls++;
+      return new Response(JSON.stringify({
+        status: 'success',
+        data: {
+          candles: [
+            ['2026-03-09T15:15:00+05:30', 98, 101, 97, 100, 5000, 0]
+          ]
+        }
+      }), { status: 200 });
+    }
+    return new Response('{}', { status: 404 });
+  }) as typeof fetch;
+
+  try {
+    const provider = new UpstoxMarketProvider();
+    await provider.getCandlesWithMeta('RELIANCE', '15M', 40, { mode: 'full' });
+    assert.equal(histCalls, 1);
+    assert.equal(intraCalls, 1);
+
+    // At +4s (within 8s TTL) -> cache hit
+    mockNowMs += 4000;
+    const warm = await provider.getCandlesWithMeta('RELIANCE', '15M', 40, { mode: 'incremental' });
+    assert.equal(warm.meta.cacheTier, 'cached_developing');
+    assert.equal(histCalls, 1);
+    assert.equal(intraCalls, 1);
+
+    // At +10s (past 8s developing TTL, simulates 10s chart refresh in 5s mode) -> developing bar refreshes, historical stays cached
+    mockNowMs += 6000;
+    const refreshed = await provider.getCandlesWithMeta('RELIANCE', '15M', 40, { mode: 'incremental' });
+    assert.equal(refreshed.meta.cacheTier, 'live_developing');
+    assert.equal(refreshed.meta.historicalCached, true);
+    assert.equal(histCalls, 1);
+    assert.equal(intraCalls, 2);
+  } finally {
+    Date.now = originalDateNow;
+    globalThis.fetch = originalFetch;
+    resetProviderTelemetryForTests();
+    delete process.env.UPSTOX_ACCESS_TOKEN;
+  }
+});
+
+

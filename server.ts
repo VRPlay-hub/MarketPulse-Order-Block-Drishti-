@@ -116,6 +116,58 @@ app.get('/api/market/status', (_req: Request, res: Response) => {
   }
 });
 
+// GET /api/market/session - Official/fallback NSE market session lifecycle status
+app.get('/api/market/session', async (req: Request, res: Response) => {
+  try {
+    const provider = getMarketDataProvider();
+    const forceRefresh = req.query.refresh === '1';
+    const session = await provider.getMarketSessionStatus({ forceRefresh });
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      success: true,
+      data: session
+    });
+  } catch (error) {
+    const msg = error instanceof Error ? error.message : 'Failed to retrieve market session status';
+    res.setHeader('Cache-Control', 'no-store');
+    res.status(500).json({ success: false, error: msg });
+  }
+});
+
+// GET /api/market/snapshot - Combined low-latency quotes + indices + provider metadata (1 request)
+app.get('/api/market/snapshot', async (req: Request, res: Response) => {
+  try {
+    const provider = getMarketDataProvider();
+    const symbolsParam = req.query.symbols as string;
+    const symbols = symbolsParam
+      ? symbolsParam.split(',').map(s => s.trim().toUpperCase()).filter(Boolean)
+      : [];
+
+    const hydrateCandles = req.query.hydrateCandles === '1' || req.query.hydrateCandles === 'true';
+    const batchOffset = parseInt((req.query.batchOffset as string) || '0', 10);
+    const batchLimit = parseInt((req.query.batchLimit as string) || '8', 10);
+    const forceRefresh = req.query.refresh === '1';
+
+    const snapshot = await provider.getSnapshot(symbols, {
+      hydrateCandles,
+      batchOffset: Number.isFinite(batchOffset) ? batchOffset : 0,
+      batchLimit: Number.isFinite(batchLimit) ? batchLimit : 8,
+      forceRefresh
+    });
+
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      success: true,
+      count: snapshot.quotes.length,
+      data: snapshot
+    });
+  } catch (error) {
+    const msg = error instanceof Error ? error.message : 'Failed to fetch market snapshot';
+    res.setHeader('Cache-Control', 'no-store');
+    res.status(500).json({ success: false, error: msg });
+  }
+});
+
 // GET /api/market/quotes - Batched quotes with caching and optional bounded candle hydration
 app.get('/api/market/quotes', async (req: Request, res: Response) => {
   try {
@@ -147,24 +199,32 @@ app.get('/api/market/quotes', async (req: Request, res: Response) => {
   }
 });
 
-// GET /api/market/candles - Time-series OHLCV candles
+// GET /api/market/candles - Time-series OHLCV candles with split-cache metadata
 app.get('/api/market/candles', async (req: Request, res: Response) => {
   try {
     const provider = getMarketDataProvider();
     const symbol = (req.query.symbol as string || 'RELIANCE').toUpperCase();
     const timeframe = (req.query.timeframe as TimeFrame) || '1D';
     const count = parseInt(req.query.count as string || '60', 10);
+    const forceRefresh = req.query.refresh === '1';
+    const mode = req.query.mode === 'incremental' ? 'incremental' : 'full';
 
-    const candles = await provider.getCandles(symbol, timeframe, count);
+    const result = await provider.getCandlesWithMeta(symbol, timeframe, count, {
+      forceRefresh,
+      mode
+    });
+    res.setHeader('Cache-Control', 'no-store');
     res.json({
       success: true,
       symbol,
       timeframe,
-      count: candles.length,
-      data: candles
+      count: result.candles.length,
+      data: result.candles,
+      meta: result.meta
     });
   } catch (error) {
     const msg = error instanceof Error ? error.message : 'Failed to fetch candles';
+    res.setHeader('Cache-Control', 'no-store');
     res.status(500).json({ success: false, error: msg });
   }
 });

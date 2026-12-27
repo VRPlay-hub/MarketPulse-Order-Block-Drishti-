@@ -165,6 +165,7 @@ export function detectOrderBlocks(
           if (retestCount >= 2) quality -= 15;
           quality = Math.max(10, Math.min(99, quality));
 
+          const isProvisional = Boolean(obCandle.isDeveloping || nextCandle.isDeveloping);
           zones.push({
             id: `OB-${symbol}-${obCandle.timestamp}-BULL`,
             symbol,
@@ -185,7 +186,8 @@ export function detectOrderBlocks(
             fairValueGap: fvg,
             volumeSpikeRatio: volSpike,
             ruleVersion: 'v2.0-fvg-structure',
-            explanation: `Bearish candle preceding ${displacementRatio.toFixed(1)}x ATR upward displacement with ${brokeStructure ? 'confirmed ' + structureType : 'momentum expansion'}${fvg ? ' & Fair Value Gap (Rs.' + fvg.size + ')' : ''}.`
+            confirmationStatus: isProvisional ? 'PROVISIONAL_INTRABAR' : 'CONFIRMED',
+            explanation: `Bearish candle preceding ${displacementRatio.toFixed(1)}x ATR upward displacement with ${brokeStructure ? (isProvisional ? 'provisional ' : 'confirmed ') + structureType : 'momentum expansion'}${fvg ? ' & Fair Value Gap (Rs.' + fvg.size + ')' : ''}${isProvisional ? ' (developing candle — awaiting bar close).' : '.'}`
           });
         }
       }
@@ -255,6 +257,7 @@ export function detectOrderBlocks(
           if (retestCount >= 2) quality -= 15;
           quality = Math.max(10, Math.min(99, quality));
 
+          const isProvisional = Boolean(obCandle.isDeveloping || nextCandle.isDeveloping);
           zones.push({
             id: `OB-${symbol}-${obCandle.timestamp}-BEAR`,
             symbol,
@@ -275,7 +278,8 @@ export function detectOrderBlocks(
             fairValueGap: fvg,
             volumeSpikeRatio: volSpike,
             ruleVersion: 'v2.0-fvg-structure',
-            explanation: `Bullish candle preceding ${downDisplacementRatio.toFixed(1)}x ATR downward displacement with ${brokeStructure ? 'confirmed ' + structureType : 'momentum drop'}${fvg ? ' & Fair Value Gap (Rs.' + fvg.size + ')' : ''}.`
+            confirmationStatus: isProvisional ? 'PROVISIONAL_INTRABAR' : 'CONFIRMED',
+            explanation: `Bullish candle preceding ${downDisplacementRatio.toFixed(1)}x ATR downward displacement with ${brokeStructure ? (isProvisional ? 'provisional ' : 'confirmed ') + structureType : 'momentum drop'}${fvg ? ' & Fair Value Gap (Rs.' + fvg.size + ')' : ''}${isProvisional ? ' (developing candle — awaiting bar close).' : '.'}`
           });
         }
       }

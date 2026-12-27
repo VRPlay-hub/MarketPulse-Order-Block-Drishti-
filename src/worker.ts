@@ -218,6 +218,54 @@ export function createWorkerHandler(authOptions?: VerifyAuthOptions) {
           }
         }
 
+        // GET /api/market/session - Official/fallback NSE market session lifecycle status
+        if (pathname === '/api/market/session' && request.method === 'GET') {
+          try {
+            const provider = getMarketDataProvider(env);
+            const forceRefresh = searchParams.get('refresh') === '1';
+            const session = await provider.getMarketSessionStatus({ forceRefresh });
+            return jsonResponse(request, env, {
+              success: true,
+              data: session
+            }, 200, { 'Cache-Control': 'no-store' });
+          } catch (error) {
+            const msg = error instanceof Error ? error.message : 'Failed to retrieve market session status';
+            return jsonResponse(request, env, { success: false, error: msg }, 500, { 'Cache-Control': 'no-store' });
+          }
+        }
+
+        // GET /api/market/snapshot - Combined low-latency quotes + indices + provider metadata (1 Worker invocation)
+        if (pathname === '/api/market/snapshot' && request.method === 'GET') {
+          try {
+            const provider = getMarketDataProvider(env);
+            const symbolsParam = searchParams.get('symbols');
+            const symbols = symbolsParam
+              ? symbolsParam.split(',').map(s => s.trim().toUpperCase()).filter(Boolean)
+              : [];
+
+            const hydrateCandles = searchParams.get('hydrateCandles') === '1' || searchParams.get('hydrateCandles') === 'true';
+            const batchOffset = parseInt(searchParams.get('batchOffset') || '0', 10);
+            const batchLimit = parseInt(searchParams.get('batchLimit') || '8', 10);
+            const forceRefresh = searchParams.get('refresh') === '1';
+
+            const snapshot = await provider.getSnapshot(symbols, {
+              hydrateCandles,
+              batchOffset: Number.isFinite(batchOffset) ? batchOffset : 0,
+              batchLimit: Number.isFinite(batchLimit) ? batchLimit : 8,
+              forceRefresh
+            });
+
+            return jsonResponse(request, env, {
+              success: true,
+              count: snapshot.quotes.length,
+              data: snapshot
+            }, 200, { 'Cache-Control': 'no-store' });
+          } catch (error) {
+            const msg = error instanceof Error ? error.message : 'Failed to fetch market snapshot';
+            return jsonResponse(request, env, { success: false, error: msg }, 500, { 'Cache-Control': 'no-store' });
+          }
+        }
+
         // GET /api/market/quotes - Batched quotes with caching and optional bounded candle hydration
         if (pathname === '/api/market/quotes' && request.method === 'GET') {
           try {
@@ -249,25 +297,31 @@ export function createWorkerHandler(authOptions?: VerifyAuthOptions) {
           }
         }
 
-        // GET /api/market/candles - Time-series OHLCV candles
+        // GET /api/market/candles - Time-series OHLCV candles with split-cache metadata
         if (pathname === '/api/market/candles' && request.method === 'GET') {
           try {
             const provider = getMarketDataProvider(env);
             const symbol = (searchParams.get('symbol') || 'RELIANCE').toUpperCase();
             const timeframe = (searchParams.get('timeframe') as TimeFrame) || '1D';
             const count = parseInt(searchParams.get('count') || '60', 10);
+            const forceRefresh = searchParams.get('refresh') === '1';
+            const mode = searchParams.get('mode') === 'incremental' ? 'incremental' : 'full';
 
-            const candles = await provider.getCandles(symbol, timeframe, count);
+            const result = await provider.getCandlesWithMeta(symbol, timeframe, count, {
+              forceRefresh,
+              mode
+            });
             return jsonResponse(request, env, {
               success: true,
               symbol,
               timeframe,
-              count: candles.length,
-              data: candles
-            });
+              count: result.candles.length,
+              data: result.candles,
+              meta: result.meta
+            }, 200, { 'Cache-Control': 'no-store' });
           } catch (error) {
             const msg = error instanceof Error ? error.message : 'Failed to fetch candles';
-            return jsonResponse(request, env, { success: false, error: msg }, 500);
+            return jsonResponse(request, env, { success: false, error: msg }, 500, { 'Cache-Control': 'no-store' });
           }
         }
 

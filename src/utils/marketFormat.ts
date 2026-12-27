@@ -23,7 +23,9 @@ export interface MarketSessionInfo {
   isOpen: boolean;
   isWeekend: boolean;
   isHolidayOrClosed: boolean;
-  sessionState: 'OPEN' | 'PRE_OPEN' | 'CLOSED' | 'WEEKEND';
+  isHoliday?: boolean;
+  holidayName?: string;
+  sessionState: 'OPEN' | 'PRE_OPEN' | 'CLOSED' | 'WEEKEND' | 'HOLIDAY';
   istDateISO: string; // YYYY-MM-DD in Asia/Kolkata
   istTimeDisplay: string; // HH:mm:ss IST
   istFullDisplay: string; // DD MMM YYYY, HH:mm:ss IST
@@ -151,19 +153,42 @@ export function parseUpstreamTimestampMs(value: unknown): number | null {
   return null;
 }
 
+export interface MarketSessionOptions {
+  holidays?: Set<string> | Record<string, string>;
+  nowOverride?: Date | number;
+}
+
 /**
  * Computes NSE regular session status in Asia/Kolkata.
  * NSE regular equity session: Mon-Fri, 09:15 to 15:30 IST (pre-open 09:00-09:15 IST).
+ * Supports official Upstox holiday calendars when provided.
  */
-export function getMarketSessionInfo(nowInput: Date | number = new Date()): MarketSessionInfo {
+export function getMarketSessionInfo(
+  nowInput: Date | number = new Date(),
+  options: MarketSessionOptions = {}
+): MarketSessionInfo {
   const date = nowInput instanceof Date ? nowInput : new Date(nowInput);
   const p = getISTParts(date);
+  const istDateISO = `${p.year}-${p.month}-${p.day}`;
   const minuteOfDay = p.hour * 60 + p.minute;
   const isWeekend = p.weekday === 'Sat' || p.weekday === 'Sun';
 
-  let sessionState: 'OPEN' | 'PRE_OPEN' | 'CLOSED' | 'WEEKEND' = 'CLOSED';
+  let isHoliday = false;
+  let holidayName: string | undefined;
+  if (options.holidays) {
+    if (options.holidays instanceof Set) {
+      isHoliday = options.holidays.has(istDateISO);
+    } else if (options.holidays[istDateISO]) {
+      isHoliday = true;
+      holidayName = options.holidays[istDateISO];
+    }
+  }
+
+  let sessionState: 'OPEN' | 'PRE_OPEN' | 'CLOSED' | 'WEEKEND' | 'HOLIDAY' = 'CLOSED';
   if (isWeekend) {
     sessionState = 'WEEKEND';
+  } else if (isHoliday) {
+    sessionState = 'HOLIDAY';
   } else if (minuteOfDay >= 540 && minuteOfDay < 555) {
     sessionState = 'PRE_OPEN';
   } else if (minuteOfDay >= 555 && minuteOfDay <= 930) {
@@ -176,8 +201,10 @@ export function getMarketSessionInfo(nowInput: Date | number = new Date()): Mark
     isOpen: sessionState === 'OPEN',
     isWeekend,
     isHolidayOrClosed: sessionState !== 'OPEN',
+    isHoliday,
+    holidayName,
     sessionState,
-    istDateISO: `${p.year}-${p.month}-${p.day}`,
+    istDateISO,
     istTimeDisplay: formatISTTime(date),
     istFullDisplay: formatISTTimestamp(date),
     minuteOfDayIST: minuteOfDay,

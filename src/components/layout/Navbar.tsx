@@ -7,6 +7,7 @@ import {
   getPriceChangeColorClass,
   type MarketFeedState
 } from '../../utils/marketFormat.ts';
+import { PriceFlash } from '../common/PriceFlash.tsx';
 
 interface NavbarProps {
   theme: 'dark' | 'light';
@@ -70,9 +71,11 @@ export function Navbar({
           {idx.name || labelFallback}
           {idx.isDemoData ? ' (Demo)' : ''}
         </span>
-        <span className={`font-medium tabular-nums ${isAvailable ? 'text-slate-100' : 'text-slate-500'}`}>
-          {valueText}
-        </span>
+        <PriceFlash value={isAvailable ? idx.lastPrice : null}>
+          <span className={`font-medium tabular-nums ${isAvailable ? 'text-slate-100' : 'text-slate-500'}`}>
+            {valueText}
+          </span>
+        </PriceFlash>
         {isAvailable && (
           <span className={`tabular-nums font-semibold ${getPriceChangeColorClass(idx.change)}`}>
             {formatSignedPercent(idx.changePercent)}

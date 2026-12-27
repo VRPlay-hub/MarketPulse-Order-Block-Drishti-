@@ -18,6 +18,20 @@ export class ApiAuthError extends Error {
   }
 }
 
+export class MarketApiError extends Error {
+  readonly status: number;
+  readonly code?: string;
+  readonly retryAfterSeconds?: number;
+
+  constructor(status: number, message: string, code?: string, retryAfterSeconds?: number) {
+    super(message);
+    this.name = 'MarketApiError';
+    this.status = status;
+    this.code = code;
+    this.retryAfterSeconds = retryAfterSeconds;
+  }
+}
+
 type AuthFailureHandler = (status: 401 | 403 | 503, message: string, code?: string) => void;
 let onAuthFailureHandler: AuthFailureHandler | null = null;
 
@@ -128,7 +142,12 @@ export interface ProviderClientStatus {
     | 'DATA_UNAVAILABLE'
     | 'DEMO_MODE'
     | 'CSV_DATASET';
-  marketSessionState?: 'OPEN' | 'PRE_OPEN' | 'CLOSED' | 'WEEKEND';
+  marketSessionState?: 'OPEN' | 'PRE_OPEN' | 'CLOSED' | 'WEEKEND' | 'HOLIDAY';
+  lifecycleState?: 'PRE_OPEN' | 'MARKET_OPEN' | 'MARKET_CLOSED' | 'WEEKEND' | 'HOLIDAY' | 'DATA_UNAVAILABLE';
+  isHoliday?: boolean;
+  holidayName?: string;
+  authExpired?: boolean;
+  rateLimitUntilMs?: number | null;
   demoNotice?: string;
   lastTickTime: string;
   lastMarketTimestamp?: string | null;
@@ -137,6 +156,47 @@ export interface ProviderClientStatus {
   latencyMs: number;
   candlesCachedCount?: number;
   trackedUniverseCount?: number;
+}
+
+export interface MarketSessionStatusClient {
+  state: 'PRE_OPEN' | 'MARKET_OPEN' | 'MARKET_CLOSED' | 'WEEKEND' | 'HOLIDAY' | 'DATA_UNAVAILABLE';
+  sessionState: 'OPEN' | 'PRE_OPEN' | 'CLOSED' | 'WEEKEND' | 'HOLIDAY';
+  isOpen: boolean;
+  isWeekend: boolean;
+  isHoliday: boolean;
+  holidayName?: string;
+  istDateISO: string;
+  istTimeDisplay: string;
+  istFullDisplay: string;
+  source: 'upstox_api' | 'time_fallback';
+  rawBrokerStatus?: string;
+  checkedAtIST: string;
+  nextPollHintMs: number;
+}
+
+export interface CandleResponseMeta {
+  symbol: string;
+  timeframe: TimeFrame;
+  mode: 'full' | 'incremental';
+  marketSessionState: 'PRE_OPEN' | 'MARKET_OPEN' | 'MARKET_CLOSED' | 'WEEKEND' | 'HOLIDAY' | 'DATA_UNAVAILABLE';
+  sessionSource: 'upstox_api' | 'time_fallback' | 'demo';
+  isDevelopingLastCandle: boolean;
+  developingBarStatus: 'DEVELOPING' | 'CONFIRMED' | 'UNAVAILABLE';
+  latestCandleTimeUnix: number | null;
+  latestCandleTimestampIST: string | null;
+  serverFetchedAtIST: string;
+  serverFetchedAtMs: number;
+  cacheTier: 'live_developing' | 'cached_developing' | 'cached_historical' | 'full_fetch' | 'stale_preserved' | 'demo' | 'unavailable';
+  historicalCached: boolean;
+  staleWarning?: string;
+  errorCode?: string;
+  retryAfterSeconds?: number;
+  authExpired?: boolean;
+}
+
+export interface CandlesWithMetaResult {
+  candles: OHLCVCandle[];
+  meta: CandleResponseMeta | null;
 }
 
 /**
@@ -154,6 +214,74 @@ export interface FetchQuotesOptions {
   batchOffset?: number;
   batchLimit?: number;
   forceRefresh?: boolean;
+  signal?: AbortSignal;
+}
+
+export interface MarketSnapshotClient {
+  quotes: StockQuote[];
+  indices: MarketIndexSummary[];
+  status: ProviderClientStatus;
+  session: Pick<
+    MarketSessionStatusClient,
+    'state' | 'sessionState' | 'isOpen' | 'isWeekend' | 'isHoliday' | 'holidayName' | 'istDateISO' | 'istTimeDisplay' | 'istFullDisplay' | 'source' | 'checkedAtIST'
+  >;
+  batchedUpstoxCalls: number;
+  usedIndexFallback: boolean;
+  fromCache: boolean;
+  serverCheckedAt: string;
+}
+
+// Deduplicates identical concurrent GET requests so rapid view switches/mounts never duplicate upstream calls.
+const inFlightGets = new Map<string, Promise<unknown>>();
+
+function dedupeInFlightGet<T>(key: string, skipDedupe: boolean, factory: () => Promise<T>): Promise<T> {
+  if (skipDedupe) return factory();
+  const existing = inFlightGets.get(key) as Promise<T> | undefined;
+  if (existing) return existing;
+  const created = factory().finally(() => {
+    inFlightGets.delete(key);
+  });
+  inFlightGets.set(key, created);
+  return created;
+}
+
+/**
+ * Fetches combined quotes + benchmark indices + lightweight provider/session metadata in 1 request.
+ */
+export async function fetchMarketSnapshot(
+  symbols?: string[],
+  options: FetchQuotesOptions = {}
+): Promise<MarketSnapshotClient> {
+  const params = new URLSearchParams();
+  if (symbols && symbols.length > 0) {
+    params.set('symbols', symbols.join(','));
+  }
+  if (options.hydrateCandles) {
+    params.set('hydrateCandles', '1');
+    if (typeof options.batchOffset === 'number') {
+      params.set('batchOffset', String(options.batchOffset));
+    }
+    if (typeof options.batchLimit === 'number') {
+      params.set('batchLimit', String(options.batchLimit));
+    }
+  }
+  if (options.forceRefresh) {
+    params.set('refresh', '1');
+  }
+  const query = params.toString() ? `?${params.toString()}` : '';
+  const url = `/api/market/snapshot${query}`;
+
+  return dedupeInFlightGet(url, Boolean(options.forceRefresh || options.signal), async () => {
+    const res = await authenticatedFetch(url, { signal: options.signal });
+    if (!res.ok) {
+      const retryHeader = res.headers.get('Retry-After');
+      const retrySec = retryHeader && /^\d+$/.test(retryHeader.trim()) ? Number(retryHeader.trim()) : undefined;
+      const { message, code } = await parseErrorResponse(res);
+      throw new MarketApiError(res.status, message, code, retrySec);
+    }
+    const json = await res.json() as { data: MarketSnapshotClient };
+    return json.data;
+  });
 }
 
 export async function fetchMarketQuotes(
@@ -183,22 +311,66 @@ export async function fetchMarketQuotes(
   return json.data;
 }
 
+export async function fetchMarketSession(options: {
+  forceRefresh?: boolean;
+  signal?: AbortSignal;
+} = {}): Promise<MarketSessionStatusClient> {
+  const query = options.forceRefresh ? '?refresh=1' : '';
+  const res = await authenticatedFetch(`/api/market/session${query}`, { signal: options.signal });
+  if (!res.ok) throw new MarketApiError(res.status, `HTTP ${res.status}`);
+  const json = await res.json();
+  return json.data;
+}
+
 export async function fetchMarketCandles(
   symbol: string,
   timeframe: TimeFrame = '1D',
   count = 60
 ): Promise<OHLCVCandle[]> {
-  const res = await authenticatedFetch(
-    `/api/market/candles?symbol=${encodeURIComponent(symbol)}&timeframe=${encodeURIComponent(timeframe)}&count=${count}`
-  );
-  if (!res.ok) throw new Error(`HTTP ${res.status}`);
-  const json = await res.json();
-  return json.data;
+  const result = await fetchMarketCandlesWithMeta(symbol, timeframe, count);
+  return result.candles;
 }
 
-export async function fetchMarketIndices(): Promise<MarketIndexSummary[]> {
-  const res = await authenticatedFetch('/api/market/indices');
-  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+export async function fetchMarketCandlesWithMeta(
+  symbol: string,
+  timeframe: TimeFrame = '1D',
+  count = 60,
+  options: {
+    forceRefresh?: boolean;
+    mode?: 'full' | 'incremental';
+    signal?: AbortSignal;
+  } = {}
+): Promise<CandlesWithMetaResult> {
+  const params = new URLSearchParams({
+    symbol,
+    timeframe,
+    count: String(count)
+  });
+  if (options.mode) params.set('mode', options.mode);
+  if (options.forceRefresh) params.set('refresh', '1');
+
+  const url = `/api/market/candles?${params.toString()}`;
+  return dedupeInFlightGet(url, Boolean(options.forceRefresh || options.signal), async () => {
+    const res = await authenticatedFetch(url, {
+      signal: options.signal
+    });
+    if (!res.ok) {
+      const retryHeader = res.headers.get('Retry-After');
+      const retrySec = retryHeader && /^\d+$/.test(retryHeader.trim()) ? Number(retryHeader.trim()) : undefined;
+      const { message, code } = await parseErrorResponse(res);
+      throw new MarketApiError(res.status, message, code, retrySec);
+    }
+    const json = await res.json() as { data?: OHLCVCandle[]; meta?: CandleResponseMeta };
+    return {
+      candles: Array.isArray(json.data) ? json.data : [],
+      meta: json.meta || null
+    };
+  });
+}
+
+export async function fetchMarketIndices(options: { signal?: AbortSignal } = {}): Promise<MarketIndexSummary[]> {
+  const res = await authenticatedFetch('/api/market/indices', { signal: options.signal });
+  if (!res.ok) throw new MarketApiError(res.status, `HTTP ${res.status}`);
   const json = await res.json();
   return json.data;
 }
