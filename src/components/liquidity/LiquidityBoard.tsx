@@ -6,7 +6,8 @@ import {
   formatPriceINR,
   formatSignedPercent,
   getPriceChangeColorClass,
-  getScoreColorClass
+  getScoreColorClass,
+  isStockEligibleForDeepAnalytics
 } from '../../utils/marketFormat.js';
 
 interface LiquidityBoardProps {
@@ -30,9 +31,8 @@ export function LiquidityBoard({ stocks, onSelectStock }: LiquidityBoardProps) {
   // Recalculate scores with active weights while preserving unavailable status
   const scoredStocks = useMemo(() => {
     return stocks.map((stock) => {
-      const hasQuote = stock.dataAvailable !== false && stock.lastPrice > 0;
       const hasCandles = Boolean(stock.candlesAvailable && stock.candles1D.length > 0);
-      const hasAnalytics = hasQuote && stock.analyticsAvailable !== false;
+      const hasAnalytics = isStockEligibleForDeepAnalytics(stock);
 
       if (!hasAnalytics) {
         return {

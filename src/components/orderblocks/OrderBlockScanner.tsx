@@ -1,7 +1,7 @@
 import { useState, useMemo } from 'react';
 import { Box, Filter, Eye, ArrowUpDown, Info, ShieldAlert } from 'lucide-react';
 import type { StockQuote, OrderBlockZone, OrderBlockType } from '../../types/market.js';
-import { formatSignedPercent } from '../../utils/marketFormat.js';
+import { formatSignedPercent, isStockEligibleForDeepAnalytics } from '../../utils/marketFormat.js';
 
 interface OrderBlockScannerProps {
   stocks: StockQuote[];
@@ -18,7 +18,7 @@ export function OrderBlockScanner({ stocks, onSelectStock }: OrderBlockScannerPr
   // Aggregate all order blocks from the stocks
   const allOrderBlocks = useMemo(() => {
     return stocks
-      .filter(s => s.dataAvailable !== false && s.analyticsAvailable !== false)
+      .filter(s => isStockEligibleForDeepAnalytics(s))
       .flatMap(s => s.activeOrderBlocks);
   }, [stocks]);
 

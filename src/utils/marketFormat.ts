@@ -306,13 +306,97 @@ export interface MarketBreadthAndSentiment {
   sentimentTone: 'BULLISH' | 'BEARISH' | 'NEUTRAL' | 'UNAVAILABLE';
 }
 
+export interface QuoteEligibilityOptions {
+  /** When true, quotes tagged MARKET_CLOSED are excluded from live-session analytics. */
+  isMarketOpen?: boolean;
+}
+
+/**
+ * Shared eligibility gate for quote-level market analytics (breadth, sentiment, sectors, X-Ray, scanners).
+ * Excludes unavailable, invalid, and genuinely stale quotes while preserving valid last-close prices
+ * during closed/weekend/holiday sessions (and demo/CSV datasets).
+ */
+export function isQuoteEligibleForAnalytics(
+  stock: StockQuote | null | undefined,
+  options?: QuoteEligibilityOptions
+): boolean {
+  if (!stock) return false;
+  if (stock.dataAvailable === false) return false;
+  if (!Number.isFinite(stock.lastPrice) || stock.lastPrice <= 0) return false;
+  if (stock.feedStatus === 'STALE' || stock.feedStatus === 'UNAVAILABLE') return false;
+  if (options?.isMarketOpen === true && stock.feedStatus === 'MARKET_CLOSED' && stock.isDemoData === false) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Shared eligibility gate for candle-derived deep analytics (scores, relative volume, order blocks,
+ * liquidity rankings, sweep scanners).
+ */
+export function isStockEligibleForDeepAnalytics(
+  stock: StockQuote | null | undefined,
+  options?: QuoteEligibilityOptions
+): boolean {
+  return isQuoteEligibleForAnalytics(stock, options) && Boolean(stock && stock.analyticsAvailable !== false);
+}
+
+/**
+ * Marks previously displayed live (non-demo, non-closed, non-unavailable) quotes as STALE
+ * after a snapshot refresh fails so UI never leaves failed quotes misleadingly labeled LIVE.
+ * Preserves the last genuine price and original upstream market timestamp for display.
+ */
+export function markQuotesStaleAfterRefreshFailure(
+  stocks: StockQuote[],
+  reason = 'Snapshot refresh failed — showing last genuine price (stale).',
+  checkedAt?: string
+): StockQuote[] {
+  return stocks.map(s => {
+    if (s.isDemoData !== false) return s;
+    if (s.dataAvailable === false || s.feedStatus === 'UNAVAILABLE') return s;
+    if (s.feedStatus === 'MARKET_CLOSED') return s;
+    if (s.feedStatus === 'STALE') return s;
+    return {
+      ...s,
+      feedStatus: 'STALE',
+      analyticsAvailable: false,
+      serverCheckedAt: checkedAt || s.serverCheckedAt,
+      analyticsNotice: reason
+    };
+  });
+}
+
+/**
+ * Marks previously displayed live indices as STALE after a snapshot refresh fails.
+ * Preserves the last genuine price and original upstream market timestamp for display.
+ */
+export function markIndicesStaleAfterRefreshFailure(
+  indices: MarketIndexSummary[],
+  checkedAt?: string
+): MarketIndexSummary[] {
+  return indices.map(idx => {
+    if (idx.isDemoData !== false) return idx;
+    if (idx.dataAvailable === false || idx.feedStatus === 'UNAVAILABLE') return idx;
+    if (idx.feedStatus === 'MARKET_CLOSED') return idx;
+    if (idx.feedStatus === 'STALE') return idx;
+    return {
+      ...idx,
+      feedStatus: 'STALE',
+      serverCheckedAt: checkedAt || idx.serverCheckedAt
+    };
+  });
+}
+
 /**
  * Computes real breadth and sentiment dynamically from the returned tracked securities.
- * Never hardcodes tone labels or returns synthetic fallback percentages.
+ * Never hardcodes tone labels, excludes stale/unavailable quotes, and preserves valid last-close prices when closed.
  */
-export function calculateMarketBreadthAndSentiment(stocks: StockQuote[]): MarketBreadthAndSentiment {
+export function calculateMarketBreadthAndSentiment(
+  stocks: StockQuote[],
+  options?: QuoteEligibilityOptions
+): MarketBreadthAndSentiment {
   const totalTracked = stocks.length;
-  const quoted = stocks.filter(s => s.dataAvailable !== false && Number.isFinite(s.lastPrice) && s.lastPrice > 0);
+  const quoted = stocks.filter(s => isQuoteEligibleForAnalytics(s, options));
   const unavailableCount = totalTracked - quoted.length;
 
   let advances = 0;
@@ -332,7 +416,7 @@ export function calculateMarketBreadthAndSentiment(stocks: StockQuote[]): Market
     }
   }
 
-  const analyzed = quoted.filter(s => s.analyticsAvailable !== false);
+  const analyzed = quoted.filter(s => isStockEligibleForDeepAnalytics(s, options));
   const bullishBias = analyzed.filter(s => s.bias === 'BULLISH').length;
   const bearishBias = analyzed.filter(s => s.bias === 'BEARISH').length;
   const neutralBias = analyzed.length - bullishBias - bearishBias;
@@ -388,11 +472,14 @@ export function calculateMarketBreadthAndSentiment(stocks: StockQuote[]): Market
 }
 
 /**
- * Derives dynamic sector performance strictly from the active securities list.
- * Never fabricates sector returns or NIFTY index weights.
+ * Derives dynamic sector performance strictly from eligible active securities.
+ * Never fabricates sector returns or NIFTY index weights; excludes stale/unavailable quotes.
  */
-export function deriveSectorsFromStocks(stocks: StockQuote[]): SectorSummary[] {
-  const quoted = stocks.filter(s => s.dataAvailable !== false && Number.isFinite(s.lastPrice) && s.lastPrice > 0);
+export function deriveSectorsFromStocks(
+  stocks: StockQuote[],
+  options?: QuoteEligibilityOptions
+): SectorSummary[] {
+  const quoted = stocks.filter(s => isQuoteEligibleForAnalytics(s, options));
   if (quoted.length === 0) return [];
 
   const groups = new Map<string, StockQuote[]>();
@@ -412,7 +499,7 @@ export function deriveSectorsFromStocks(stocks: StockQuote[]): SectorSummary[] {
     const topGainer = sorted[0];
     const topLoser = sorted[sorted.length - 1];
 
-    const rvolMembers = members.filter(m => Number.isFinite(m.relativeVolume) && m.relativeVolume > 0 && m.analyticsAvailable !== false);
+    const rvolMembers = members.filter(m => Number.isFinite(m.relativeVolume) && m.relativeVolume > 0 && isStockEligibleForDeepAnalytics(m, options));
     const avgRvol = rvolMembers.length > 0
       ? Number((rvolMembers.reduce((sum, m) => sum + m.relativeVolume, 0) / rvolMembers.length).toFixed(2))
       : 0;
@@ -527,19 +614,31 @@ export function resolveCollectionFeedState(params: {
 }): MarketFeedState {
   if (params.dataSource === 'CSV_UPLOADED') return 'CSV_DATASET';
   if (params.dataSource === 'DEMO_SYNTHETIC') return 'DEMO_MODE';
+  const anyUnavailable =
+    params.stocks.length > 0 && params.stocks.every(s => s.dataAvailable === false) &&
+    params.indices.every(i => i.dataAvailable === false);
+  const anyStale = params.stocks.some(s => s.feedStatus === 'STALE') || params.indices.some(i => i.feedStatus === 'STALE');
+
   if (params.feedState && params.feedState !== 'DEMO_MODE') {
+    if (
+      anyUnavailable &&
+      (params.feedState === 'LIVE_QUOTES' || params.feedState === 'PERIODICALLY_REFRESHED' || params.feedState === 'CONNECTED_UPSTOX')
+    ) {
+      return 'DATA_UNAVAILABLE';
+    }
+    if (
+      anyStale &&
+      (params.feedState === 'LIVE_QUOTES' || params.feedState === 'PERIODICALLY_REFRESHED' || params.feedState === 'CONNECTED_UPSTOX')
+    ) {
+      return 'STALE_DATA';
+    }
     if (params.feedState === 'LIVE_QUOTES' && params.isPollingActive) {
       return 'PERIODICALLY_REFRESHED';
     }
     return params.feedState;
   }
 
-  const anyUnavailable =
-    params.stocks.length > 0 && params.stocks.every(s => s.dataAvailable === false) &&
-    params.indices.every(i => i.dataAvailable === false);
   if (anyUnavailable) return 'DATA_UNAVAILABLE';
-
-  const anyStale = params.stocks.some(s => s.feedStatus === 'STALE') || params.indices.some(i => i.feedStatus === 'STALE');
   if (anyStale) return 'STALE_DATA';
 
   const anyClosed = params.stocks.some(s => s.feedStatus === 'MARKET_CLOSED') || params.indices.some(i => i.feedStatus === 'MARKET_CLOSED');
@@ -631,7 +730,7 @@ export interface NormalizedChartCandle {
 
 export interface LightweightChartSeriesPayload {
   isIntraday: boolean;
-  candles: Array<{ time: string | number; open: number; high: number; low: number; close: number }>;
+  candles: Array<{ time: string | number; open: number; high: number; low: number; close: number; volume: number }>;
   volumes: Array<{ time: string | number; value: number; color: string }>;
   smas: Record<number, Array<{ time: string | number; value: number }>>;
 }
@@ -733,7 +832,8 @@ export function buildLightweightChartSeries(
     open: c.open,
     high: c.high,
     low: c.low,
-    close: c.close
+    close: c.close,
+    volume: c.volume
   }));
 
   const volumes = strict.map(c => ({
@@ -821,7 +921,11 @@ export function mergeStockQuotesPreservingCandles(
 
     // If quote refresh or another Worker isolate batch omits candles, preserve previously loaded valid candles
     if (sameMode && !incomingHasCandles && oldHasCandles) {
-      const nextHasValidQuote = next.dataAvailable !== false && Number.isFinite(next.lastPrice) && next.lastPrice > 0;
+      const nextHasValidQuote = isQuoteEligibleForAnalytics(next);
+      const nextIsStaleOrUnavailable =
+        next.feedStatus === 'STALE' ||
+        next.feedStatus === 'UNAVAILABLE' ||
+        next.dataAvailable === false;
       const baseVolume = nextHasValidQuote ? next.volume : old.volume;
       const baseChangePct = nextHasValidQuote ? next.changePercent : old.changePercent;
 
@@ -860,10 +964,11 @@ export function mergeStockQuotesPreservingCandles(
           score: old.score,
           activeOrderBlocks: old.activeOrderBlocks,
           liquidityLevels: old.liquidityLevels,
-          analyticsAvailable: old.analyticsAvailable,
+          // Never resurrect analyticsAvailable=true on a stale or unavailable incoming quote
+          analyticsAvailable: nextIsStaleOrUnavailable ? false : old.analyticsAvailable,
           candlesAvailable: old.candlesAvailable,
           candleCount: old.candleCount,
-          analyticsNotice: old.analyticsNotice
+          analyticsNotice: next.analyticsNotice || old.analyticsNotice
         });
       }
       continue;

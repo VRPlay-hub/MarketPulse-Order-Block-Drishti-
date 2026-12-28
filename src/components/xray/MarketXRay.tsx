@@ -4,7 +4,8 @@ import type { SectorSummary, StockQuote } from '../../types/market.js';
 import {
   formatPriceINR,
   formatSignedPercent,
-  getPriceChangeColorClass
+  getPriceChangeColorClass,
+  isQuoteEligibleForAnalytics
 } from '../../utils/marketFormat.js';
 
 interface MarketXRayProps {
@@ -21,7 +22,7 @@ export function MarketXRay({ sectors, stocks, onSelectStock }: MarketXRayProps) 
     ? stocks.filter(s => s.sector.toLowerCase().includes(selectedSectorName.toLowerCase()))
     : stocks;
 
-  const quotedStocks = stocks.filter(s => s.dataAvailable !== false && s.lastPrice > 0);
+  const quotedStocks = stocks.filter(s => isQuoteEligibleForAnalytics(s));
   const sortedSectors = [...sectors].sort((a, b) => b.changePercent - a.changePercent);
 
   // Distribution buckets for change %: < -2%, -2 to -1%, -1 to 0%, 0 to 1%, 1 to 2%, > 2%

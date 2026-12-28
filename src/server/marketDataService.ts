@@ -243,24 +243,39 @@ export function validateMarketCandles(candles: OHLCVCandle[]): {
   };
 }
 
+export interface FeedStalenessOptions {
+  /** Upstream broker response timestamp (e.g. Upstox `item.timestamp`) to distinguish inactive same-day instruments from stale feeds. */
+  brokerResponseTimestampMs?: number | null;
+  /** Optional override matching cached official session status. */
+  isMarketOpen?: boolean;
+  /** Optional IST trading date override (YYYY-MM-DD). */
+  istDateISO?: string;
+}
+
 /**
  * Checks feed staleness considering Indian Standard Time (Asia/Kolkata) market sessions.
+ * - Flags previous-IST-trading-day ticks during an open session as STALE regardless of broker response time.
+ * - Distinguishes same-day inactive instruments (older `last_trade_time`, fresh same-day `item.timestamp`) from stale broker responses.
  */
 export function checkFeedStaleness(
   lastTimestampMs: number | null,
-  currentDate: Date = new Date()
+  currentDate: Date = new Date(),
+  options?: FeedStalenessOptions
 ): {
   isStale: boolean;
+  isInactiveInstrument?: boolean;
   status: 'ACTIVE_LIVE' | 'SESSION_CLOSED' | 'FEED_STALE';
   latencyMs: number;
   lastTickTimeIST: string;
 } {
   const session = getMarketSessionInfo(currentDate);
+  const isOpen = options?.isMarketOpen ?? session.isOpen;
+  const currentISTDate = options?.istDateISO || session.istDateISO;
 
   if (lastTimestampMs === null || !Number.isFinite(lastTimestampMs) || lastTimestampMs <= 0) {
     return {
-      isStale: session.isOpen,
-      status: session.isOpen ? 'FEED_STALE' : 'SESSION_CLOSED',
+      isStale: isOpen,
+      status: isOpen ? 'FEED_STALE' : 'SESSION_CLOSED',
       latencyMs: 0,
       lastTickTimeIST: 'Unavailable'
     };
@@ -269,7 +284,7 @@ export function checkFeedStaleness(
   const latencyMs = Math.max(0, currentDate.getTime() - lastTimestampMs);
   const lastTickTimeIST = formatISTTimestamp(lastTimestampMs);
 
-  if (!session.isOpen) {
+  if (!isOpen) {
     return {
       isStale: false,
       status: 'SESSION_CLOSED',
@@ -278,7 +293,36 @@ export function checkFeedStaleness(
     };
   }
 
-  // During regular market hours, any upstream tick older than 60 seconds is flagged stale
+  const tickISTDate = formatISTDateISO(lastTimestampMs);
+  // A quote from a previous IST trading day during an active open session is ALWAYS stale
+  if (tickISTDate && currentISTDate && tickISTDate < currentISTDate) {
+    return {
+      isStale: true,
+      isInactiveInstrument: false,
+      status: 'FEED_STALE',
+      latencyMs,
+      lastTickTimeIST
+    };
+  }
+
+  // Distinguish an inactive same-day instrument from a stale broker response when item.timestamp is present
+  const brokerMs = options?.brokerResponseTimestampMs;
+  if (typeof brokerMs === 'number' && Number.isFinite(brokerMs) && brokerMs > 0) {
+    const brokerISTDate = formatISTDateISO(brokerMs);
+    const brokerLatencyMs = Math.max(0, currentDate.getTime() - brokerMs);
+    if (brokerISTDate === currentISTDate && brokerLatencyMs <= 60 * 1000 && tickISTDate === currentISTDate) {
+      const inactive = latencyMs > 60 * 1000;
+      return {
+        isStale: false,
+        isInactiveInstrument: inactive,
+        status: 'ACTIVE_LIVE',
+        latencyMs: inactive ? brokerLatencyMs : latencyMs,
+        lastTickTimeIST
+      };
+    }
+  }
+
+  // During regular market hours, any upstream tick older than 60 seconds without a fresh same-day broker timestamp is stale
   const isStale = latencyMs > 60 * 1000;
   return {
     isStale,
@@ -1551,16 +1595,21 @@ export class UpstoxMarketProvider implements IMarketDataProvider {
       const dayLow = typeof item.ohlc?.low === 'number' && item.ohlc.low > 0 ? Number(item.ohlc.low) : 0;
       const volume = typeof item.volume === 'number' && Number.isFinite(item.volume) && item.volume >= 0 ? Math.round(item.volume) : 0;
 
-      // Extract genuine upstream timestamp (never substitute server clock silently)
-      const upstreamMs =
-        parseUpstreamTimestampMs(item.last_trade_time) ??
-        parseUpstreamTimestampMs(item.timestamp);
+      // Extract genuine upstream timestamps (never substitute server clock silently)
+      const lastTradeMs = parseUpstreamTimestampMs(item.last_trade_time);
+      const brokerTsMs = parseUpstreamTimestampMs(item.timestamp);
+      const upstreamMs = lastTradeMs ?? brokerTsMs;
 
       if (upstreamMs !== null && (newestUpstreamMs === null || upstreamMs > newestUpstreamMs)) {
         newestUpstreamMs = upstreamMs;
       }
 
-      const staleness = checkFeedStaleness(upstreamMs);
+      const nowDate = new Date();
+      const staleness = checkFeedStaleness(upstreamMs, nowDate, {
+        brokerResponseTimestampMs: brokerTsMs,
+        isMarketOpen: session.isOpen,
+        istDateISO: session.istDateISO
+      });
       let feedStatus: StockQuote['feedStatus'] = 'LIVE';
       if (!session.isOpen) {
         feedStatus = 'MARKET_CLOSED';
@@ -1577,8 +1626,12 @@ export class UpstoxMarketProvider implements IMarketDataProvider {
         symbol,
         currentVolume: volume,
         changePercent,
-        candles: cachedCandles
+        candles: cachedCandles,
+        nowMs: nowDate.getTime(),
+        sessionState: session.sessionState,
+        istDateISO: session.istDateISO
       });
+      const isStaleQuote = feedStatus === 'STALE';
 
       results.push({
         symbol,
@@ -1604,10 +1657,12 @@ export class UpstoxMarketProvider implements IMarketDataProvider {
         candles1D: cachedCandles,
         isDemoData: false,
         dataAvailable: true,
-        analyticsAvailable: analytics.analyticsAvailable,
+        analyticsAvailable: isStaleQuote ? false : analytics.analyticsAvailable,
         candlesAvailable: analytics.candlesAvailable,
         candleCount: analytics.candleCount,
-        analyticsNotice: analytics.analyticsNotice,
+        analyticsNotice: isStaleQuote
+          ? `Quote timestamp is stale (${staleness.lastTickTimeIST}); excluded from live market analytics.`
+          : analytics.analyticsNotice,
         feedStatus,
         lastUpdated: upstreamMs ? formatISTTimestamp(upstreamMs) : 'Timestamp unavailable',
         marketTimestamp: upstreamMs ? new Date(upstreamMs).toISOString() : undefined,
@@ -2066,15 +2121,19 @@ export class UpstoxMarketProvider implements IMarketDataProvider {
           : 0;
         const changePercent = prevClose > 0 ? Number(((change / prevClose) * 100).toFixed(2)) : 0;
 
-        const upstreamMs =
-          parseUpstreamTimestampMs(item.last_trade_time) ??
-          parseUpstreamTimestampMs(item.timestamp);
+        const lastTradeMs = parseUpstreamTimestampMs(item.last_trade_time);
+        const brokerTsMs = parseUpstreamTimestampMs(item.timestamp);
+        const upstreamMs = lastTradeMs ?? brokerTsMs;
 
         if (upstreamMs !== null && (newestUpstreamMs === null || upstreamMs > newestUpstreamMs)) {
           newestUpstreamMs = upstreamMs;
         }
 
-        const staleness = checkFeedStaleness(upstreamMs);
+        const staleness = checkFeedStaleness(upstreamMs, new Date(), {
+          brokerResponseTimestampMs: brokerTsMs,
+          isMarketOpen: session.isOpen,
+          istDateISO: session.istDateISO
+        });
         let feedStatus: MarketIndexSummary['feedStatus'] = 'LIVE';
         if (!session.isOpen) feedStatus = 'MARKET_CLOSED';
         else if (staleness.isStale) feedStatus = 'STALE';
@@ -2271,15 +2330,19 @@ export class UpstoxMarketProvider implements IMarketDataProvider {
           : 0;
         const changePercent = prevClose > 0 ? Number(((change / prevClose) * 100).toFixed(2)) : 0;
 
-        const upstreamMs =
-          parseUpstreamTimestampMs(item.last_trade_time) ??
-          parseUpstreamTimestampMs(item.timestamp);
+        const lastTradeMs = parseUpstreamTimestampMs(item.last_trade_time);
+        const brokerTsMs = parseUpstreamTimestampMs(item.timestamp);
+        const upstreamMs = lastTradeMs ?? brokerTsMs;
 
         if (upstreamMs !== null && (newestMs === null || upstreamMs > newestMs)) {
           newestMs = upstreamMs;
         }
 
-        const staleness = checkFeedStaleness(upstreamMs);
+        const staleness = checkFeedStaleness(upstreamMs, new Date(), {
+          brokerResponseTimestampMs: brokerTsMs,
+          isMarketOpen,
+          istDateISO: sessionInfo.istDateISO
+        });
         let feedStatus: MarketIndexSummary['feedStatus'] = 'LIVE';
         if (!isMarketOpen) feedStatus = 'MARKET_CLOSED';
         else if (staleness.isStale) feedStatus = 'STALE';
@@ -2390,15 +2453,20 @@ export class UpstoxMarketProvider implements IMarketDataProvider {
       const dayLow = typeof item.ohlc?.low === 'number' && item.ohlc.low > 0 ? Number(item.ohlc.low) : 0;
       const volume = typeof item.volume === 'number' && Number.isFinite(item.volume) && item.volume >= 0 ? Math.round(item.volume) : 0;
 
-      const upstreamMs =
-        parseUpstreamTimestampMs(item.last_trade_time) ??
-        parseUpstreamTimestampMs(item.timestamp);
+      const lastTradeMs = parseUpstreamTimestampMs(item.last_trade_time);
+      const brokerTsMs = parseUpstreamTimestampMs(item.timestamp);
+      const upstreamMs = lastTradeMs ?? brokerTsMs;
 
       if (upstreamMs !== null && (newestUpstreamMs === null || upstreamMs > newestUpstreamMs)) {
         newestUpstreamMs = upstreamMs;
       }
 
-      const staleness = checkFeedStaleness(upstreamMs);
+      const nowDate = new Date();
+      const staleness = checkFeedStaleness(upstreamMs, nowDate, {
+        brokerResponseTimestampMs: brokerTsMs,
+        isMarketOpen,
+        istDateISO: sessionInfo.istDateISO
+      });
       let feedStatus: StockQuote['feedStatus'] = 'LIVE';
       if (!isMarketOpen) feedStatus = 'MARKET_CLOSED';
       else if (staleness.isStale) feedStatus = 'STALE';
@@ -2411,8 +2479,12 @@ export class UpstoxMarketProvider implements IMarketDataProvider {
         symbol,
         currentVolume: volume,
         changePercent,
-        candles: cachedCandles
+        candles: cachedCandles,
+        nowMs: nowDate.getTime(),
+        sessionState: cachedSessionStatus?.state || sessionInfo.sessionState,
+        istDateISO: sessionInfo.istDateISO
       });
+      const isStaleQuote = feedStatus === 'STALE';
 
       quotes.push({
         symbol,
@@ -2438,10 +2510,12 @@ export class UpstoxMarketProvider implements IMarketDataProvider {
         candles1D: cachedCandles,
         isDemoData: false,
         dataAvailable: true,
-        analyticsAvailable: analytics.analyticsAvailable,
+        analyticsAvailable: isStaleQuote ? false : analytics.analyticsAvailable,
         candlesAvailable: analytics.candlesAvailable,
         candleCount: analytics.candleCount,
-        analyticsNotice: analytics.analyticsNotice,
+        analyticsNotice: isStaleQuote
+          ? `Quote timestamp is stale (${staleness.lastTickTimeIST}); excluded from live market analytics.`
+          : analytics.analyticsNotice,
         feedStatus,
         lastUpdated: upstreamMs ? formatISTTimestamp(upstreamMs) : 'Timestamp unavailable',
         marketTimestamp: upstreamMs ? new Date(upstreamMs).toISOString() : undefined,

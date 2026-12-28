@@ -22,6 +22,8 @@ import {
   formatSignedPercent,
   getFeedStateDisplay,
   getPriceChangeColorClass,
+  isQuoteEligibleForAnalytics,
+  isStockEligibleForDeepAnalytics,
   type MarketFeedState
 } from '../../utils/marketFormat.js';
 
@@ -84,8 +86,8 @@ export function OverviewDashboard({
     'Unavailable';
 
   const breadth = calculateMarketBreadthAndSentiment(stocks);
-  const quotedStocks = stocks.filter(s => s.dataAvailable !== false && Number.isFinite(s.lastPrice) && s.lastPrice > 0);
-  const analyzedStocks = quotedStocks.filter(s => s.analyticsAvailable !== false);
+  const quotedStocks = stocks.filter(s => isQuoteEligibleForAnalytics(s));
+  const analyzedStocks = quotedStocks.filter(s => isStockEligibleForDeepAnalytics(s));
 
   const bullishStocks = analyzedStocks
     .filter(s => s.bias === 'BULLISH')

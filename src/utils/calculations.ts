@@ -9,6 +9,8 @@ import type {
   JournalTrade,
   TimeFrame
 } from '../types/market.js';
+import { formatISTDateISO } from './marketFormat.ts';
+import { normalizeSessionLifecycleState } from './marketSync.ts';
 
 /**
  * Calculates percentage change between current price and previous close.
@@ -289,51 +291,244 @@ export function detectOrderBlocks(
   return zones;
 }
 
+export interface DailyReferenceResolution {
+  prevDayCandle: OHLCVCandle | null;
+  currentSessionCandle: OHLCVCandle | null;
+  referenceLabel: 'PREV_COMPLETED_SESSION' | 'LATEST_COMPLETED_SESSION_NO_LIVE_BAR' | 'PRIOR_TO_LATEST_SESSION';
+  prevDayDateISO: string | null;
+  currentSessionDateISO: string | null;
+  /** True only when a genuine current-session candle exists to evaluate sweeps against prevDayCandle. */
+  canEvaluateSweep: boolean;
+}
+
+function extractCandleISTDateISO(candle: OHLCVCandle | null | undefined): string | null {
+  if (!candle) return null;
+  if (typeof candle.timestamp === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(candle.timestamp.trim())) {
+    return candle.timestamp.trim();
+  }
+  if (typeof candle.timeUnix === 'number' && Number.isFinite(candle.timeUnix) && candle.timeUnix > 0) {
+    const iso = formatISTDateISO(candle.timeUnix * 1000);
+    return /^\d{4}-\d{2}-\d{2}$/.test(iso) ? iso : null;
+  }
+  if (typeof candle.timestamp === 'string' && candle.timestamp.trim() !== '') {
+    const parsed = Date.parse(candle.timestamp);
+    if (Number.isFinite(parsed) && parsed > 0) {
+      const iso = formatISTDateISO(parsed);
+      return /^\d{4}-\d{2}-\d{2}$/.test(iso) ? iso : null;
+    }
+  }
+  return null;
+}
+
 /**
- * Detects liquidity reference levels: Swing Highs/Lows, Previous Day High/Low, and Sweeps.
+ * Selects the genuine Previous Day High/Low (PDH/PDL) reference candle using IST trading dates.
+ * Handles weekends, exchange holidays, missing trading days, and developing vs completed sessions:
+ * - Active open session with today's developing candle: uses latest completed session before today, sweeps evaluated against today.
+ * - Active open session without today's developing candle: uses latest completed session before today, does NOT reuse prior day's sweep.
+ * - Pre-open session: uses latest completed session prior to today, does NOT evaluate sweeps.
+ * - Closed/weekend/holiday session: anchors PDH/PDL consistently to the session prior to the chart's latest trading session.
+ */
+export function resolveDailyReferenceCandles(
+  candles: OHLCVCandle[],
+  options?: {
+    nowMs?: number;
+    sessionState?: string | null;
+    istDateISO?: string;
+  }
+): DailyReferenceResolution {
+  if (!candles || candles.length === 0) {
+    return {
+      prevDayCandle: null,
+      currentSessionCandle: null,
+      referenceLabel: 'PRIOR_TO_LATEST_SESSION',
+      prevDayDateISO: null,
+      currentSessionDateISO: null,
+      canEvaluateSweep: false
+    };
+  }
+
+  const normalizedState = options?.sessionState ? normalizeSessionLifecycleState(options.sessionState) : null;
+  const isActiveOpen = normalizedState === 'MARKET_OPEN';
+  const todayIST = options?.istDateISO && /^\d{4}-\d{2}-\d{2}$/.test(options.istDateISO)
+    ? options.istDateISO
+    : options?.nowMs !== undefined && Number.isFinite(options.nowMs)
+    ? formatISTDateISO(options.nowMs)
+    : null;
+
+  const dated = candles
+    .map(candle => ({ candle, dateISO: extractCandleISTDateISO(candle) }))
+    .filter((entry): entry is { candle: OHLCVCandle; dateISO: string } => entry.dateISO !== null)
+    .sort((a, b) => a.dateISO.localeCompare(b.dateISO));
+
+  if (dated.length === 0) {
+    const latest = candles[candles.length - 1] ?? null;
+    const prev = candles.length >= 2 ? candles[candles.length - 2] : null;
+    return {
+      prevDayCandle: prev,
+      currentSessionCandle: latest,
+      referenceLabel: 'PRIOR_TO_LATEST_SESSION',
+      prevDayDateISO: null,
+      currentSessionDateISO: null,
+      canEvaluateSweep: Boolean(prev && latest)
+    };
+  }
+
+  // Deduplicate by IST trading date, preserving the latest candle per trading date
+  const byDate = new Map<string, OHLCVCandle>();
+  for (const entry of dated) {
+    byDate.set(entry.dateISO, entry.candle);
+  }
+  const uniqueDates = Array.from(byDate.keys()).sort();
+
+  // Active OPEN session: never fall back to candles[length - 2] when today's developing bar is absent
+  if (isActiveOpen && todayIST) {
+    const todayCandle = byDate.get(todayIST) ?? null;
+    const priorDates = uniqueDates.filter(d => d < todayIST);
+    const prevDate = priorDates.length > 0 ? priorDates[priorDates.length - 1] : null;
+    const prevDayCandle = prevDate ? byDate.get(prevDate) ?? null : null;
+
+    if (todayCandle) {
+      return {
+        prevDayCandle,
+        currentSessionCandle: todayCandle,
+        referenceLabel: 'PREV_COMPLETED_SESSION',
+        prevDayDateISO: prevDate,
+        currentSessionDateISO: todayIST,
+        canEvaluateSweep: Boolean(prevDayCandle && todayCandle)
+      };
+    }
+
+    return {
+      prevDayCandle,
+      currentSessionCandle: null,
+      referenceLabel: 'LATEST_COMPLETED_SESSION_NO_LIVE_BAR',
+      prevDayDateISO: prevDate,
+      currentSessionDateISO: null,
+      canEvaluateSweep: false
+    };
+  }
+
+  // Pre-open session: reference the latest completed session prior to today; no live sweep evaluation
+  if (normalizedState === 'PRE_OPEN' && todayIST) {
+    const priorDates = uniqueDates.filter(d => d < todayIST);
+    const latestCompleted = priorDates.length > 0 ? priorDates[priorDates.length - 1] : null;
+    return {
+      prevDayCandle: latestCompleted ? byDate.get(latestCompleted) ?? null : null,
+      currentSessionCandle: null,
+      referenceLabel: 'LATEST_COMPLETED_SESSION_NO_LIVE_BAR',
+      prevDayDateISO: latestCompleted,
+      currentSessionDateISO: null,
+      canEvaluateSweep: false
+    };
+  }
+
+  // Closed / weekend / holiday / unspecified: consistently reference session prior to chart's latest trading session
+  if (uniqueDates.length < 2) {
+    const onlyDate = uniqueDates[0] ?? null;
+    return {
+      prevDayCandle: null,
+      currentSessionCandle: onlyDate ? byDate.get(onlyDate) ?? null : null,
+      referenceLabel: 'PRIOR_TO_LATEST_SESSION',
+      prevDayDateISO: null,
+      currentSessionDateISO: onlyDate,
+      canEvaluateSweep: false
+    };
+  }
+
+  const latestDate = uniqueDates[uniqueDates.length - 1];
+  const prevDate = uniqueDates[uniqueDates.length - 2];
+  const latestCandle = byDate.get(latestDate) ?? null;
+  const prevDayCandle = byDate.get(prevDate) ?? null;
+
+  return {
+    prevDayCandle,
+    currentSessionCandle: latestCandle,
+    referenceLabel: 'PRIOR_TO_LATEST_SESSION',
+    prevDayDateISO: prevDate,
+    currentSessionDateISO: latestDate,
+    canEvaluateSweep: Boolean(prevDayCandle && latestCandle)
+  };
+}
+
+/**
+ * Detects liquidity reference levels: Swing Highs/Lows, Previous Day High/Low (IST trading-date-aware), and Sweeps.
  */
 export function detectLiquidityLevels(
   candles: OHLCVCandle[],
   symbol: string = 'SECURITY',
   tolerancePct: number = 0.15,
-  options?: { includePrevBarAsPD?: boolean }
+  options?: {
+    includePrevBarAsPD?: boolean;
+    nowMs?: number;
+    sessionState?: string | null;
+    istDateISO?: string;
+  }
 ): LiquidityLevel[] {
   if (!candles || candles.length < 3) return [];
 
   const includePrevBarAsPD = options?.includePrevBarAsPD ?? true;
   const levels: LiquidityLevel[] = [];
-  const latestIndex = candles.length - 1;
-  const currentCandle = candles[latestIndex];
-  const prevDay = candles[latestIndex - 1];
 
-  // Previous Day High & Low (only on daily/weekly reference series)
-  if (includePrevBarAsPD && prevDay) {
-    const isPdhSwept = currentCandle.high > prevDay.high && currentCandle.close <= prevDay.high;
-    const isPdlSwept = currentCandle.low < prevDay.low && currentCandle.close >= prevDay.low;
-
-    levels.push({
-      id: `LIQ-PDH-${symbol}`,
-      symbol,
-      levelType: 'PREV_DAY_HIGH',
-      price: prevDay.high,
-      timestamp: prevDay.timestamp,
-      isSwept: isPdhSwept,
-      sweptTimestamp: isPdhSwept ? currentCandle.timestamp : undefined,
-      description: `Previous day high (PDH) resistance zone at Rs. ${prevDay.high.toFixed(2)}`,
-      status: isPdhSwept ? 'SWEPT' : 'ACTIVE'
+  // Previous Day High & Low (only on daily reference series, resolved by IST trading date)
+  if (includePrevBarAsPD) {
+    const ref = resolveDailyReferenceCandles(candles, {
+      nowMs: options?.nowMs,
+      sessionState: options?.sessionState,
+      istDateISO: options?.istDateISO
     });
+    const prevDay = ref.prevDayCandle;
+    const currentCandle = ref.currentSessionCandle;
 
-    levels.push({
-      id: `LIQ-PDL-${symbol}`,
-      symbol,
-      levelType: 'PREV_DAY_LOW',
-      price: prevDay.low,
-      timestamp: prevDay.timestamp,
-      isSwept: isPdlSwept,
-      sweptTimestamp: isPdlSwept ? currentCandle.timestamp : undefined,
-      description: `Previous day low (PDL) buy-side liquidity zone at Rs. ${prevDay.low.toFixed(2)}`,
-      status: isPdlSwept ? 'SWEPT' : 'ACTIVE'
-    });
+    if (prevDay) {
+      const isPdhSwept = Boolean(
+        ref.canEvaluateSweep &&
+        currentCandle &&
+        currentCandle.high > prevDay.high &&
+        currentCandle.close <= prevDay.high
+      );
+      const isPdlSwept = Boolean(
+        ref.canEvaluateSweep &&
+        currentCandle &&
+        currentCandle.low < prevDay.low &&
+        currentCandle.close >= prevDay.low
+      );
+
+      const dateTag = ref.prevDayDateISO ? ` — ${ref.prevDayDateISO}` : '';
+      const sessionSuffix =
+        ref.referenceLabel === 'LATEST_COMPLETED_SESSION_NO_LIVE_BAR'
+          ? ' (awaiting current session candle)'
+          : ref.referenceLabel === 'PRIOR_TO_LATEST_SESSION' && ref.currentSessionDateISO
+          ? ` (prior to ${ref.currentSessionDateISO})`
+          : '';
+      const prefix =
+        ref.referenceLabel === 'PRIOR_TO_LATEST_SESSION'
+          ? 'Prior session'
+          : 'Previous day';
+
+      levels.push({
+        id: `LIQ-PDH-${symbol}`,
+        symbol,
+        levelType: 'PREV_DAY_HIGH',
+        price: prevDay.high,
+        timestamp: ref.prevDayDateISO || prevDay.timestamp,
+        isSwept: isPdhSwept,
+        sweptTimestamp: isPdhSwept && currentCandle ? (ref.currentSessionDateISO || currentCandle.timestamp) : undefined,
+        description: `${prefix} high (PDH${dateTag}) resistance zone at Rs. ${prevDay.high.toFixed(2)}${sessionSuffix}`,
+        status: isPdhSwept ? 'SWEPT' : 'ACTIVE'
+      });
+
+      levels.push({
+        id: `LIQ-PDL-${symbol}`,
+        symbol,
+        levelType: 'PREV_DAY_LOW',
+        price: prevDay.low,
+        timestamp: ref.prevDayDateISO || prevDay.timestamp,
+        isSwept: isPdlSwept,
+        sweptTimestamp: isPdlSwept && currentCandle ? (ref.currentSessionDateISO || currentCandle.timestamp) : undefined,
+        description: `${prefix} low (PDL${dateTag}) buy-side liquidity zone at Rs. ${prevDay.low.toFixed(2)}${sessionSuffix}`,
+        status: isPdlSwept ? 'SWEPT' : 'ACTIVE'
+      });
+    }
   }
 
   // Scan for swing highs and lows (3-candle pivot)
@@ -632,8 +827,11 @@ export function deriveStockAnalyticsFromCandles(params: {
   currentVolume: number;
   changePercent: number;
   candles: OHLCVCandle[];
+  nowMs?: number;
+  sessionState?: string | null;
+  istDateISO?: string;
 }): DerivedCandleAnalytics {
-  const { symbol, currentVolume, changePercent, candles } = params;
+  const { symbol, currentVolume, changePercent, candles, nowMs, sessionState, istDateISO } = params;
 
   if (!candles || candles.length === 0) {
     return {
@@ -674,7 +872,12 @@ export function deriveStockAnalyticsFromCandles(params: {
   const trendRaw = deriveTrendFromCandles(candles);
 
   const activeOrderBlocks = detectOrderBlocks(candles, { symbol, timeframe: '1D' });
-  const liquidityLevels = detectLiquidityLevels(candles, symbol);
+  const liquidityLevels = detectLiquidityLevels(candles, symbol, 0.15, {
+    includePrevBarAsPD: true,
+    nowMs,
+    sessionState,
+    istDateISO
+  });
 
   const hasBullOB = activeOrderBlocks.some(o => o.direction === 'BULLISH_DEMAND' && o.status !== 'INVALIDATED');
   const hasBearOB = activeOrderBlocks.some(o => o.direction === 'BEARISH_SUPPLY' && o.status !== 'INVALIDATED');

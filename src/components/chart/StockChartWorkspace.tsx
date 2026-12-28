@@ -548,9 +548,10 @@ export function StockChartWorkspace({
   const activeLiquidityLevels = useMemo(() => {
     if (!currentStock || activeCandles.length < 3) return [];
     return detectLiquidityLevels(activeCandles, currentStock.symbol, 0.15, {
-      includePrevBarAsPD: !isIntraday
+      includePrevBarAsPD: timeframe === '1D',
+      sessionState: normalizedSession
     });
-  }, [activeCandles, currentStock, isIntraday]);
+  }, [activeCandles, currentStock, timeframe, normalizedSession]);
 
   const hasCandles = chartSeries.candles.length > 0;
 

@@ -34,6 +34,9 @@ import {
 import {
   deriveSectorsFromStocks,
   getMarketSessionInfo,
+  isQuoteEligibleForAnalytics,
+  markIndicesStaleAfterRefreshFailure,
+  markQuotesStaleAfterRefreshFailure,
   mergeStockQuotesPreservingCandles,
   resolveCollectionFeedState,
   type MarketFeedState
@@ -278,7 +281,13 @@ export default function App() {
               const merged = mergeStockQuotesPreservingCandles(
                 prev,
                 hydrated,
-                deriveStockAnalyticsFromCandles
+                p =>
+                  deriveStockAnalyticsFromCandles({
+                    ...p,
+                    nowMs: Date.now(),
+                    sessionState: sessionStatusRef.current?.state ?? getMarketSessionInfo().sessionState,
+                    istDateISO: sessionStatusRef.current?.istDateISO ?? getMarketSessionInfo().istDateISO
+                  })
               );
               const loadedCount = merged.filter(s => s.candlesAvailable === true).length;
               setCandleLoadState({
@@ -400,7 +409,13 @@ export default function App() {
           const baseMerged = mergeStockQuotesPreservingCandles(
             prev,
             latestQuotes,
-            deriveStockAnalyticsFromCandles
+            p =>
+              deriveStockAnalyticsFromCandles({
+                ...p,
+                nowMs,
+                sessionState: snapshot.session?.state ?? sessionStatusRef.current?.state ?? getMarketSessionInfo().sessionState,
+                istDateISO: snapshot.session?.istDateISO ?? sessionStatusRef.current?.istDateISO ?? getMarketSessionInfo().istDateISO
+              })
           );
           mergedSnapshot = baseMerged.map(item => {
             if (item.dataAvailable === false) {
@@ -425,6 +440,7 @@ export default function App() {
           if (!existing || !existing.candlesAvailable) {
             return q;
           }
+          const qEligible = isQuoteEligibleForAnalytics(q);
           return {
             ...existing,
             lastPrice: q.lastPrice,
@@ -436,7 +452,8 @@ export default function App() {
             changePercent: q.changePercent,
             volume: q.volume,
             dataAvailable: true,
-            analyticsAvailable: existing.candlesAvailable,
+            analyticsAvailable: qEligible ? existing.candlesAvailable : false,
+            analyticsNotice: q.analyticsNotice || existing.analyticsNotice,
             feedStatus: q.feedStatus,
             lastUpdated: q.lastUpdated,
             marketTimestamp: q.marketTimestamp,
@@ -534,6 +551,14 @@ export default function App() {
       if (controller.signal.aborted || err instanceof ApiAuthError) {
         return; // Global auth failure handler locks the screen or abort was intentional
       }
+      const checkedAt = getMarketSessionInfo().istFullDisplay;
+      const failureReason =
+        err instanceof MarketApiError && err.status === 429
+          ? 'Rate limited during quote refresh — showing last genuine price (stale).'
+          : err instanceof MarketApiError && (err.status === 401 || err.status === 403)
+          ? 'Broker authentication failed — showing last genuine price (stale).'
+          : 'Snapshot refresh failed — showing last genuine price (stale).';
+
       if (err instanceof MarketApiError && err.status === 429) {
         const delayMs = computeBackoffDelayMs(snapshotRetryAttemptRef.current++, {
           retryAfterSeconds: err.retryAfterSeconds ?? null,
@@ -541,8 +566,13 @@ export default function App() {
           maxDelayMs: 300000
         });
         snapshotBackoffUntilMsRef.current = Date.now() + delayMs;
+        setStocks(prev => markQuotesStaleAfterRefreshFailure(prev, failureReason, checkedAt));
+        setIndices(prev => markIndicesStaleAfterRefreshFailure(prev, checkedAt));
+        setFeedState(prev => (prev === 'DEMO_MODE' || prev === 'CSV_DATASET' || prev === 'MARKET_CLOSED' ? prev : 'STALE_DATA'));
       } else if (err instanceof MarketApiError && (err.status === 401 || err.status === 403)) {
         setIsUpstoxAuthExpired(true);
+        setStocks(prev => markQuotesStaleAfterRefreshFailure(prev, failureReason, checkedAt));
+        setIndices(prev => markIndicesStaleAfterRefreshFailure(prev, checkedAt));
         setFeedState('DATA_UNAVAILABLE');
       } else {
         const delayMs = computeBackoffDelayMs(snapshotRetryAttemptRef.current++, {
@@ -550,6 +580,9 @@ export default function App() {
           maxDelayMs: 60000
         });
         snapshotBackoffUntilMsRef.current = Date.now() + delayMs;
+        setStocks(prev => markQuotesStaleAfterRefreshFailure(prev, failureReason, checkedAt));
+        setIndices(prev => markIndicesStaleAfterRefreshFailure(prev, checkedAt));
+        setFeedState(prev => (prev === 'DEMO_MODE' || prev === 'CSV_DATASET' || prev === 'MARKET_CLOSED' ? prev : 'STALE_DATA'));
       }
       console.error('Failed to load market snapshot:', err);
     } finally {
@@ -873,8 +906,11 @@ export default function App() {
     return () => window.clearInterval(timer);
   }, [isPollingEligible, refreshIntervalSec, isUpstoxAuthExpired, loadProtectedMarketData]);
 
-  // Dynamic sectors derived strictly from active stocks list (never hardcoded MOCK_SECTORS in production)
-  const derivedSectors = useMemo(() => deriveSectorsFromStocks(stocks), [stocks]);
+  // Dynamic sectors derived strictly from eligible active stocks list (never hardcoded MOCK_SECTORS in production)
+  const derivedSectors = useMemo(
+    () => deriveSectorsFromStocks(stocks, { isMarketOpen: Boolean(sessionStatus?.isOpen) }),
+    [stocks, sessionStatus?.isOpen]
+  );
 
   // Derive genuine displayed market timestamp — never show "Awaiting first quote" when valid quotes/indices exist
   const effectiveLastMarketTimestamp = useMemo(() => {

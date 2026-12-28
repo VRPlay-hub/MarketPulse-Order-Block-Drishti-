@@ -15,7 +15,9 @@ import {
   formatPriceINR,
   formatSignedPercent,
   getPriceChangeColorClass,
-  getScoreColorClass
+  getScoreColorClass,
+  isQuoteEligibleForAnalytics,
+  isStockEligibleForDeepAnalytics
 } from '../../utils/marketFormat.js';
 import { PriceFlash } from '../common/PriceFlash.tsx';
 
@@ -58,10 +60,9 @@ export function MarketScanner({
 
       const matchSector = selectedSector === 'ALL' || stock.sector === selectedSector;
       const matchBias = selectedBias === 'ALL' || stock.bias === selectedBias;
-      const matchRelVol = minRelVol === 0 || (stock.analyticsAvailable !== false && stock.relativeVolume >= minRelVol);
-
-      const hasValidQuote = stock.dataAvailable !== false && stock.lastPrice > 0;
-      const hasValidAnalytics = hasValidQuote && stock.analyticsAvailable !== false;
+      const hasValidQuote = isQuoteEligibleForAnalytics(stock);
+      const hasValidAnalytics = isStockEligibleForDeepAnalytics(stock);
+      const matchRelVol = minRelVol === 0 || (hasValidAnalytics && stock.relativeVolume >= minRelVol);
 
       // Preset filters
       let matchPreset = true;
@@ -79,12 +80,12 @@ export function MarketScanner({
     }).sort((a, b) => {
       const aValid =
         sortField === 'score' || sortField === 'relativeVolume' || sortField === 'volatilityPercent'
-          ? a.dataAvailable !== false && a.analyticsAvailable !== false
-          : a.dataAvailable !== false && a.lastPrice > 0;
+          ? isStockEligibleForDeepAnalytics(a)
+          : isQuoteEligibleForAnalytics(a);
       const bValid =
         sortField === 'score' || sortField === 'relativeVolume' || sortField === 'volatilityPercent'
-          ? b.dataAvailable !== false && b.analyticsAvailable !== false
-          : b.dataAvailable !== false && b.lastPrice > 0;
+          ? isStockEligibleForDeepAnalytics(b)
+          : isQuoteEligibleForAnalytics(b);
       if (aValid !== bValid) return aValid ? -1 : 1;
 
       let valA: any = a[sortField];
