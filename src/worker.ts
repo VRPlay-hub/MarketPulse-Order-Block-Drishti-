@@ -348,10 +348,50 @@ export function createWorkerHandler(authOptions?: VerifyAuthOptions) {
             return jsonResponse(request, env, {
               success: true,
               data: report
-            }, 200, { 'Cache-Control': 'no-store' });
+            }, 200, { 'Cache-Control': 'private, no-store', 'X-Content-Type-Options': 'nosniff' });
           } catch (error) {
             const msg = error instanceof Error ? error.message : 'Failed to run feed diagnostics';
-            return jsonResponse(request, env, { success: false, error: msg }, 500, { 'Cache-Control': 'no-store' });
+            return jsonResponse(request, env, { success: false, error: msg }, 500, { 'Cache-Control': 'private, no-store', 'X-Content-Type-Options': 'nosniff' });
+          }
+        }
+
+        // GET /api/market/diagnostics/isolated - Owner-only single-request probe (strict target allowlist, zero auto-retry)
+        if (pathname === '/api/market/diagnostics/isolated' && request.method === 'GET') {
+          const allowedTargets = new Set(['reliance_quote', 'reliance_daily', 'reliance_intraday_15m']);
+          const rawTarget = (url.searchParams.get('target') || '').trim();
+          if (!allowedTargets.has(rawTarget)) {
+            return jsonResponse(
+              request,
+              env,
+              {
+                success: false,
+                error: 'Invalid diagnostic target. Allowed values: reliance_quote, reliance_daily, reliance_intraday_15m.'
+              },
+              400,
+              { 'Cache-Control': 'private, no-store', 'X-Content-Type-Options': 'nosniff' }
+            );
+          }
+          try {
+            const provider = getMarketDataProvider(env);
+            const result = await provider.runIsolatedDiagnostic(
+              rawTarget as 'reliance_quote' | 'reliance_daily' | 'reliance_intraday_15m'
+            );
+            return jsonResponse(
+              request,
+              env,
+              { success: true, data: result },
+              200,
+              { 'Cache-Control': 'private, no-store', 'X-Content-Type-Options': 'nosniff' }
+            );
+          } catch (error) {
+            const msg = error instanceof Error ? error.message : 'Failed to run isolated diagnostic';
+            return jsonResponse(
+              request,
+              env,
+              { success: false, error: msg },
+              500,
+              { 'Cache-Control': 'private, no-store', 'X-Content-Type-Options': 'nosniff' }
+            );
           }
         }
 

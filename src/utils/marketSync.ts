@@ -1090,3 +1090,46 @@ export function startStableInterval(
   };
 }
 
+export const ISOLATED_DIAGNOSTIC_MODE_STORAGE_KEY = 'marketpulse_isolated_diagnostic_mode_v1';
+
+/**
+ * Reads persisted Isolated Diagnostic Mode preference (defaults to false).
+ * Must be read synchronously BEFORE initial market data fetching on app boot.
+ */
+export function loadIsolatedDiagnosticMode(storage?: Pick<Storage, 'getItem'> | null): boolean {
+  try {
+    const store = storage !== undefined
+      ? storage
+      : typeof window !== 'undefined'
+      ? window.localStorage
+      : null;
+    if (!store) return false;
+    return store.getItem(ISOLATED_DIAGNOSTIC_MODE_STORAGE_KEY) === 'true';
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Persists Isolated Diagnostic Mode preference across reloads and sessions.
+ */
+export function saveIsolatedDiagnosticMode(
+  enabled: boolean,
+  storage?: Pick<Storage, 'setItem' | 'removeItem'> | null
+): void {
+  try {
+    const store = storage !== undefined
+      ? storage
+      : typeof window !== 'undefined'
+      ? window.localStorage
+      : null;
+    if (!store) return;
+    if (enabled) {
+      store.setItem(ISOLATED_DIAGNOSTIC_MODE_STORAGE_KEY, 'true');
+    } else {
+      store.removeItem(ISOLATED_DIAGNOSTIC_MODE_STORAGE_KEY);
+    }
+  } catch {
+    // Ignore storage quota/privacy restrictions
+  }
+}

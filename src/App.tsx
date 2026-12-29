@@ -43,10 +43,12 @@ import {
 } from './utils/marketFormat.js';
 import {
   computeBackoffDelayMs,
+  loadIsolatedDiagnosticMode,
   loadSavedRefreshInterval,
   normalizeSessionLifecycleState,
   resolveRefreshSchedule,
   resolveSessionTransition,
+  saveIsolatedDiagnosticMode,
   saveRefreshInterval,
   shouldRevalidateSessionBoundary,
   type SessionLifecycleState
@@ -165,6 +167,9 @@ export default function App() {
   const [providerStatus, setProviderStatus] = useState<ProviderClientStatus | null>(null);
   const [feedState, setFeedState] = useState<MarketFeedState>('DEMO_MODE');
   const [refreshIntervalSec, setRefreshIntervalSec] = useState<number>(() => loadSavedRefreshInterval());
+  const [isDiagnosticMode, setIsDiagnosticMode] = useState<boolean>(() => loadIsolatedDiagnosticMode());
+  const isDiagnosticModeRef = useRef<boolean>(isDiagnosticMode);
+  isDiagnosticModeRef.current = isDiagnosticMode;
   const refreshSchedule = useMemo(() => resolveRefreshSchedule(refreshIntervalSec), [refreshIntervalSec]);
   const [isRefreshing, setIsRefreshing] = useState<boolean>(false);
   const [isPageVisible, setIsPageVisible] = useState<boolean>(
@@ -217,6 +222,26 @@ export default function App() {
   const handleChangeRefreshInterval = useCallback((nextSec: number) => {
     const saved = saveRefreshInterval(nextSec);
     setRefreshIntervalSec(saved);
+  }, []);
+
+  const handleToggleDiagnosticMode = useCallback((nextEnabled: boolean) => {
+    saveIsolatedDiagnosticMode(nextEnabled);
+    isDiagnosticModeRef.current = nextEnabled;
+    setIsDiagnosticMode(nextEnabled);
+    if (nextEnabled) {
+      // Cancel in-flight snapshot requests and halt hydration queues immediately
+      dataEpochRef.current += 1;
+      snapshotAbortRef.current?.abort();
+      snapshotAbortRef.current = null;
+      snapshotInFlightRef.current = false;
+      isHydratingRef.current = false;
+      setIsRefreshing(false);
+      setCandleLoadState(prev => ({ ...prev, isHydrating: false }));
+      if (closeReconcileTimerRef.current !== null) {
+        window.clearTimeout(closeReconcileTimerRef.current);
+        closeReconcileTimerRef.current = null;
+      }
+    }
   }, []);
   const [candleLoadState, setCandleLoadState] = useState<{
     isHydrating: boolean;
@@ -310,6 +335,7 @@ export default function App() {
     initialQuotes: StockQuote[],
     targetSymbolsOverride?: string[]
   ) => {
+    if (isDiagnosticModeRef.current) return;
     if (isHydratingRef.current) return;
     if (initialQuotes.length === 0) return;
     if (initialQuotes.every(q => q.isDemoData === true)) return;
@@ -643,7 +669,7 @@ export default function App() {
             total: mergedSnapshot.length,
             loaded: candlesLoadedCount
           }));
-          if (options.allowHydration && missingCandles.length > 0 && !candleCooling && !status?.authExpired) {
+          if (!isDiagnosticModeRef.current && options.allowHydration && missingCandles.length > 0 && !candleCooling && !status?.authExpired) {
             void hydrateAllCandlesBounded(mergedSnapshot, missingCandles.map(q => q.symbol));
           }
         }
@@ -663,6 +689,10 @@ export default function App() {
     forceRefresh = false,
     options: { isPeriodicTick?: boolean } = {}
   ) => {
+    // Block all automatic & snapshot fetches while Isolated Diagnostic Mode is enabled
+    if (isDiagnosticModeRef.current) {
+      return;
+    }
     // Prevent overlapping polling requests & respect upstream 429 cooldown
     if (options.isPeriodicTick && snapshotInFlightRef.current) {
       return;
@@ -771,10 +801,18 @@ export default function App() {
           setIsCloudConnected(status);
         }
       });
-      await Promise.all([
-        loadProtectedMarketData(),
-        loadUserData(user)
-      ]);
+      // Read persisted diagnostic mode synchronously before triggering initial market data fetches
+      const diagnosticActiveOnBoot = isDiagnosticModeRef.current || loadIsolatedDiagnosticMode();
+      if (diagnosticActiveOnBoot) {
+        isDiagnosticModeRef.current = true;
+        setIsDiagnosticMode(true);
+        await loadUserData(user);
+      } else {
+        await Promise.all([
+          loadProtectedMarketData(),
+          loadUserData(user)
+        ]);
+      }
     } catch (err) {
       if (verifyId !== activeVerifyIdRef.current) return;
 
@@ -868,7 +906,8 @@ export default function App() {
     dataSource === 'LIVE_UPSTOX' &&
     refreshIntervalSec > 0 &&
     isPageVisible &&
-    !isUpstoxAuthExpired;
+    !isUpstoxAuthExpired &&
+    !isDiagnosticMode;
 
   useEffect(() => {
     const coordinator = createTabCoordinator<MarketSnapshotClient, OHLCVCandle>({
@@ -909,13 +948,14 @@ export default function App() {
     : clockSessionState;
   const isMarketOpen = effectiveSessionState === 'MARKET_OPEN';
 
-  // Automatic polling/session fetches are strictly disabled when refreshIntervalSec === 0 (Off)
+  // Automatic polling/session fetches are strictly disabled when refreshIntervalSec === 0 (Off) or in Isolated Diagnostic Mode
   const autoSessionEnabled =
     authGateStatus === 'authorized' &&
     dataSource === 'LIVE_UPSTOX' &&
     refreshIntervalSec > 0 &&
     isPageVisible &&
-    !isUpstoxAuthExpired;
+    !isUpstoxAuthExpired &&
+    !isDiagnosticMode;
 
   // Lightweight 15s session clock check for 09:15 open, 15:30 close, and overnight date rollover boundaries.
   // Immediately revalidates /api/market/session?refresh=1 on boundary crossings while respecting confirmed holidays.
@@ -987,7 +1027,7 @@ export default function App() {
     const transition = resolveSessionTransition(prevEffectiveSessionRef.current, effectiveSessionState);
     prevEffectiveSessionRef.current = effectiveSessionState;
 
-    if (authGateStatus !== 'authorized' || dataSource !== 'LIVE_UPSTOX' || isUpstoxAuthExpired || refreshIntervalSec === 0) {
+    if (authGateStatus !== 'authorized' || dataSource !== 'LIVE_UPSTOX' || isUpstoxAuthExpired || refreshIntervalSec === 0 || isDiagnosticMode) {
       return;
     }
 
@@ -1010,7 +1050,7 @@ export default function App() {
         }
       }, 60000);
     }
-  }, [effectiveSessionState, authGateStatus, dataSource, isUpstoxAuthExpired, refreshIntervalSec, loadProtectedMarketData]);
+  }, [effectiveSessionState, authGateStatus, dataSource, isUpstoxAuthExpired, refreshIntervalSec, isDiagnosticMode, loadProtectedMarketData]);
 
   // Cleanup close reconciliation timer on unmount or when switching to Off
   useEffect(() => {
@@ -1034,11 +1074,12 @@ export default function App() {
       dataSource === 'LIVE_UPSTOX' &&
       isMarketOpen &&
       refreshIntervalSec > 0 &&
-      !isUpstoxAuthExpired
+      !isUpstoxAuthExpired &&
+      !isDiagnosticMode
     ) {
       void loadProtectedMarketData(false);
     }
-  }, [isPageVisible, authGateStatus, dataSource, isMarketOpen, refreshIntervalSec, isUpstoxAuthExpired, loadProtectedMarketData]);
+  }, [isPageVisible, authGateStatus, dataSource, isMarketOpen, refreshIntervalSec, isUpstoxAuthExpired, isDiagnosticMode, loadProtectedMarketData]);
 
   // Periodic quote refresh strictly during NSE market hours when tab is visible, Upstox is configured & credentials valid
   const isPollingEligible =
@@ -1047,7 +1088,8 @@ export default function App() {
     refreshIntervalSec > 0 &&
     isPageVisible &&
     isMarketOpen &&
-    !isUpstoxAuthExpired;
+    !isUpstoxAuthExpired &&
+    !isDiagnosticMode;
 
   useEffect(() => {
     if (!isPollingEligible) return;
@@ -1090,7 +1132,7 @@ export default function App() {
   }, [providerStatus?.lastTickTime, lastTickTime, stocks, indices]);
 
   const handleRetryFailedCandles = useCallback(() => {
-    if (candleRateLimitUntilMsRef.current > Date.now() || isUpstoxAuthExpired) {
+    if (isDiagnosticModeRef.current || candleRateLimitUntilMsRef.current > Date.now() || isUpstoxAuthExpired) {
       return;
     }
     if (candleLoadState.failedSymbols.length > 0 && stocks.length > 0) {
@@ -1278,6 +1320,36 @@ export default function App() {
 
   return (
     <div className={`min-h-screen ${theme === 'dark' ? 'bg-slate-950 text-slate-100' : 'bg-slate-50 text-slate-900'} flex flex-col font-sans selection:bg-sky-500 selection:text-white`}>
+      {/* Isolated Diagnostic Mode Banner */}
+      {isDiagnosticMode && (
+        <div className="bg-amber-950/80 border-b border-amber-600/60 px-4 py-2 text-xs text-amber-100 flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="px-2 py-0.5 rounded bg-amber-500 text-slate-950 font-bold text-[10px] uppercase">
+              Isolated Diagnostic Mode
+            </span>
+            <span>
+              Automatic quote polling, chart polling, 24-symbol hydration, and auto status probes are paused. Only explicit isolated tests may run.
+            </span>
+          </div>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setCurrentSection('settings')}
+              className="px-2.5 py-1 rounded bg-slate-900/80 hover:bg-slate-800 border border-amber-500/40 text-amber-200 font-medium cursor-pointer"
+            >
+              Open Diagnostics
+            </button>
+            <button
+              type="button"
+              onClick={() => handleToggleDiagnosticMode(false)}
+              className="px-2.5 py-1 rounded bg-amber-500 hover:bg-amber-400 text-slate-950 font-semibold cursor-pointer"
+            >
+              Exit Diagnostic Mode
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Risk Notice Banner */}
       <RiskDisclaimerBanner
         dataSource={dataSource}
@@ -1386,6 +1458,7 @@ export default function App() {
                 holidayName={sessionStatus?.holidayName || providerStatus?.holidayName}
                 isPageVisible={isPageVisible}
                 isUpstoxAuthExpired={isUpstoxAuthExpired}
+                isDiagnosticMode={isDiagnosticMode}
                 rateLimitUntilMs={providerStatus?.rateLimitUntilMs ?? null}
                 candleRateLimitUntilMs={providerStatus?.candleRateLimitUntilMs ?? null}
                 intradayRateLimitUntilMs={providerStatus?.intradayRateLimitUntilMs ?? null}
@@ -1436,6 +1509,8 @@ export default function App() {
                 rateLimitUntilMs={providerStatus?.rateLimitUntilMs ?? null}
                 candleRateLimitUntilMs={providerStatus?.candleRateLimitUntilMs ?? null}
                 candleLoadState={candleLoadState}
+                isDiagnosticMode={isDiagnosticMode}
+                onToggleDiagnosticMode={handleToggleDiagnosticMode}
                 onRetryCandles={handleRetryFailedCandles}
                 onOpenImporter={() => setIsImporterOpen(true)}
                 onResetData={handleResetData}

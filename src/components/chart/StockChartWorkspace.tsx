@@ -78,6 +78,7 @@ interface StockChartWorkspaceProps {
   holidayName?: string;
   isPageVisible?: boolean;
   isUpstoxAuthExpired?: boolean;
+  isDiagnosticMode?: boolean;
   /** Quote-category cooldown (kept for backwards compatibility; does not block candle requests). */
   rateLimitUntilMs?: number | null;
   /** Scoped historical candle API cooldown epoch ms (1D/1W and fallback for intraday history). */
@@ -105,6 +106,7 @@ export function StockChartWorkspace({
   holidayName,
   isPageVisible = true,
   isUpstoxAuthExpired = false,
+  isDiagnosticMode = false,
   rateLimitUntilMs = null,
   candleRateLimitUntilMs = null,
   intradayRateLimitUntilMs = null,
@@ -113,6 +115,8 @@ export function StockChartWorkspace({
   onBroadcastCandleUpdate,
   subscribeCandleUpdates
 }: StockChartWorkspaceProps) {
+  const isDiagnosticModeRef = useRef<boolean>(isDiagnosticMode);
+  isDiagnosticModeRef.current = isDiagnosticMode;
   const effectiveCandleRefreshSec =
     typeof candleRefreshIntervalSec === 'number'
       ? candleRefreshIntervalSec
@@ -277,6 +281,11 @@ export function StockChartWorkspace({
     forceRefresh?: boolean;
     isBackground?: boolean;
   }) => {
+    if (isDiagnosticModeRef.current) {
+      setIsLoadingCandles(false);
+      setIsBackgroundRefreshing(false);
+      return;
+    }
     if (!hasCurrentStockRef.current || !isUpstoxModeRef.current) {
       setLiveCandles(null);
       setCandleMeta(null);
@@ -492,6 +501,13 @@ export function StockChartWorkspace({
       setCandleFetchError(null);
     }
     if (isUpstoxModeRef.current) {
+      if (isDiagnosticModeRef.current) {
+        setIsLoadingCandles(false);
+        setIsBackgroundRefreshing(false);
+        return () => {
+          activeAbortRef.current?.abort();
+        };
+      }
       // Clear only when switching to a genuinely different symbol/timeframe
       if (loadedChartKeyRef.current !== fullResetKey) {
         setLiveCandles(null);
@@ -510,6 +526,16 @@ export function StockChartWorkspace({
     };
   }, [fullResetKey]);
 
+  // Abort any active chart candle fetch immediately when entering Isolated Diagnostic Mode
+  useEffect(() => {
+    if (isDiagnosticMode) {
+      activeAbortRef.current?.abort();
+      inFlightRef.current = false;
+      setIsLoadingCandles(false);
+      setIsBackgroundRefreshing(false);
+    }
+  }, [isDiagnosticMode]);
+
   // Periodic chart refresh strictly during active market hours when tab is visible & enabled.
   // Interval depends ONLY on [isChartAutoRefreshActive, effectiveCandleRefreshSec] so 5s parent
   // quote updates and callback re-creations NEVER starve or restart the 10s chart timer.
@@ -518,11 +544,13 @@ export function StockChartWorkspace({
     effectiveCandleRefreshSec > 0 &&
     isMarketOpen &&
     isPageVisible &&
-    !authExpiredActive;
+    !authExpiredActive &&
+    !isDiagnosticMode;
 
   const tickRef = useRef<() => void>(() => {});
   tickRef.current = () => {
     if (typeof document !== 'undefined' && document.hidden) return;
+    if (isDiagnosticModeRef.current) return;
     void loadCandlesRef.current({ mode: 'incremental', forceRefresh: false, isBackground: true });
   };
 
@@ -537,7 +565,7 @@ export function StockChartWorkspace({
     const transition = resolveSessionTransition(prevSessionRef.current, normalizedSession);
     prevSessionRef.current = normalizedSession;
 
-    if (!isUpstoxModeRef.current || authExpiredActiveRef.current) return;
+    if (!isUpstoxModeRef.current || authExpiredActiveRef.current || isDiagnosticModeRef.current) return;
 
     if (transition === 'BECAME_OPEN') {
       // Market just opened — immediately begin fresh developing bar sync
@@ -559,7 +587,8 @@ export function StockChartWorkspace({
       isUpstoxModeRef.current &&
       isMarketOpen &&
       refreshIntervalSecRef.current > 0 &&
-      !authExpiredActiveRef.current
+      !authExpiredActiveRef.current &&
+      !isDiagnosticModeRef.current
     ) {
       void loadCandlesRef.current({ mode: 'incremental', forceRefresh: false, isBackground: true });
     }

@@ -119,9 +119,59 @@ export type UpstoxApiCategory =
   | 'market_info';
 
 export type RateLimitCause =
-  | 'BROKER_QUOTA'
-  | 'GATEWAY_THROTTLING'
-  | 'RATE_LIMITED_UNKNOWN';
+  | 'CONFIRMED_UPSTOX_RATE_LIMIT'
+  | 'SUSPECTED_GATEWAY_THROTTLING'
+  | 'UNKNOWN_HTTP_429';
+
+export type ResponseBodyFormat = 'JSON' | 'HTML' | 'TEXT' | 'EMPTY';
+export type ClassificationConfidence = 'HIGH' | 'MEDIUM' | 'LOW';
+
+export interface UpstreamResponseMetadata {
+  httpStatus: number | null;
+  contentType: string | null;
+  responseFormat: ResponseBodyFormat;
+  upstreamErrorCode: string | null;
+  errorReason: string | null;
+  rawRetryAfter: string | null;
+  retryAfterSeconds: number | null;
+  serverHeader: string | null;
+  cfRayPresent: boolean;
+  upstreamRequestId: string | null;
+  latencyMs: number;
+  category: UpstoxApiCategory;
+  upstreamRequestSent: boolean;
+  classificationConfidence: ClassificationConfidence;
+  classificationReason: string;
+}
+
+export type IsolatedDiagnosticTarget =
+  | 'reliance_quote'
+  | 'reliance_daily'
+  | 'reliance_intraday_15m';
+
+export interface IsolatedDiagnosticResult {
+  target: IsolatedDiagnosticTarget;
+  label: string;
+  category: UpstoxApiCategory;
+  status: 'PASS' | 'RATE_LIMITED' | 'SKIPPED_COOLDOWN' | 'AUTH_EXPIRED' | 'FAILED' | 'UNAVAILABLE' | 'DEMO_MODE';
+  upstreamRequestSent: boolean;
+  skippedReason: string | null;
+  latencyMs: number;
+  checkedAtIST: string;
+  marketDataTimestampIST: string | null;
+  summary: string;
+  samplePrice?: number | null;
+  candleCount?: number | null;
+  latestCandleTimestamp?: string | null;
+  cooldownRemainingSeconds?: number | null;
+  nextRetryAtIST?: string | null;
+  cause: RateLimitCause | null;
+  responseMetadata: UpstreamResponseMetadata;
+  requestCounts: {
+    requestsLast1m: number;
+    requestsLast30m: number;
+  };
+}
 
 interface CategoryRateLimitState {
   cooldownUntilMs: number | null;
@@ -131,6 +181,7 @@ interface CategoryRateLimitState {
   lastHttpStatus: number | null;
   lastCause: RateLimitCause | null;
   lastSanitizedUpstreamCode: string | null;
+  lastResponseMetadata: UpstreamResponseMetadata | null;
 }
 
 const ALL_API_CATEGORIES: UpstoxApiCategory[] = [
@@ -148,7 +199,8 @@ function createEmptyCategoryState(): CategoryRateLimitState {
     lastErrorCode: null,
     lastHttpStatus: null,
     lastCause: null,
-    lastSanitizedUpstreamCode: null
+    lastSanitizedUpstreamCode: null,
+    lastResponseMetadata: null
   };
 }
 
@@ -231,6 +283,7 @@ export interface CategoryRateLimitSnapshot {
   lastErrorCode: UpstoxErrorCode | null;
   lastHttpStatus: number | null;
   lastSanitizedUpstreamCode: string | null;
+  lastResponseMetadata: UpstreamResponseMetadata | null;
   requestsLast1m: number;
   requestsLast30m: number;
 }
@@ -256,6 +309,7 @@ export function getCategoryRateLimitSnapshot(
     lastErrorCode: state.lastErrorCode,
     lastHttpStatus: state.lastHttpStatus,
     lastSanitizedUpstreamCode: state.lastSanitizedUpstreamCode,
+    lastResponseMetadata: state.lastResponseMetadata,
     requestsLast1m: counts.requestsLast1m,
     requestsLast30m: counts.requestsLast30m
   };
@@ -270,35 +324,160 @@ export function getAllRateLimitSnapshots(nowMs: number = Date.now()): Record<Ups
   };
 }
 
+const CONFIRMED_UPSTOX_RATE_LIMIT_CODES = new Set([
+  'UDAPI10005',
+  'UDAPI10006',
+  'UDAPI10050'
+]);
+
+const SAFE_ERROR_REASON_ALLOWLIST: Array<{ test: RegExp; reason: string }> = [
+  { test: /too many request sent/i, reason: 'Too Many Request Sent' },
+  { test: /too many requests/i, reason: 'Too Many Requests' },
+  { test: /rate limit exceeded/i, reason: 'Rate limit exceeded' },
+  { test: /quota exceeded/i, reason: 'Quota exceeded' },
+  { test: /unauthorized|invalid token|expired/i, reason: 'Unauthorized' },
+  { test: /forbidden/i, reason: 'Forbidden' },
+  { test: /bad request/i, reason: 'Bad Request' },
+  { test: /not found/i, reason: 'Not Found' },
+  { test: /service unavailable/i, reason: 'Service Unavailable' },
+  { test: /gateway timeout/i, reason: 'Gateway Timeout' },
+  { test: /internal server error/i, reason: 'Internal Server Error' },
+  { test: /access denied/i, reason: 'Access Denied' },
+  { test: /attention required/i, reason: 'Gateway Challenge Page' }
+];
+
+function sanitizeContentType(raw: string | null): string | null {
+  if (!raw) return null;
+  const cleaned = raw.split(';')[0].trim().toLowerCase().replace(/[^a-z0-9.+/-]/g, '').slice(0, 64);
+  return cleaned.length > 0 ? cleaned : null;
+}
+
+function sanitizeServerHeader(raw: string | null): string | null {
+  if (!raw) return null;
+  const cleaned = raw.trim().replace(/[^A-Za-z0-9._/-]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 48);
+  return cleaned.length > 0 ? cleaned : null;
+}
+
+function sanitizeRawRetryAfter(raw: string | null): string | null {
+  if (!raw) return null;
+  const cleaned = raw.trim().replace(/[^A-Za-z0-9,: .-]/g, '').slice(0, 64);
+  return cleaned.length > 0 ? cleaned : null;
+}
+
+function sanitizeUpstreamRequestId(headers: Headers): string | null {
+  const candidates = [
+    headers.get('x-request-id'),
+    headers.get('x-amzn-requestid'),
+    headers.get('x-correlation-id'),
+    headers.get('x-apigw-requestid')
+  ];
+  for (const val of candidates) {
+    if (!val) continue;
+    const cleaned = val.trim().replace(/[^A-Za-z0-9_.-]/g, '').slice(0, 64);
+    if (cleaned.length > 0) return cleaned;
+  }
+  return null;
+}
+
+function allowlistErrorReason(rawText: string, responseFormat: ResponseBodyFormat): string | null {
+  if (responseFormat === 'EMPTY') return 'Empty response body';
+  if (responseFormat === 'HTML') {
+    for (const rule of SAFE_ERROR_REASON_ALLOWLIST) {
+      if (rule.test.test(rawText)) return `${rule.reason} (HTML)`;
+    }
+    return 'HTML error response received';
+  }
+  for (const rule of SAFE_ERROR_REASON_ALLOWLIST) {
+    if (rule.test.test(rawText)) return rule.reason;
+  }
+  return null;
+}
+
+function detectResponseFormat(contentType: string | null, rawText: string): ResponseBodyFormat {
+  const trimmed = rawText.trim();
+  if (trimmed.length === 0) return 'EMPTY';
+  if (contentType?.includes('application/json') || contentType?.includes('+json')) {
+    return 'JSON';
+  }
+  if (
+    contentType?.includes('text/html') ||
+    trimmed.toLowerCase().startsWith('<!doctype html') ||
+    trimmed.toLowerCase().startsWith('<html')
+  ) {
+    return 'HTML';
+  }
+  if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+    try {
+      JSON.parse(trimmed);
+      return 'JSON';
+    } catch {
+      return 'TEXT';
+    }
+  }
+  return 'TEXT';
+}
+
 function classifyRateLimitCause(params: {
   sanitizedCode: string | null;
-  sanitizedMessage: string;
-  contentType: string;
-  hasCfRay: boolean;
-}): RateLimitCause {
-  const combined = `${params.sanitizedCode || ''} ${params.sanitizedMessage}`.toLowerCase();
-  if (
-    combined.includes('udapi10005') ||
-    combined.includes('quota') ||
-    combined.includes('rate limit') ||
-    combined.includes('per minute') ||
-    combined.includes('30 minute') ||
-    combined.includes('too many requests') ||
-    combined.includes('limit exceeded')
-  ) {
-    return 'BROKER_QUOTA';
+  errorReason: string | null;
+  responseFormat: ResponseBodyFormat;
+  serverHeader: string | null;
+  cfRayPresent: boolean;
+}): {
+  cause: RateLimitCause;
+  confidence: ClassificationConfidence;
+  reason: string;
+} {
+  const upperCode = (params.sanitizedCode || '').toUpperCase();
+  const isConfirmedUpstoxCode =
+    CONFIRMED_UPSTOX_RATE_LIMIT_CODES.has(upperCode) ||
+    /^UDAPI\d+$/.test(upperCode);
+
+  if (params.responseFormat === 'JSON' && isConfirmedUpstoxCode) {
+    return {
+      cause: 'CONFIRMED_UPSTOX_RATE_LIMIT',
+      confidence: 'HIGH',
+      reason: `Structured JSON response contained confirmed Upstox error code ${upperCode}.`
+    };
   }
-  if (
-    params.hasCfRay ||
-    params.contentType.includes('text/html') ||
-    combined.includes('throttl') ||
-    combined.includes('edge') ||
-    combined.includes('gateway') ||
-    combined.includes('burst')
-  ) {
-    return 'GATEWAY_THROTTLING';
+
+  const serverLower = (params.serverHeader || '').toLowerCase();
+  const reasonLower = (params.errorReason || '').toLowerCase();
+  const hasGatewayServer =
+    serverLower.includes('akamai') ||
+    serverLower.includes('cloudfront') ||
+    serverLower.includes('varnish') ||
+    serverLower.includes('envoy') ||
+    serverLower.includes('waf') ||
+    serverLower.includes('fastly');
+
+  if (params.responseFormat === 'HTML') {
+    return {
+      cause: 'SUSPECTED_GATEWAY_THROTTLING',
+      confidence: 'MEDIUM',
+      reason: 'HTTP 429 returned an HTML body instead of Upstox JSON, suggesting an intermediary edge or gateway.'
+    };
   }
-  return 'RATE_LIMITED_UNKNOWN';
+
+  if (hasGatewayServer || reasonLower.includes('gateway challenge')) {
+    return {
+      cause: 'SUSPECTED_GATEWAY_THROTTLING',
+      confidence: 'MEDIUM',
+      reason: 'HTTP 429 included intermediary gateway/WAF response metadata without an Upstox error code.'
+    };
+  }
+
+  const cfNote = params.cfRayPresent
+    ? ' CF-Ray header is present, which alone does not establish Cloudflare as the limiter.'
+    : '';
+  return {
+    cause: 'UNKNOWN_HTTP_429',
+    confidence: 'LOW',
+    reason:
+      params.responseFormat === 'EMPTY'
+        ? `HTTP 429 returned an empty body without a confirmed Upstox error code.${cfNote}`
+        : `HTTP 429 lacked a confirmed Upstox JSON error code (generic messages do not prove account quota exhaustion).${cfNote}`
+  };
 }
 
 function sanitizeUpstreamCode(raw: unknown): string | null {
@@ -528,6 +707,12 @@ export interface ProviderStatus {
   rateLimitRemaining: number;
   cacheHitRatePercent: number;
   feedHealth: 'HEALTHY' | 'STALE' | 'OFFLINE' | 'SYNTHETIC_SIMULATION' | 'MARKET_CLOSED';
+  authHealth?: 'AUTHENTICATED' | 'EXPIRED' | 'UNCONFIGURED' | 'DEMO';
+  quoteHealth?: 'HEALTHY' | 'RATE_LIMITED' | 'DEGRADED' | 'STALE' | 'MARKET_CLOSED' | 'OFFLINE' | 'DEMO';
+  historicalCandleHealth?: 'HEALTHY' | 'RATE_LIMITED' | 'PARTIAL' | 'UNAVAILABLE' | 'UNKNOWN' | 'DEMO';
+  intradayCandleHealth?: 'HEALTHY' | 'RATE_LIMITED' | 'UNAVAILABLE' | 'UNKNOWN' | 'DEMO';
+  analyticsAvailability?: 'AVAILABLE' | 'PARTIAL' | 'UNAVAILABLE' | 'DEMO';
+  overallHealth?: 'HEALTHY' | 'DEGRADED' | 'FAILED' | 'MARKET_CLOSED' | 'DEMO';
   feedState?: MarketFeedState;
   marketSessionState?: 'OPEN' | 'PRE_OPEN' | 'CLOSED' | 'WEEKEND' | 'HOLIDAY';
   lifecycleState?: SessionLifecycleState;
@@ -640,6 +825,7 @@ export interface FeedDiagnosticCheck {
   cacheStatus?: 'HIT' | 'MISS' | 'BYPASSED' | 'NOT_APPLICABLE';
   requestsLast1m?: number;
   requestsLast30m?: number;
+  responseMetadata?: UpstreamResponseMetadata | null;
 }
 
 export interface FeedDiagnosticsReport {
@@ -723,6 +909,7 @@ export interface IMarketDataProvider {
   getCandlesWithMeta(symbol: string, timeframe: TimeFrame, count?: number, options?: GetCandlesOptions): Promise<CandlesWithMetaResult>;
   getIndices(): Promise<MarketIndexSummary[]>;
   runDiagnostics(): Promise<FeedDiagnosticsReport>;
+  runIsolatedDiagnostic(target: IsolatedDiagnosticTarget): Promise<IsolatedDiagnosticResult>;
 }
 
 /**
@@ -985,6 +1172,12 @@ export class DemonstrationMarketProvider implements IMarketDataProvider {
       rateLimitRemaining: 99999,
       cacheHitRatePercent: hitRate,
       feedHealth: 'SYNTHETIC_SIMULATION',
+      authHealth: 'DEMO',
+      quoteHealth: 'DEMO',
+      historicalCandleHealth: 'DEMO',
+      intradayCandleHealth: 'DEMO',
+      analyticsAvailability: 'DEMO',
+      overallHealth: 'DEMO',
       feedState: 'DEMO_MODE',
       marketSessionState: session.sessionState,
       demoNotice: DEMO_DATA_NOTICE,
@@ -1164,6 +1357,52 @@ export class DemonstrationMarketProvider implements IMarketDataProvider {
       ]
     };
   }
+
+  async runIsolatedDiagnostic(target: IsolatedDiagnosticTarget): Promise<IsolatedDiagnosticResult> {
+    const category: UpstoxApiCategory =
+      target === 'reliance_quote'
+        ? 'quotes'
+        : target === 'reliance_daily'
+        ? 'historical_candles'
+        : 'intraday_candles';
+    const label =
+      target === 'reliance_quote'
+        ? 'RELIANCE Quote (v2)'
+        : target === 'reliance_daily'
+        ? 'RELIANCE Daily Candle (v3)'
+        : 'RELIANCE Intraday 15M Candle (v3)';
+    return {
+      target,
+      label,
+      category,
+      status: 'DEMO_MODE',
+      upstreamRequestSent: false,
+      skippedReason: 'Upstox credentials are not configured; running in Demonstration Mode.',
+      latencyMs: 0,
+      checkedAtIST: formatISTTimestamp(Date.now()),
+      marketDataTimestampIST: null,
+      summary: 'No upstream request sent because Upstox credentials are not configured.',
+      cause: null,
+      responseMetadata: {
+        httpStatus: null,
+        contentType: null,
+        responseFormat: 'EMPTY',
+        upstreamErrorCode: null,
+        errorReason: 'Credentials not configured',
+        rawRetryAfter: null,
+        retryAfterSeconds: null,
+        serverHeader: null,
+        cfRayPresent: false,
+        upstreamRequestId: null,
+        latencyMs: 0,
+        category,
+        upstreamRequestSent: false,
+        classificationConfidence: 'LOW',
+        classificationReason: 'No upstream request was sent.'
+      },
+      requestCounts: { requestsLast1m: 0, requestsLast30m: 0 }
+    };
+  }
 }
 
 /**
@@ -1256,6 +1495,55 @@ export class UpstoxMarketProvider implements IMarketDataProvider {
     const rateLimits = getAllRateLimitSnapshots(nowMs);
     const quotesLimited = rateLimits.quotes.isLimited;
     const histLimited = rateLimits.historical_candles.isLimited;
+    const intraLimited = rateLimits.intraday_candles.isLimited;
+    const histLastFailed = Boolean(rateLimits.historical_candles.lastErrorCode && !histLimited);
+    const intraLastFailed = Boolean(rateLimits.intraday_candles.lastErrorCode && !intraLimited);
+
+    const authHealth: NonNullable<ProviderStatus['authHealth']> = isAuthExpired ? 'EXPIRED' : 'AUTHENTICATED';
+    const quoteHealth: NonNullable<ProviderStatus['quoteHealth']> = isAuthExpired
+      ? 'OFFLINE'
+      : quotesLimited
+      ? 'RATE_LIMITED'
+      : lastUpstreamError && lastUpstreamTickMs === null
+      ? 'OFFLINE'
+      : !session.isOpen
+      ? 'MARKET_CLOSED'
+      : lastUpstreamTickMs !== null && staleness.isStale
+      ? 'STALE'
+      : 'HEALTHY';
+    const historicalCandleHealth: NonNullable<ProviderStatus['historicalCandleHealth']> = histLimited
+      ? 'RATE_LIMITED'
+      : histLastFailed && candlesCachedCount === 0
+      ? 'UNAVAILABLE'
+      : candlesCachedCount >= TRACKED_UNIVERSE_METADATA.length
+      ? 'HEALTHY'
+      : candlesCachedCount > 0
+      ? 'PARTIAL'
+      : 'UNKNOWN';
+    const intradayCandleHealth: NonNullable<ProviderStatus['intradayCandleHealth']> = intraLimited
+      ? 'RATE_LIMITED'
+      : intraLastFailed
+      ? 'UNAVAILABLE'
+      : rateLimits.intraday_candles.lastHttpStatus === 200
+      ? 'HEALTHY'
+      : 'UNKNOWN';
+    const analyticsAvailability: NonNullable<ProviderStatus['analyticsAvailability']> =
+      candlesCachedCount >= TRACKED_UNIVERSE_METADATA.length
+        ? 'AVAILABLE'
+        : candlesCachedCount > 0
+        ? 'PARTIAL'
+        : 'UNAVAILABLE';
+
+    const candlesDegraded = histLimited || intraLimited || histLastFailed || intraLastFailed;
+    const overallHealth: NonNullable<ProviderStatus['overallHealth']> = isAuthExpired
+      ? 'FAILED'
+      : quoteHealth === 'OFFLINE'
+      ? 'FAILED'
+      : !session.isOpen && !candlesDegraded
+      ? 'MARKET_CLOSED'
+      : quoteHealth === 'RATE_LIMITED' || quoteHealth === 'STALE' || candlesDegraded
+      ? 'DEGRADED'
+      : 'HEALTHY';
 
     let feedHealth: ProviderStatus['feedHealth'] = 'HEALTHY';
     let feedState: MarketFeedState = 'CONNECTED_UPSTOX';
@@ -1267,7 +1555,7 @@ export class UpstoxMarketProvider implements IMarketDataProvider {
       feedHealth = 'OFFLINE';
       feedState = 'DATA_UNAVAILABLE';
     } else if (!session.isOpen) {
-      feedHealth = 'MARKET_CLOSED';
+      feedHealth = candlesDegraded ? 'STALE' : 'MARKET_CLOSED';
       feedState = 'MARKET_CLOSED';
     } else if (lastUpstreamTickMs === null) {
       feedHealth = quotesLimited ? 'STALE' : 'HEALTHY';
@@ -1275,7 +1563,7 @@ export class UpstoxMarketProvider implements IMarketDataProvider {
     } else if (staleness.isStale) {
       feedHealth = 'STALE';
       feedState = 'STALE_DATA';
-    } else if (histLimited) {
+    } else if (histLimited || intraLimited) {
       feedHealth = 'HEALTHY';
       feedState = 'LIVE_QUOTES_CANDLES_RATE_LIMITED';
     } else if (candlesCachedCount > 0 && candlesCachedCount < TRACKED_UNIVERSE_METADATA.length) {
@@ -1300,6 +1588,12 @@ export class UpstoxMarketProvider implements IMarketDataProvider {
       rateLimitRemaining: quotesLimited ? 0 : 50,
       cacheHitRatePercent: hitRate,
       feedHealth,
+      authHealth,
+      quoteHealth,
+      historicalCandleHealth,
+      intradayCandleHealth,
+      analyticsAvailability,
+      overallHealth,
       feedState,
       marketSessionState: sessionWithHolidays.sessionState,
       lifecycleState: normalizeSessionLifecycleState(sessionWithHolidays.sessionState),
@@ -1313,8 +1607,8 @@ export class UpstoxMarketProvider implements IMarketDataProvider {
       requestMetricsScope: 'per_isolate',
       demoNotice: isAuthExpired
         ? 'UPSTOX CREDENTIALS EXPIRED — RECONNECT OR ROTATE TOKEN'
-        : histLimited
-        ? `LIVE QUOTES ACTIVE — HISTORICAL CANDLES RATE LIMITED (retry in ${rateLimits.historical_candles.remainingSeconds}s)`
+        : histLimited || intraLimited
+        ? `LIVE QUOTES ACTIVE — CANDLE API RESTRICTED (retry in ${Math.max(rateLimits.historical_candles.remainingSeconds, rateLimits.intraday_candles.remainingSeconds)}s)`
         : lastUpstreamError
         ? `Upstox Error: ${lastUpstreamError}`
         : sessionWithHolidays.isHoliday
@@ -1338,7 +1632,15 @@ export class UpstoxMarketProvider implements IMarketDataProvider {
     url: string,
     options: { maxRetries?: number; category?: UpstoxApiCategory } = {}
   ): Promise<
-    | { ok: true; json: any; latencyMs: number; category: UpstoxApiCategory; httpStatus: number; upstreamRequestSent: boolean }
+    | {
+        ok: true;
+        json: any;
+        latencyMs: number;
+        category: UpstoxApiCategory;
+        httpStatus: number;
+        upstreamRequestSent: boolean;
+        responseMetadata: UpstreamResponseMetadata;
+      }
     | {
         ok: false;
         status: number;
@@ -1353,6 +1655,7 @@ export class UpstoxMarketProvider implements IMarketDataProvider {
         rateLimitCause?: RateLimitCause | null;
         upstreamRequestSent: boolean;
         skippedCooldown?: boolean;
+        responseMetadata: UpstreamResponseMetadata;
       }
   > {
     const category = options.category ?? classifyUpstoxApiCategory(url);
@@ -1367,6 +1670,23 @@ export class UpstoxMarketProvider implements IMarketDataProvider {
 
     // Halt repeated unauthorized requests once broker returned 401/403 for this exact token
     if (upstoxAuthExpired && upstoxAuthExpiredTokenFingerprint === tokenFp) {
+      const skippedMeta: UpstreamResponseMetadata = {
+        httpStatus: 401,
+        contentType: null,
+        responseFormat: 'EMPTY',
+        upstreamErrorCode: null,
+        errorReason: 'Unauthorized (auth circuit breaker active)',
+        rawRetryAfter: null,
+        retryAfterSeconds: null,
+        serverHeader: null,
+        cfRayPresent: false,
+        upstreamRequestId: null,
+        latencyMs: 0,
+        category,
+        upstreamRequestSent: false,
+        classificationConfidence: 'HIGH',
+        classificationReason: 'Request skipped because a prior 401/403 tripped the auth circuit breaker for this token.'
+      };
       return {
         ok: false,
         status: 401,
@@ -1374,7 +1694,8 @@ export class UpstoxMarketProvider implements IMarketDataProvider {
         error: lastUpstreamError || 'HTTP 401: Upstox credentials expired — polling paused to prevent repeated unauthorized requests.',
         latencyMs: 0,
         category,
-        upstreamRequestSent: false
+        upstreamRequestSent: false,
+        responseMetadata: skippedMeta
       };
     }
 
@@ -1383,6 +1704,24 @@ export class UpstoxMarketProvider implements IMarketDataProvider {
     const catState = getCategoryState(category);
     if (catState.cooldownUntilMs && now < catState.cooldownUntilMs) {
       const waitSec = Math.max(1, Math.ceil((catState.cooldownUntilMs - now) / 1000));
+      const priorMeta = catState.lastResponseMetadata;
+      const cooldownMeta: UpstreamResponseMetadata = {
+        httpStatus: 429,
+        contentType: priorMeta?.contentType ?? null,
+        responseFormat: priorMeta?.responseFormat ?? 'EMPTY',
+        upstreamErrorCode: catState.lastSanitizedUpstreamCode,
+        errorReason: priorMeta?.errorReason ?? 'Active cooldown — request skipped',
+        rawRetryAfter: priorMeta?.rawRetryAfter ?? null,
+        retryAfterSeconds: waitSec,
+        serverHeader: priorMeta?.serverHeader ?? null,
+        cfRayPresent: priorMeta?.cfRayPresent ?? false,
+        upstreamRequestId: priorMeta?.upstreamRequestId ?? null,
+        latencyMs: 0,
+        category,
+        upstreamRequestSent: false,
+        classificationConfidence: priorMeta?.classificationConfidence ?? 'LOW',
+        classificationReason: `Request skipped because ${category} cooldown is active until ${formatISTTimestamp(catState.cooldownUntilMs)}.`
+      };
       return {
         ok: false,
         status: 429,
@@ -1396,7 +1735,8 @@ export class UpstoxMarketProvider implements IMarketDataProvider {
         upstreamErrorCode: catState.lastSanitizedUpstreamCode,
         rateLimitCause: catState.lastCause,
         upstreamRequestSent: false,
-        skippedCooldown: true
+        skippedCooldown: true,
+        responseMetadata: cooldownMeta
       };
     }
 
@@ -1416,6 +1756,7 @@ export class UpstoxMarketProvider implements IMarketDataProvider {
         const checkNow = Date.now();
         if (catState.cooldownUntilMs && checkNow < catState.cooldownUntilMs) {
           const waitSec = Math.max(1, Math.ceil((catState.cooldownUntilMs - checkNow) / 1000));
+          const priorMeta = catState.lastResponseMetadata;
           return {
             ok: false,
             status: 429,
@@ -1429,7 +1770,24 @@ export class UpstoxMarketProvider implements IMarketDataProvider {
             upstreamErrorCode: catState.lastSanitizedUpstreamCode,
             rateLimitCause: catState.lastCause,
             upstreamRequestSent: attempt > 0,
-            skippedCooldown: true
+            skippedCooldown: true,
+            responseMetadata: {
+              httpStatus: 429,
+              contentType: priorMeta?.contentType ?? null,
+              responseFormat: priorMeta?.responseFormat ?? 'EMPTY',
+              upstreamErrorCode: catState.lastSanitizedUpstreamCode,
+              errorReason: priorMeta?.errorReason ?? 'Active cooldown — request skipped',
+              rawRetryAfter: priorMeta?.rawRetryAfter ?? null,
+              retryAfterSeconds: waitSec,
+              serverHeader: priorMeta?.serverHeader ?? null,
+              cfRayPresent: priorMeta?.cfRayPresent ?? false,
+              upstreamRequestId: priorMeta?.upstreamRequestId ?? null,
+              latencyMs: totalLatencyMs,
+              category,
+              upstreamRequestSent: attempt > 0,
+              classificationConfidence: priorMeta?.classificationConfidence ?? 'LOW',
+              classificationReason: `Request skipped because ${category} cooldown is active until ${formatISTTimestamp(catState.cooldownUntilMs)}.`
+            }
           };
         }
 
@@ -1443,15 +1801,38 @@ export class UpstoxMarketProvider implements IMarketDataProvider {
             }
           });
           totalLatencyMs += Math.max(0, Date.now() - startedAt);
+          const contentType = sanitizeContentType(res.headers.get('Content-Type'));
+          const serverHeader = sanitizeServerHeader(res.headers.get('Server'));
+          const cfRayPresent = Boolean(res.headers.get('cf-ray'));
+          const upstreamRequestId = sanitizeUpstreamRequestId(res.headers);
+          const rawRetryAfter = sanitizeRawRetryAfter(res.headers.get('Retry-After'));
 
           if (res.status === 401) {
             const error = 'HTTP 401: Invalid or expired Upstox access token';
             lastUpstreamError = error;
             upstoxAuthExpired = true;
             upstoxAuthExpiredTokenFingerprint = tokenFp;
+            const meta: UpstreamResponseMetadata = {
+              httpStatus: 401,
+              contentType,
+              responseFormat: contentType?.includes('json') ? 'JSON' : contentType?.includes('html') ? 'HTML' : 'EMPTY',
+              upstreamErrorCode: null,
+              errorReason: 'Unauthorized',
+              rawRetryAfter,
+              retryAfterSeconds: null,
+              serverHeader,
+              cfRayPresent,
+              upstreamRequestId,
+              latencyMs: totalLatencyMs,
+              category,
+              upstreamRequestSent: true,
+              classificationConfidence: 'HIGH',
+              classificationReason: 'Upstream returned HTTP 401 Unauthorized.'
+            };
             catState.lastHttpStatus = 401;
             catState.lastErrorCode = 'HTTP_401';
             catState.lastError = error;
+            catState.lastResponseMetadata = meta;
             return {
               ok: false,
               status: 401,
@@ -1459,7 +1840,8 @@ export class UpstoxMarketProvider implements IMarketDataProvider {
               error,
               latencyMs: totalLatencyMs,
               category,
-              upstreamRequestSent: true
+              upstreamRequestSent: true,
+              responseMetadata: meta
             };
           }
 
@@ -1468,9 +1850,27 @@ export class UpstoxMarketProvider implements IMarketDataProvider {
             lastUpstreamError = error;
             upstoxAuthExpired = true;
             upstoxAuthExpiredTokenFingerprint = tokenFp;
+            const meta: UpstreamResponseMetadata = {
+              httpStatus: 403,
+              contentType,
+              responseFormat: contentType?.includes('json') ? 'JSON' : contentType?.includes('html') ? 'HTML' : 'EMPTY',
+              upstreamErrorCode: null,
+              errorReason: 'Forbidden',
+              rawRetryAfter,
+              retryAfterSeconds: null,
+              serverHeader,
+              cfRayPresent,
+              upstreamRequestId,
+              latencyMs: totalLatencyMs,
+              category,
+              upstreamRequestSent: true,
+              classificationConfidence: 'HIGH',
+              classificationReason: 'Upstream returned HTTP 403 Forbidden.'
+            };
             catState.lastHttpStatus = 403;
             catState.lastErrorCode = 'HTTP_403';
             catState.lastError = error;
+            catState.lastResponseMetadata = meta;
             return {
               ok: false,
               status: 403,
@@ -1478,47 +1878,90 @@ export class UpstoxMarketProvider implements IMarketDataProvider {
               error,
               latencyMs: totalLatencyMs,
               category,
-              upstreamRequestSent: true
+              upstreamRequestSent: true,
+              responseMetadata: meta
             };
           }
 
           if (res.status === 429) {
             // Respect the complete broker-provided Retry-After duration (no 300s truncation)
-            const retryAfterSeconds = parseRetryAfterSeconds(res.headers.get('Retry-After')) ?? 30;
-            const cooldownUntilMs = Date.now() + retryAfterSeconds * 1000;
-            const contentType = (res.headers.get('Content-Type') || '').toLowerCase();
-            const hasCfRay = Boolean(res.headers.get('cf-ray'));
+            const parsedRetryAfter = parseRetryAfterSeconds(res.headers.get('Retry-After'));
+            const retryAfterSeconds = parsedRetryAfter ?? 30;
+            const candidateUntilMs = Date.now() + retryAfterSeconds * 1000;
+
+            let rawBodyText = '';
+            try {
+              rawBodyText = await res.text();
+            } catch {
+              rawBodyText = '';
+            }
+            const responseFormat = detectResponseFormat(contentType, rawBodyText);
 
             let rawCode: unknown = null;
             let rawMsg = '';
-            try {
-              const errBody = await res.json();
-              if (errBody && typeof errBody === 'object') {
-                const firstErr = Array.isArray(errBody.errors) ? errBody.errors[0] : null;
-                rawCode = firstErr?.errorCode ?? firstErr?.code ?? errBody.code ?? null;
-                rawMsg = String(firstErr?.message ?? errBody.message ?? '');
+            if (responseFormat === 'JSON') {
+              try {
+                const errBody = JSON.parse(rawBodyText);
+                if (errBody && typeof errBody === 'object') {
+                  const firstErr = Array.isArray((errBody as any).errors) ? (errBody as any).errors[0] : null;
+                  rawCode = firstErr?.errorCode ?? firstErr?.code ?? (errBody as any).code ?? null;
+                  rawMsg = String(firstErr?.message ?? (errBody as any).message ?? '');
+                }
+              } catch {
+                rawMsg = '';
               }
-            } catch {
-              rawMsg = res.statusText || '';
+            } else {
+              rawMsg = rawBodyText.slice(0, 512) || res.statusText || '';
             }
 
             const sanitizedCode = sanitizeUpstreamCode(rawCode);
-            const sanitizedMsg = redactSecret(rawMsg, this.accessToken).slice(0, 160);
-            const cause = classifyRateLimitCause({
+            const errorReason = allowlistErrorReason(rawMsg || res.statusText || '', responseFormat);
+            const classification = classifyRateLimitCause({
               sanitizedCode,
-              sanitizedMessage: sanitizedMsg,
-              contentType,
-              hasCfRay
+              errorReason,
+              responseFormat,
+              serverHeader,
+              cfRayPresent
             });
 
-            catState.cooldownUntilMs = cooldownUntilMs;
-            catState.originalRetryAfterSeconds = retryAfterSeconds;
+            const responseMeta: UpstreamResponseMetadata = {
+              httpStatus: 429,
+              contentType,
+              responseFormat,
+              upstreamErrorCode: sanitizedCode,
+              errorReason,
+              rawRetryAfter,
+              retryAfterSeconds,
+              serverHeader,
+              cfRayPresent,
+              upstreamRequestId,
+              latencyMs: totalLatencyMs,
+              category,
+              upstreamRequestSent: true,
+              classificationConfidence: classification.confidence,
+              classificationReason: classification.reason
+            };
+
+            // Concurrent race-condition fix: NEVER shorten an active longer cooldown!
+            const existingUntil = catState.cooldownUntilMs ?? 0;
+            const effectiveUntilMs = Math.max(existingUntil, candidateUntilMs);
+            const effectiveRemainingSec = Math.max(1, Math.ceil((effectiveUntilMs - Date.now()) / 1000));
+            const isNewOrExtending = candidateUntilMs >= existingUntil;
+
+            catState.cooldownUntilMs = effectiveUntilMs;
             catState.lastHttpStatus = 429;
             catState.lastErrorCode = 'HTTP_429';
-            catState.lastSanitizedUpstreamCode = sanitizedCode;
-            catState.lastCause = cause;
-            const error = `HTTP 429: Upstox ${category} rate limit reached (retry after ${retryAfterSeconds}s${sanitizedCode ? ` • ${sanitizedCode}` : ''} • ${cause})`;
-            catState.lastError = error;
+            if (isNewOrExtending) {
+              catState.originalRetryAfterSeconds = retryAfterSeconds;
+              catState.lastSanitizedUpstreamCode = sanitizedCode;
+              catState.lastCause = classification.cause;
+              catState.lastResponseMetadata = responseMeta;
+            }
+
+            const error = `HTTP 429: ${category} returned 429 (retry after ${effectiveRemainingSec}s${sanitizedCode ? ` • ${sanitizedCode}` : ''} • ${classification.cause})`;
+            if (isNewOrExtending) {
+              catState.lastError = error;
+            }
 
             // Only surface as global lastUpstreamError for quote requests; never mask healthy quotes with candle 429s
             if (category === 'quotes') {
@@ -1531,13 +1974,14 @@ export class UpstoxMarketProvider implements IMarketDataProvider {
               code: 'HTTP_429',
               error,
               latencyMs: totalLatencyMs,
-              retryAfterSeconds,
-              originalRetryAfterSeconds: retryAfterSeconds,
-              nextRetryAtIST: formatISTTimestamp(cooldownUntilMs),
+              retryAfterSeconds: effectiveRemainingSec,
+              originalRetryAfterSeconds: isNewOrExtending ? retryAfterSeconds : catState.originalRetryAfterSeconds,
+              nextRetryAtIST: formatISTTimestamp(effectiveUntilMs),
               category,
               upstreamErrorCode: sanitizedCode,
-              rateLimitCause: cause,
-              upstreamRequestSent: true
+              rateLimitCause: classification.cause,
+              upstreamRequestSent: true,
+              responseMetadata: responseMeta
             };
           }
 
@@ -1549,24 +1993,54 @@ export class UpstoxMarketProvider implements IMarketDataProvider {
           }
 
           if (!res.ok) {
+            let rawBodyText = '';
+            try {
+              rawBodyText = await res.text();
+            } catch {
+              rawBodyText = '';
+            }
+            const responseFormat = detectResponseFormat(contentType, rawBodyText);
             let details = '';
             let rawCode: unknown = null;
-            try {
-              const errBody = await res.json();
-              const firstErr = Array.isArray(errBody?.errors) ? errBody.errors[0] : null;
-              rawCode = firstErr?.errorCode ?? firstErr?.code ?? errBody?.code ?? null;
-              details = firstErr?.message || errBody?.message || (errBody?.errors && JSON.stringify(errBody.errors)) || '';
-            } catch {
+            if (responseFormat === 'JSON') {
+              try {
+                const errBody = JSON.parse(rawBodyText);
+                const firstErr = Array.isArray(errBody?.errors) ? errBody.errors[0] : null;
+                rawCode = firstErr?.errorCode ?? firstErr?.code ?? errBody?.code ?? null;
+                details = firstErr?.message || errBody?.message || '';
+              } catch {
+                details = res.statusText;
+              }
+            } else {
               details = res.statusText;
             }
             const safeDetails = redactSecret(details || res.statusText, this.accessToken).slice(0, 180);
             const sanitizedCode = sanitizeUpstreamCode(rawCode);
+            const errorReason = allowlistErrorReason(details || rawBodyText.slice(0, 512) || res.statusText, responseFormat);
             const code = classifyUpstoxStatusCode(res.status, safeDetails);
-            const error = `Upstox API returned status ${res.status}: ${safeDetails}`;
+            const error = `Upstox API returned status ${res.status}: ${errorReason || safeDetails}`;
+            const responseMeta: UpstreamResponseMetadata = {
+              httpStatus: res.status,
+              contentType,
+              responseFormat,
+              upstreamErrorCode: sanitizedCode,
+              errorReason,
+              rawRetryAfter,
+              retryAfterSeconds: null,
+              serverHeader,
+              cfRayPresent,
+              upstreamRequestId,
+              latencyMs: totalLatencyMs,
+              category,
+              upstreamRequestSent: true,
+              classificationConfidence: 'MEDIUM',
+              classificationReason: `Upstream returned HTTP ${res.status}.`
+            };
             catState.lastHttpStatus = res.status;
             catState.lastErrorCode = code;
             catState.lastSanitizedUpstreamCode = sanitizedCode;
             catState.lastError = error;
+            catState.lastResponseMetadata = responseMeta;
             return {
               ok: false,
               status: res.status,
@@ -1575,18 +2049,46 @@ export class UpstoxMarketProvider implements IMarketDataProvider {
               latencyMs: totalLatencyMs,
               category,
               upstreamErrorCode: sanitizedCode,
-              upstreamRequestSent: true
+              upstreamRequestSent: true,
+              responseMetadata: responseMeta
             };
           }
 
           const json = await res.json();
-          // Clear ONLY THIS category's cooldown on success — never clear another category's active cooldown!
-          catState.cooldownUntilMs = null;
-          catState.originalRetryAfterSeconds = null;
+          // Concurrent race-condition fix: NEVER clear an unexpired active cooldown on a concurrent HTTP 200!
+          // Keep the valid response data usable while preserving any active cooldown deadline.
+          const nowAfterSuccess = Date.now();
+          const hasUnexpiredCooldown = Boolean(catState.cooldownUntilMs && nowAfterSuccess < catState.cooldownUntilMs);
+          if (!hasUnexpiredCooldown) {
+            catState.cooldownUntilMs = null;
+            catState.originalRetryAfterSeconds = null;
+            catState.lastErrorCode = null;
+            catState.lastCause = null;
+            catState.lastError = null;
+          }
           catState.lastHttpStatus = res.status;
-          catState.lastErrorCode = null;
-          catState.lastCause = null;
-          catState.lastError = null;
+          const successMeta: UpstreamResponseMetadata = {
+            httpStatus: res.status,
+            contentType: contentType ?? 'application/json',
+            responseFormat: 'JSON',
+            upstreamErrorCode: null,
+            errorReason: null,
+            rawRetryAfter: null,
+            retryAfterSeconds: null,
+            serverHeader,
+            cfRayPresent,
+            upstreamRequestId,
+            latencyMs: totalLatencyMs,
+            category,
+            upstreamRequestSent: true,
+            classificationConfidence: 'HIGH',
+            classificationReason: hasUnexpiredCooldown
+              ? 'Upstream returned HTTP 200 while an earlier unexpired cooldown remained active and was preserved.'
+              : 'Upstream returned a valid JSON HTTP 200 response.'
+          };
+          if (!hasUnexpiredCooldown) {
+            catState.lastResponseMetadata = successMeta;
+          }
           if (category === 'quotes') {
             lastUpstreamError = null;
           }
@@ -1596,7 +2098,8 @@ export class UpstoxMarketProvider implements IMarketDataProvider {
             latencyMs: totalLatencyMs,
             category,
             httpStatus: res.status,
-            upstreamRequestSent: true
+            upstreamRequestSent: true,
+            responseMetadata: successMeta
           };
         } catch (err) {
           totalLatencyMs += Math.max(0, Date.now() - startedAt);
@@ -1606,9 +2109,27 @@ export class UpstoxMarketProvider implements IMarketDataProvider {
           }
           const raw = err instanceof Error ? err.message : 'Network error contacting Upstox API';
           const safeMsg = redactSecret(raw, this.accessToken);
+          const errMeta: UpstreamResponseMetadata = {
+            httpStatus: 0,
+            contentType: null,
+            responseFormat: 'EMPTY',
+            upstreamErrorCode: null,
+            errorReason: 'Network error',
+            rawRetryAfter: null,
+            retryAfterSeconds: null,
+            serverHeader: null,
+            cfRayPresent: false,
+            upstreamRequestId: null,
+            latencyMs: totalLatencyMs,
+            category,
+            upstreamRequestSent: true,
+            classificationConfidence: 'LOW',
+            classificationReason: 'Upstream fetch threw a network error before receiving an HTTP response.'
+          };
           catState.lastHttpStatus = 0;
           catState.lastErrorCode = 'NETWORK_ERROR';
           catState.lastError = safeMsg;
+          catState.lastResponseMetadata = errMeta;
           return {
             ok: false,
             status: 0,
@@ -1616,7 +2137,8 @@ export class UpstoxMarketProvider implements IMarketDataProvider {
             error: safeMsg,
             latencyMs: totalLatencyMs,
             category,
-            upstreamRequestSent: true
+            upstreamRequestSent: true,
+            responseMetadata: errMeta
           };
         }
       }
@@ -1628,7 +2150,24 @@ export class UpstoxMarketProvider implements IMarketDataProvider {
         error: 'Unable to reach Upstox API after bounded retry.',
         latencyMs: totalLatencyMs,
         category,
-        upstreamRequestSent: true
+        upstreamRequestSent: true,
+        responseMetadata: {
+          httpStatus: 0,
+          contentType: null,
+          responseFormat: 'EMPTY',
+          upstreamErrorCode: null,
+          errorReason: 'Network error',
+          rawRetryAfter: null,
+          retryAfterSeconds: null,
+          serverHeader: null,
+          cfRayPresent: false,
+          upstreamRequestId: null,
+          latencyMs: totalLatencyMs,
+          category,
+          upstreamRequestSent: true,
+          classificationConfidence: 'LOW',
+          classificationReason: 'Upstream fetch failed after bounded retry without receiving an HTTP response.'
+        }
       };
     };
 
@@ -3036,6 +3575,7 @@ export class UpstoxMarketProvider implements IMarketDataProvider {
         nextRetryAtIST: snap.nextRetryAtIST,
         upstreamRequestSent: false,
         cacheStatus: 'NOT_APPLICABLE',
+        responseMetadata: snap.lastResponseMetadata,
         ...withCatCounts(cat),
         detail: `Skipped upstream request — active ${cat} cooldown (${snap.remainingSeconds}s remaining, next retry ${snap.nextRetryAtIST || 'pending'}${snap.cause ? ` • ${snap.cause}` : ''}).`
       };
@@ -3113,6 +3653,7 @@ export class UpstoxMarketProvider implements IMarketDataProvider {
           nextRetryAtIST: relQuoteResp.nextRetryAtIST ?? null,
           upstreamRequestSent: relQuoteResp.upstreamRequestSent,
           cacheStatus: 'MISS',
+          responseMetadata: relQuoteResp.responseMetadata,
           ...withCatCounts('quotes'),
           detail: relQuoteResp.error
         });
@@ -3185,6 +3726,7 @@ export class UpstoxMarketProvider implements IMarketDataProvider {
           nextRetryAtIST: idxResp.nextRetryAtIST ?? null,
           upstreamRequestSent: idxResp.upstreamRequestSent,
           cacheStatus: 'MISS',
+          responseMetadata: idxResp.responseMetadata,
           ...withCatCounts('quotes'),
           detail: idxResp.error
         });
@@ -3258,6 +3800,7 @@ export class UpstoxMarketProvider implements IMarketDataProvider {
           nextRetryAtIST: d1Resp.nextRetryAtIST ?? null,
           upstreamRequestSent: d1Resp.upstreamRequestSent,
           cacheStatus: 'MISS',
+          responseMetadata: d1Resp.responseMetadata,
           ...withCatCounts('historical_candles'),
           detail: d1Resp.error
         });
@@ -3365,6 +3908,7 @@ export class UpstoxMarketProvider implements IMarketDataProvider {
             nextRetryAtIST: primaryFail.nextRetryAtIST ?? null,
             upstreamRequestSent: sentAny,
             cacheStatus: 'MISS',
+            responseMetadata: primaryFail.responseMetadata,
             ...withCatCounts(primaryFail.category),
             detail: primaryFail.error
           });
@@ -3431,6 +3975,7 @@ export class UpstoxMarketProvider implements IMarketDataProvider {
           nextRetryAtIST: uniResp.nextRetryAtIST ?? null,
           upstreamRequestSent: uniResp.upstreamRequestSent,
           cacheStatus: 'MISS',
+          responseMetadata: uniResp.responseMetadata,
           ...withCatCounts('quotes'),
           detail: uniResp.error
         });
@@ -3509,6 +4054,156 @@ export class UpstoxMarketProvider implements IMarketDataProvider {
         note: 'Request counts reflect this Worker isolate only; Upstox enforces global account quotas.',
         categories: getAllRateLimitSnapshots()
       }
+    };
+  }
+
+  /**
+   * Executes a single strictly allowlisted isolated diagnostic probe with ZERO auto-retries.
+   * Respects category cooldowns and the auth circuit breaker; returns safe metadata only.
+   */
+  async runIsolatedDiagnostic(target: IsolatedDiagnosticTarget): Promise<IsolatedDiagnosticResult> {
+    const configMap: Record<IsolatedDiagnosticTarget, { label: string; category: UpstoxApiCategory }> = {
+      reliance_quote: { label: 'RELIANCE Quote (v2)', category: 'quotes' },
+      reliance_daily: { label: 'RELIANCE Daily Candle (v3)', category: 'historical_candles' },
+      reliance_intraday_15m: { label: 'RELIANCE Intraday 15M Candle (v3)', category: 'intraday_candles' }
+    };
+    const cfg = configMap[target];
+    const checkedAtIST = formatISTTimestamp(Date.now());
+    const relianceKey = getUpstoxInstrumentKey('RELIANCE');
+
+    if (!this.isConfigured) {
+      const counts = getCategoryRequestCounts(cfg.category);
+      return {
+        target,
+        label: cfg.label,
+        category: cfg.category,
+        status: this.allowDemoFallback ? 'DEMO_MODE' : 'UNAVAILABLE',
+        upstreamRequestSent: false,
+        skippedReason: 'UPSTOX_ACCESS_TOKEN is not configured on the server.',
+        latencyMs: 0,
+        checkedAtIST,
+        marketDataTimestampIST: null,
+        summary: 'No upstream request sent because Upstox credentials are not configured.',
+        cause: null,
+        responseMetadata: {
+          httpStatus: null,
+          contentType: null,
+          responseFormat: 'EMPTY',
+          upstreamErrorCode: null,
+          errorReason: 'Credentials not configured',
+          rawRetryAfter: null,
+          retryAfterSeconds: null,
+          serverHeader: null,
+          cfRayPresent: false,
+          upstreamRequestId: null,
+          latencyMs: 0,
+          category: cfg.category,
+          upstreamRequestSent: false,
+          classificationConfidence: 'HIGH',
+          classificationReason: 'No upstream request was sent because credentials are missing.'
+        },
+        requestCounts: counts
+      };
+    }
+
+    let url: string;
+    if (target === 'reliance_quote') {
+      url = `https://api.upstox.com/v2/market-quote/quotes?instrument_key=${encodeURIComponent(relianceKey)}`;
+    } else if (target === 'reliance_daily') {
+      const range = buildISTDateRange('1D', 10);
+      url = `https://api.upstox.com/v3/historical-candle/${encodeURIComponent(relianceKey)}/days/1/${range.toDate}/${range.fromDate}`;
+    } else {
+      url = `https://api.upstox.com/v3/historical-candle/intraday/${encodeURIComponent(relianceKey)}/minutes/15`;
+    }
+
+    const resp = await this.fetchJsonWithHandling(url, {
+      maxRetries: 0,
+      category: cfg.category
+    });
+    const counts = getCategoryRequestCounts(cfg.category);
+
+    if (!resp.ok) {
+      const status: IsolatedDiagnosticResult['status'] =
+        resp.status === 401 || resp.status === 403
+          ? 'AUTH_EXPIRED'
+          : resp.skippedCooldown
+          ? 'SKIPPED_COOLDOWN'
+          : resp.status === 429
+          ? 'RATE_LIMITED'
+          : 'FAILED';
+      return {
+        target,
+        label: cfg.label,
+        category: cfg.category,
+        status,
+        upstreamRequestSent: resp.upstreamRequestSent,
+        skippedReason: resp.skippedCooldown
+          ? `Active ${cfg.category} cooldown — skipped upstream call (${resp.retryAfterSeconds ?? 0}s remaining).`
+          : !resp.upstreamRequestSent
+          ? 'Auth circuit breaker active — skipped upstream call.'
+          : null,
+        latencyMs: resp.latencyMs,
+        checkedAtIST: formatISTTimestamp(Date.now()),
+        marketDataTimestampIST: null,
+        summary: resp.error,
+        cooldownRemainingSeconds: resp.retryAfterSeconds ?? null,
+        nextRetryAtIST: resp.nextRetryAtIST ?? null,
+        cause: resp.rateLimitCause ?? null,
+        responseMetadata: resp.responseMetadata,
+        requestCounts: counts
+      };
+    }
+
+    if (target === 'reliance_quote') {
+      const idx = buildQuoteLookupIndex(resp.json?.data || {});
+      const item = lookupQuoteItem(idx, 'RELIANCE');
+      const ltp = item && typeof item.last_price === 'number' && Number.isFinite(item.last_price) ? item.last_price : null;
+      const tsMs = item ? parseUpstreamTimestampMs(item.last_trade_time) ?? parseUpstreamTimestampMs(item.timestamp) : null;
+      return {
+        target,
+        label: cfg.label,
+        category: cfg.category,
+        status: ltp && ltp > 0 ? 'PASS' : 'UNAVAILABLE',
+        upstreamRequestSent: resp.upstreamRequestSent,
+        skippedReason: null,
+        latencyMs: resp.latencyMs,
+        checkedAtIST: formatISTTimestamp(Date.now()),
+        marketDataTimestampIST: tsMs ? formatISTTimestamp(tsMs) : null,
+        summary: ltp && ltp > 0
+          ? `HTTP 200 OK — RELIANCE LTP Rs. ${ltp.toFixed(2)}`
+          : 'HTTP 200 received, but RELIANCE quote payload was missing.',
+        samplePrice: ltp,
+        cause: null,
+        responseMetadata: resp.responseMetadata,
+        requestCounts: counts
+      };
+    }
+
+    const rawRows: [string, number, number, number, number, number][] = resp.json?.data?.candles || [];
+    const parsed = rawRows
+      .map(row => parseUpstoxCandleRow(row, target === 'reliance_intraday_15m'))
+      .filter((c): c is OHLCVCandle => c !== null)
+      .sort((a, b) => a.timeUnix - b.timeUnix);
+    const latest = parsed.length > 0 ? parsed[parsed.length - 1] : null;
+
+    return {
+      target,
+      label: cfg.label,
+      category: cfg.category,
+      status: parsed.length > 0 ? 'PASS' : 'UNAVAILABLE',
+      upstreamRequestSent: resp.upstreamRequestSent,
+      skippedReason: null,
+      latencyMs: resp.latencyMs,
+      checkedAtIST: formatISTTimestamp(Date.now()),
+      marketDataTimestampIST: latest ? formatISTTimestamp(latest.timeUnix * 1000) : null,
+      summary: parsed.length > 0
+        ? `HTTP 200 OK — ${parsed.length} valid candle(s) received (latest: ${latest?.timestamp})`
+        : 'HTTP 200 received, but zero valid candles were returned.',
+      candleCount: parsed.length,
+      latestCandleTimestamp: latest?.timestamp ?? null,
+      cause: null,
+      responseMetadata: resp.responseMetadata,
+      requestCounts: counts
     };
   }
 }

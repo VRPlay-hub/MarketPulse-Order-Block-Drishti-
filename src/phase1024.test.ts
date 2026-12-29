@@ -173,7 +173,7 @@ test('Phase 10.2.4: candle 429 (Retry-After: 900) is isolated from quotes, never
     const histSnap = getCategoryRateLimitSnapshot('historical_candles', fakeNow);
     assert.equal(histSnap.originalRetryAfterSeconds, 900);
     assert.equal(histSnap.remainingSeconds, 900);
-    assert.equal(histSnap.cause, 'BROKER_QUOTA');
+    assert.equal(histSnap.cause, 'CONFIRMED_UPSTOX_RATE_LIMIT');
     assert.equal(histSnap.lastSanitizedUpstreamCode, 'UDAPI10005');
 
     // 2. Repeated manual forceRefresh during cooldown MUST NOT hit upstream historical_candles

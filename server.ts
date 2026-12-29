@@ -249,14 +249,44 @@ app.get('/api/market/diagnostics', async (_req: Request, res: Response) => {
   try {
     const provider = getMarketDataProvider();
     const report = await provider.runDiagnostics();
-    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('Cache-Control', 'private, no-store');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
     res.json({
       success: true,
       data: report
     });
   } catch (error) {
     const msg = error instanceof Error ? error.message : 'Failed to run feed diagnostics';
-    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('Cache-Control', 'private, no-store');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.status(500).json({ success: false, error: msg });
+  }
+});
+
+// GET /api/market/diagnostics/isolated - Owner-only single-request probe (strict target allowlist, zero auto-retry)
+app.get('/api/market/diagnostics/isolated', async (req: Request, res: Response) => {
+  const allowedTargets = new Set(['reliance_quote', 'reliance_daily', 'reliance_intraday_15m']);
+  const rawTarget = typeof req.query.target === 'string' ? req.query.target.trim() : '';
+  res.setHeader('Cache-Control', 'private, no-store');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  if (!allowedTargets.has(rawTarget)) {
+    res.status(400).json({
+      success: false,
+      error: 'Invalid diagnostic target. Allowed values: reliance_quote, reliance_daily, reliance_intraday_15m.'
+    });
+    return;
+  }
+  try {
+    const provider = getMarketDataProvider();
+    const result = await provider.runIsolatedDiagnostic(
+      rawTarget as 'reliance_quote' | 'reliance_daily' | 'reliance_intraday_15m'
+    );
+    res.json({
+      success: true,
+      data: result
+    });
+  } catch (error) {
+    const msg = error instanceof Error ? error.message : 'Failed to run isolated diagnostic';
     res.status(500).json({ success: false, error: msg });
   }
 });

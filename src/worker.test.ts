@@ -239,7 +239,7 @@ test('Cloudflare Worker serves GET /api/market/diagnostics for authorized owner 
   });
   const res = await worker.fetch(req, baseEnv);
   assert.equal(res.status, 200);
-  assert.equal(res.headers.get('Cache-Control'), 'no-store');
+  assert.equal(res.headers.get('Cache-Control'), 'private, no-store');
   const json = await res.json() as { success: boolean; data: { overallStatus: string; checks: unknown[] } };
   assert.equal(json.success, true);
   assert.equal(json.data.overallStatus, 'DEMO_MODE');

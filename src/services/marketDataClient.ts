@@ -132,9 +132,59 @@ export type UpstoxApiCategoryClient =
   | 'market_info';
 
 export type RateLimitCauseClient =
-  | 'BROKER_QUOTA'
-  | 'GATEWAY_THROTTLING'
-  | 'RATE_LIMITED_UNKNOWN';
+  | 'CONFIRMED_UPSTOX_RATE_LIMIT'
+  | 'SUSPECTED_GATEWAY_THROTTLING'
+  | 'UNKNOWN_HTTP_429';
+
+export type ResponseBodyFormatClient = 'JSON' | 'HTML' | 'TEXT' | 'EMPTY';
+export type ClassificationConfidenceClient = 'HIGH' | 'MEDIUM' | 'LOW';
+
+export interface UpstreamResponseMetadataClient {
+  httpStatus: number | null;
+  contentType: string | null;
+  responseFormat: ResponseBodyFormatClient;
+  upstreamErrorCode: string | null;
+  errorReason: string | null;
+  rawRetryAfter: string | null;
+  retryAfterSeconds: number | null;
+  serverHeader: string | null;
+  cfRayPresent: boolean;
+  upstreamRequestId: string | null;
+  latencyMs: number;
+  category: UpstoxApiCategoryClient;
+  upstreamRequestSent: boolean;
+  classificationConfidence: ClassificationConfidenceClient;
+  classificationReason: string;
+}
+
+export type IsolatedDiagnosticTargetClient =
+  | 'reliance_quote'
+  | 'reliance_daily'
+  | 'reliance_intraday_15m';
+
+export interface IsolatedDiagnosticResultClient {
+  target: IsolatedDiagnosticTargetClient;
+  label: string;
+  category: UpstoxApiCategoryClient;
+  status: 'PASS' | 'RATE_LIMITED' | 'SKIPPED_COOLDOWN' | 'AUTH_EXPIRED' | 'FAILED' | 'UNAVAILABLE' | 'DEMO_MODE';
+  upstreamRequestSent: boolean;
+  skippedReason: string | null;
+  latencyMs: number;
+  checkedAtIST: string;
+  marketDataTimestampIST: string | null;
+  summary: string;
+  samplePrice?: number | null;
+  candleCount?: number | null;
+  latestCandleTimestamp?: string | null;
+  cooldownRemainingSeconds?: number | null;
+  nextRetryAtIST?: string | null;
+  cause: RateLimitCauseClient | null;
+  responseMetadata: UpstreamResponseMetadataClient;
+  requestCounts: {
+    requestsLast1m: number;
+    requestsLast30m: number;
+  };
+}
 
 export interface CategoryRateLimitClientSnapshot {
   category: UpstoxApiCategoryClient;
@@ -147,6 +197,7 @@ export interface CategoryRateLimitClientSnapshot {
   lastErrorCode: string | null;
   lastHttpStatus: number | null;
   lastSanitizedUpstreamCode: string | null;
+  lastResponseMetadata?: UpstreamResponseMetadataClient | null;
   requestsLast1m: number;
   requestsLast30m: number;
 }
@@ -159,6 +210,12 @@ export interface ProviderClientStatus {
   rateLimitRemaining: number;
   cacheHitRatePercent: number;
   feedHealth: 'HEALTHY' | 'STALE' | 'OFFLINE' | 'SYNTHETIC_SIMULATION' | 'MARKET_CLOSED';
+  authHealth?: 'AUTHENTICATED' | 'EXPIRED' | 'UNCONFIGURED' | 'DEMO';
+  quoteHealth?: 'HEALTHY' | 'RATE_LIMITED' | 'DEGRADED' | 'STALE' | 'MARKET_CLOSED' | 'OFFLINE' | 'DEMO';
+  historicalCandleHealth?: 'HEALTHY' | 'RATE_LIMITED' | 'PARTIAL' | 'UNAVAILABLE' | 'UNKNOWN' | 'DEMO';
+  intradayCandleHealth?: 'HEALTHY' | 'RATE_LIMITED' | 'UNAVAILABLE' | 'UNKNOWN' | 'DEMO';
+  analyticsAvailability?: 'AVAILABLE' | 'PARTIAL' | 'UNAVAILABLE' | 'DEMO';
+  overallHealth?: 'HEALTHY' | 'DEGRADED' | 'FAILED' | 'MARKET_CLOSED' | 'DEMO';
   feedState?:
     | 'CONNECTED_UPSTOX'
     | 'LIVE_QUOTES'
@@ -439,6 +496,7 @@ export interface FeedDiagnosticClientCheck {
   cacheStatus?: 'HIT' | 'MISS' | 'BYPASSED' | 'NOT_APPLICABLE';
   requestsLast1m?: number;
   requestsLast30m?: number;
+  responseMetadata?: UpstreamResponseMetadataClient | null;
 }
 
 export interface FeedDiagnosticsClientReport {
@@ -466,6 +524,19 @@ export async function fetchFeedDiagnostics(): Promise<FeedDiagnosticsClientRepor
   const res = await authenticatedFetch('/api/market/diagnostics');
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
   const json = await res.json();
+  return json.data;
+}
+
+export async function runIsolatedDiagnostic(
+  target: IsolatedDiagnosticTargetClient
+): Promise<IsolatedDiagnosticResultClient> {
+  const res = await authenticatedFetch(
+    `/api/market/diagnostics/isolated?target=${encodeURIComponent(target)}`
+  );
+  const json = await res.json().catch(() => null);
+  if (!res.ok) {
+    throw new Error(json?.error || `HTTP ${res.status}`);
+  }
   return json.data;
 }
 

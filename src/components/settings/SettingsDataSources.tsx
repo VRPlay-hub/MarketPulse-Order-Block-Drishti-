@@ -22,11 +22,14 @@ import {
   fetchProviderStatus,
   fetchUpstoxConnectionStatus,
   fetchFeedDiagnostics,
+  runIsolatedDiagnostic,
   connectUpstoxAccount,
   disconnectUpstoxAccount,
   type ProviderClientStatus,
   type UpstoxClientSessionStatus,
-  type FeedDiagnosticsClientReport
+  type FeedDiagnosticsClientReport,
+  type IsolatedDiagnosticTargetClient,
+  type IsolatedDiagnosticResultClient
 } from '../../services/marketDataClient.ts';
 import {
   REFRESH_INTERVAL_OPTIONS,
@@ -52,6 +55,8 @@ interface SettingsDataSourcesProps {
     failed: number;
     failedSymbols: string[];
   };
+  isDiagnosticMode?: boolean;
+  onToggleDiagnosticMode?: (enabled: boolean) => void;
   onRetryCandles?: () => void;
 }
 
@@ -66,12 +71,19 @@ export function SettingsDataSources({
   rateLimitUntilMs = null,
   candleRateLimitUntilMs = null,
   candleLoadState,
+  isDiagnosticMode = false,
+  onToggleDiagnosticMode,
   onRetryCandles
 }: SettingsDataSourcesProps) {
   const [providerStatus, setProviderStatus] = useState<ProviderClientStatus | null>(null);
   const [isPinging, setIsPinging] = useState(false);
   const [diagnosticsLog, setDiagnosticsLog] = useState<string | null>(null);
   const [diagnosticsReport, setDiagnosticsReport] = useState<FeedDiagnosticsClientReport | null>(null);
+  const [isolatedRunningTarget, setIsolatedRunningTarget] = useState<IsolatedDiagnosticTargetClient | null>(null);
+  const [isolatedResults, setIsolatedResults] = useState<
+    Partial<Record<IsolatedDiagnosticTargetClient, IsolatedDiagnosticResultClient>>
+  >({});
+  const [isolatedError, setIsolatedError] = useState<string | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
 
   // Upstox Session Connection State
@@ -98,14 +110,17 @@ export function SettingsDataSources({
     }
   };
 
+  // Status endpoints (/api/market/status and /api/market/upstox/status) are local-only memory/cache reads (0 upstream Upstox calls).
+  // Pause the 30s local poll completely while Isolated Diagnostic Mode is active.
   useEffect(() => {
+    if (isDiagnosticMode) return;
     loadStatus();
     const interval = setInterval(() => {
       if (typeof document !== 'undefined' && document.hidden) return;
       loadStatus();
     }, 30000);
     return () => clearInterval(interval);
-  }, []);
+  }, [isDiagnosticMode]);
 
   const effectiveQuoteCooldownUntil = Math.max(
     rateLimitUntilMs ?? 0,
@@ -200,6 +215,22 @@ export function SettingsDataSources({
       setDiagnosticsLog(`ERROR: Diagnostics failed: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
       setIsPinging(false);
+    }
+  };
+
+  const handleRunIsolatedProbe = async (target: IsolatedDiagnosticTargetClient) => {
+    if (isolatedRunningTarget) return;
+    setIsolatedRunningTarget(target);
+    setIsolatedError(null);
+    try {
+      const result = await runIsolatedDiagnostic(target);
+      setIsolatedResults(prev => ({ ...prev, [target]: result }));
+      // Refresh local-only status snapshot so separated health cards reflect the latest probe outcome
+      await loadStatus();
+    } catch (err) {
+      setIsolatedError(err instanceof Error ? err.message : 'Isolated diagnostic request failed.');
+    } finally {
+      setIsolatedRunningTarget(null);
     }
   };
 
@@ -330,97 +361,153 @@ export function SettingsDataSources({
           </button>
         </div>
 
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
-          <div className="p-3 bg-slate-950 border border-slate-800 rounded font-mono">
-            <span className="text-[10px] text-slate-500 uppercase block">Provider</span>
-            <div className="text-xs font-bold text-white mt-0.5 line-clamp-1" title={providerStatus?.providerName}>
-              {providerStatus?.providerName || (isUpstoxMode ? 'Upstox Developer API' : 'Synthetic Demonstration Provider')}
-            </div>
-            <div className={`text-[10px] mt-0.5 flex items-center gap-1 ${
-              isUpstoxMode
-                ? providerStatus?.feedState === 'MARKET_CLOSED'
-                  ? 'text-sky-400'
-                  : providerStatus?.feedState === 'DATA_UNAVAILABLE'
-                  ? 'text-rose-400'
-                  : 'text-emerald-400'
-                : 'text-amber-400'
-            }`}>
-              <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${
-                isUpstoxMode
-                  ? providerStatus?.feedState === 'MARKET_CLOSED'
-                    ? 'bg-sky-400'
-                    : providerStatus?.feedState === 'DATA_UNAVAILABLE'
-                    ? 'bg-rose-400'
-                    : 'bg-emerald-400'
-                  : 'bg-amber-400'
-              }`}></span>
-              <span className="truncate">
-                {isUpstoxMode
-                  ? providerStatus?.feedState === 'MARKET_CLOSED'
-                    ? 'Upstox (Market Closed)'
-                    : providerStatus?.feedState === 'DATA_UNAVAILABLE'
-                    ? 'Upstox (Unavailable)'
-                    : 'Upstox (v2 Quotes / v3 Candles)'
-                  : 'Demonstration Mode'}
-              </span>
-            </div>
-          </div>
+        {/* Separated Health Breakdown (never conflates quote health with candle or analytics availability) */}
+        {(() => {
+          const badgeClass = (value: string | undefined) => {
+            switch (value) {
+              case 'AUTHENTICATED':
+              case 'HEALTHY':
+              case 'AVAILABLE':
+                return 'text-emerald-400';
+              case 'PARTIAL':
+              case 'MARKET_CLOSED':
+                return 'text-sky-400';
+              case 'RATE_LIMITED':
+              case 'DEGRADED':
+              case 'STALE':
+                return 'text-amber-400';
+              case 'EXPIRED':
+              case 'OFFLINE':
+              case 'FAILED':
+              case 'UNAVAILABLE':
+                return 'text-rose-400';
+              case 'DEMO':
+                return 'text-amber-300';
+              default:
+                return 'text-slate-400';
+            }
+          };
+          const analyticsLoaded =
+            candleLoadState && candleLoadState.total > 0
+              ? candleLoadState.loaded
+              : (providerStatus?.candlesCachedCount ?? 0);
+          const analyticsTotal =
+            candleLoadState && candleLoadState.total > 0
+              ? candleLoadState.total
+              : (providerStatus?.trackedUniverseCount ?? 24);
+          const analyticsLabel =
+            providerStatus?.analyticsAvailability === 'DEMO'
+              ? 'DEMO'
+              : analyticsLoaded === 0
+              ? 'UNAVAILABLE'
+              : analyticsLoaded < analyticsTotal
+              ? `PARTIAL (${analyticsLoaded}/${analyticsTotal})`
+              : `AVAILABLE (${analyticsLoaded}/${analyticsTotal})`;
 
-          <div className="p-3 bg-slate-950 border border-slate-800 rounded font-mono">
-            <span className="text-[10px] text-slate-500 uppercase block">Feed Health</span>
-            <div className={`text-xs font-bold mt-0.5 ${
-              providerStatus?.feedHealth === 'OFFLINE'
-                ? 'text-rose-400'
-                : providerStatus?.feedHealth === 'STALE'
-                ? 'text-amber-400'
-                : 'text-sky-400'
-            }`}>
-              {providerStatus?.feedHealth || 'CHECKING'}
-            </div>
-            <div className="text-[10px] text-slate-400 mt-0.5">
-              {diagnosticsReport
-                ? `Diagnostics: ${diagnosticsReport.totalLatencyMs}ms`
-                : providerStatus
-                ? `Age/Latency: ${providerStatus.latencyMs}ms`
-                : 'Run diagnostics for latency'}
-            </div>
-          </div>
+          return (
+            <div className="space-y-3">
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3 text-xs">
+                <div className="p-3 bg-slate-950 border border-slate-800 rounded font-mono">
+                  <span className="text-[10px] text-slate-500 uppercase block">Overall System Health</span>
+                  <div className={`text-xs font-bold mt-0.5 ${badgeClass(providerStatus?.overallHealth || 'UNKNOWN')}`}>
+                    {providerStatus?.overallHealth || (isUpstoxMode ? 'UNKNOWN' : 'DEMO')}
+                  </div>
+                  <div className="text-[10px] text-slate-400 mt-0.5 truncate" title={providerStatus?.providerName}>
+                    {providerStatus?.providerName || (isUpstoxMode ? 'Upstox Developer API' : 'Demonstration Provider')}
+                  </div>
+                </div>
 
-          <div className="p-3 bg-slate-950 border border-slate-800 rounded font-mono">
-            <span className="text-[10px] text-slate-500 uppercase block">Candle Analytics</span>
-            <div className="text-xs font-bold text-white mt-0.5 tabular-nums">
-              {candleLoadState && candleLoadState.total > 0
-                ? `${candleLoadState.loaded}/${candleLoadState.total} Loaded`
-                : `${providerStatus?.candlesCachedCount ?? 0}/${providerStatus?.trackedUniverseCount ?? 24} Cached`}
-            </div>
-            <div className="text-[10px] text-slate-400 mt-0.5 flex items-center justify-between gap-2">
-              <span>
-                {candleLoadState?.isHydrating
-                  ? 'Hydrating batches...'
-                  : candleLoadState && candleLoadState.failed > 0
-                  ? `${candleLoadState.failed} failed`
-                  : `Cache hit: ${providerStatus?.cacheHitRatePercent ?? 0}%`}
-              </span>
-              {onRetryCandles && candleLoadState && candleLoadState.failed > 0 && !candleLoadState.isHydrating && (
-                <button
-                  type="button"
-                  onClick={onRetryCandles}
-                  className="text-sky-400 hover:text-sky-300 underline cursor-pointer"
-                >
-                  Retry
-                </button>
-              )}
-            </div>
-          </div>
+                <div className="p-3 bg-slate-950 border border-slate-800 rounded font-mono">
+                  <span className="text-[10px] text-slate-500 uppercase block">Authentication Status</span>
+                  <div className={`text-xs font-bold mt-0.5 ${badgeClass(providerStatus?.authHealth || (isUpstoxMode ? 'AUTHENTICATED' : 'DEMO'))}`}>
+                    {providerStatus?.authHealth || (isUpstoxMode ? 'AUTHENTICATED' : 'DEMO')}
+                  </div>
+                  <div className="text-[10px] text-slate-400 mt-0.5">
+                    {isUpstoxMode ? 'Read-only token (redacted)' : 'No broker token'}
+                  </div>
+                </div>
 
-          <div className="p-3 bg-slate-950 border border-slate-800 rounded font-mono">
-            <span className="text-[10px] text-slate-500 uppercase block">Last Market Timestamp</span>
-            <div className="text-xs font-semibold text-slate-200 mt-0.5 line-clamp-1" title={displayedLastTick}>
-              {displayedLastTick}
+                <div className="p-3 bg-slate-950 border border-slate-800 rounded font-mono">
+                  <span className="text-[10px] text-slate-500 uppercase block">Quote Feed Health</span>
+                  <div className={`text-xs font-bold mt-0.5 ${badgeClass(providerStatus?.quoteHealth)}`}>
+                    {providerStatus?.quoteHealth || 'UNKNOWN'}
+                  </div>
+                  <div className="text-[10px] text-slate-400 mt-0.5">
+                    {providerStatus?.rateLimitsByCategory?.quotes?.isLimited
+                      ? `Cooldown ${formatCooldownDuration(providerStatus.rateLimitsByCategory.quotes.remainingSeconds)}`
+                      : providerStatus
+                      ? `Age/Latency: ${providerStatus.latencyMs}ms`
+                      : 'Local status read'}
+                  </div>
+                </div>
+
+                <div className="p-3 bg-slate-950 border border-slate-800 rounded font-mono">
+                  <span className="text-[10px] text-slate-500 uppercase block">Historical Candle Health</span>
+                  <div className={`text-xs font-bold mt-0.5 ${badgeClass(providerStatus?.historicalCandleHealth)}`}>
+                    {providerStatus?.historicalCandleHealth || 'UNKNOWN'}
+                  </div>
+                  <div className="text-[10px] text-slate-400 mt-0.5">
+                    {providerStatus?.rateLimitsByCategory?.historical_candles?.isLimited
+                      ? `Cooldown ${formatCooldownDuration(providerStatus.rateLimitsByCategory.historical_candles.remainingSeconds)}`
+                      : `Cached: ${providerStatus?.candlesCachedCount ?? 0}/${analyticsTotal}`}
+                  </div>
+                </div>
+
+                <div className="p-3 bg-slate-950 border border-slate-800 rounded font-mono">
+                  <span className="text-[10px] text-slate-500 uppercase block">Intraday Candle Health</span>
+                  <div className={`text-xs font-bold mt-0.5 ${badgeClass(providerStatus?.intradayCandleHealth)}`}>
+                    {providerStatus?.intradayCandleHealth || 'UNKNOWN'}
+                  </div>
+                  <div className="text-[10px] text-slate-400 mt-0.5">
+                    {providerStatus?.rateLimitsByCategory?.intraday_candles?.isLimited
+                      ? `Cooldown ${formatCooldownDuration(providerStatus.rateLimitsByCategory.intraday_candles.remainingSeconds)}`
+                      : 'Upstox v3 intraday endpoint'}
+                  </div>
+                </div>
+
+                <div className="p-3 bg-slate-950 border border-slate-800 rounded font-mono">
+                  <span className="text-[10px] text-slate-500 uppercase block">Analytics Availability</span>
+                  <div className={`text-xs font-bold mt-0.5 ${badgeClass(providerStatus?.analyticsAvailability || (analyticsLoaded === 0 ? 'UNAVAILABLE' : analyticsLoaded < analyticsTotal ? 'PARTIAL' : 'AVAILABLE'))}`}>
+                    {analyticsLabel}
+                  </div>
+                  <div className="text-[10px] text-slate-400 mt-0.5 flex items-center justify-between gap-2">
+                    <span>
+                      {candleLoadState?.isHydrating
+                        ? 'Hydrating...'
+                        : candleLoadState && candleLoadState.failed > 0
+                        ? `${candleLoadState.failed} failed`
+                        : `Cache hit: ${providerStatus?.cacheHitRatePercent ?? 0}%`}
+                    </span>
+                    {onRetryCandles && !isDiagnosticMode && candleLoadState && candleLoadState.failed > 0 && !candleLoadState.isHydrating && (
+                      <button
+                        type="button"
+                        onClick={onRetryCandles}
+                        className="text-sky-400 hover:text-sky-300 underline cursor-pointer"
+                      >
+                        Retry
+                      </button>
+                    )}
+                  </div>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs font-mono">
+                <div className="p-2.5 bg-slate-950 border border-slate-800 rounded">
+                  <span className="text-[10px] text-slate-500 uppercase block">Market Data Timestamp (IST)</span>
+                  <div className="text-xs font-semibold text-slate-200 mt-0.5 truncate" title={displayedLastTick}>
+                    {displayedLastTick}
+                  </div>
+                </div>
+                <div className="p-2.5 bg-slate-950 border border-slate-800 rounded">
+                  <span className="text-[10px] text-slate-500 uppercase block">Last Request Checked (IST • Local Status Read)</span>
+                  <div className="text-xs font-semibold text-slate-200 mt-0.5 truncate">
+                    {diagnosticsReport?.checkedAtIST || providerStatus?.serverCheckedAt || 'Not checked yet'}
+                  </div>
+                </div>
+              </div>
             </div>
-            <div className="text-[10px] text-slate-400 mt-0.5">IST Timezone</div>
-          </div>
-        </div>
+          );
+        })()}
 
         {diagnosticsLog && (
           <div className={`p-2.5 rounded bg-slate-950/80 border font-mono text-[11px] ${
@@ -487,6 +574,21 @@ export function SettingsDataSources({
                       {metaParts.map((part, idx) => (
                         <span key={idx}>{part}</span>
                       ))}
+                    </div>
+                  )}
+                  {check.responseMetadata && check.status !== 'PASS' && (
+                    <div className="text-[10px] text-slate-400 bg-slate-900/70 border border-slate-800/80 rounded px-2 py-1 space-y-0.5">
+                      <div className="flex flex-wrap gap-x-3 gap-y-0.5">
+                        <span>format:{check.responseMetadata.responseFormat}</span>
+                        <span>content-type:{check.responseMetadata.contentType ?? 'none'}</span>
+                        <span>confidence:{check.responseMetadata.classificationConfidence}</span>
+                        <span>cf-ray:{check.responseMetadata.cfRayPresent ? 'present' : 'absent'}</span>
+                        {check.responseMetadata.serverHeader && <span>server:{check.responseMetadata.serverHeader}</span>}
+                        {check.responseMetadata.rawRetryAfter && <span>raw-retry-after:{check.responseMetadata.rawRetryAfter}</span>}
+                        {check.responseMetadata.upstreamRequestId && <span>req-id:{check.responseMetadata.upstreamRequestId}</span>}
+                        {check.responseMetadata.errorReason && <span>reason:{check.responseMetadata.errorReason}</span>}
+                      </div>
+                      <div className="text-slate-500">{check.responseMetadata.classificationReason}</div>
                     </div>
                   )}
                 </div>
@@ -563,6 +665,150 @@ export function SettingsDataSources({
             </div>
           );
         })()}
+        {/* Isolated Diagnostic Mode Toggle & Isolated Candle Diagnostics */}
+        <div className="pt-4 border-t border-slate-800 space-y-4">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-3.5 rounded bg-slate-950 border border-slate-800">
+            <div className="space-y-1">
+              <div className="flex items-center gap-2">
+                <span className="text-xs font-semibold text-slate-200 uppercase tracking-wide">
+                  Isolated Diagnostic Mode
+                </span>
+                <span className={`px-1.5 py-0.5 rounded text-[10px] font-mono font-bold ${
+                  isDiagnosticMode
+                    ? 'bg-amber-500/20 text-amber-300 border border-amber-500/50'
+                    : 'bg-slate-900 text-slate-400 border border-slate-700'
+                }`}>
+                  {isDiagnosticMode ? 'ACTIVE' : 'OFF'}
+                </span>
+              </div>
+              <p className="text-[11px] text-slate-400 max-w-2xl">
+                Persists across reloads. When enabled, disables automatic quote polling, chart polling, 24-symbol hydration, visibility resumes, and the 30s local status poll so you can run single isolated upstream probes without interference.
+              </p>
+            </div>
+            {onToggleDiagnosticMode && (
+              <div className="flex items-center gap-2 shrink-0">
+                {isDiagnosticMode ? (
+                  <button
+                    type="button"
+                    onClick={() => onToggleDiagnosticMode(false)}
+                    className="px-3 py-1.5 rounded text-xs font-semibold bg-amber-500 hover:bg-amber-400 text-slate-950 cursor-pointer"
+                  >
+                    Exit Diagnostic Mode
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => onToggleDiagnosticMode(true)}
+                    className="px-3 py-1.5 rounded text-xs font-medium bg-slate-900 hover:bg-slate-800 text-amber-300 border border-amber-600/50 cursor-pointer"
+                  >
+                    Enable Diagnostic Mode
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
+
+          <div className="space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3 className="text-xs font-semibold text-slate-200 uppercase tracking-wide">
+                  Isolated Candle Diagnostics
+                </h3>
+                <p className="text-[11px] text-slate-400 mt-0.5">
+                  Owner-only manual probes. Each button sends at most 1 genuine upstream request, never auto-retries, respects active cooldowns, and displays safe HTTP metadata only.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={loadStatus}
+                className="px-2.5 py-1 rounded text-[11px] font-mono text-slate-300 bg-slate-950 hover:bg-slate-900 border border-slate-700 cursor-pointer"
+              >
+                Refresh Local Status
+              </button>
+            </div>
+
+            <div className="flex flex-wrap gap-2">
+              {([
+                { target: 'reliance_quote', label: 'Test RELIANCE Quote' },
+                { target: 'reliance_daily', label: 'Test RELIANCE Daily Candle' },
+                { target: 'reliance_intraday_15m', label: 'Test RELIANCE Intraday 15M Candle' }
+              ] as const).map(item => (
+                <button
+                  key={item.target}
+                  type="button"
+                  disabled={isolatedRunningTarget !== null}
+                  onClick={() => void handleRunIsolatedProbe(item.target)}
+                  className="px-3 py-1.5 rounded text-xs font-medium text-sky-200 bg-sky-950/60 hover:bg-sky-900/60 border border-sky-700/70 transition cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+                >
+                  {isolatedRunningTarget === item.target ? `Testing ${item.label.replace('Test ', '')}...` : item.label}
+                </button>
+              ))}
+            </div>
+
+            {isolatedError && (
+              <div className="p-2.5 rounded bg-rose-950/40 border border-rose-700/70 text-rose-200 text-xs font-mono">
+                {isolatedError}
+              </div>
+            )}
+
+            {Object.values(isolatedResults).length > 0 && (
+              <div className="space-y-2">
+                {(['reliance_quote', 'reliance_daily', 'reliance_intraday_15m'] as const).map(targetKey => {
+                  const res = isolatedResults[targetKey];
+                  if (!res) return null;
+                  const meta = res.responseMetadata;
+                  const toneClass =
+                    res.status === 'PASS'
+                      ? 'border-emerald-700/70 bg-emerald-950/20'
+                      : res.status === 'RATE_LIMITED' || res.status === 'SKIPPED_COOLDOWN'
+                      ? 'border-amber-700/70 bg-amber-950/20'
+                      : 'border-rose-700/70 bg-rose-950/20';
+
+                  return (
+                    <div key={targetKey} className={`p-3 rounded border font-mono text-[11px] space-y-1.5 ${toneClass}`}>
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex items-center gap-2">
+                          <span className="font-bold text-white">{res.label}</span>
+                          <span className="px-1.5 py-0.5 rounded bg-slate-900 border border-slate-700 text-[10px] text-slate-200">
+                            {res.status}
+                          </span>
+                          <span className="text-[10px] text-slate-400">
+                            {res.upstreamRequestSent ? 'UPSTREAM SENT (1 req)' : 'SKIPPED (0 req)'}
+                          </span>
+                        </div>
+                        <span className="text-slate-400 tabular-nums">{res.latencyMs}ms • {res.checkedAtIST}</span>
+                      </div>
+
+                      <div className="text-slate-200">{res.summary}</div>
+                      {res.skippedReason && <div className="text-amber-300">{res.skippedReason}</div>}
+
+                      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-x-4 gap-y-1 text-[10px] text-slate-400 pt-1 border-t border-slate-800/80">
+                        <div>HTTP Status: <span className="text-slate-200">{meta.httpStatus ?? 'n/a'}</span></div>
+                        <div>Category: <span className="text-slate-200">{meta.category}</span></div>
+                        <div>Format: <span className="text-slate-200">{meta.responseFormat}</span></div>
+                        <div>Content-Type: <span className="text-slate-200">{meta.contentType ?? 'none'}</span></div>
+                        <div>Cause: <span className="text-slate-200">{res.cause ?? 'none'}</span></div>
+                        <div>Confidence: <span className="text-slate-200">{meta.classificationConfidence}</span></div>
+                        <div>Error Code: <span className="text-slate-200">{meta.upstreamErrorCode ?? 'none'}</span></div>
+                        <div>Error Reason: <span className="text-slate-200">{meta.errorReason ?? 'none'}</span></div>
+                        <div>Raw Retry-After: <span className="text-slate-200">{meta.rawRetryAfter ?? 'none'}</span></div>
+                        <div>Parsed Retry-After: <span className="text-slate-200">{meta.retryAfterSeconds != null ? `${meta.retryAfterSeconds}s` : 'none'}</span></div>
+                        <div>Server Header: <span className="text-slate-200">{meta.serverHeader ?? 'absent'}</span></div>
+                        <div>CF-Ray Present: <span className="text-slate-200">{meta.cfRayPresent ? 'yes' : 'no'}</span></div>
+                        <div>Request ID: <span className="text-slate-200">{meta.upstreamRequestId ?? 'absent'}</span></div>
+                        <div>Market Data TS: <span className="text-slate-200">{res.marketDataTimestampIST ?? 'n/a'}</span></div>
+                        <div>Isolate Counts: <span className="text-slate-200">{res.requestCounts.requestsLast1m}/1m · {res.requestCounts.requestsLast30m}/30m</span></div>
+                      </div>
+                      <div className="text-[10px] text-slate-500">
+                        Classification note: {meta.classificationReason}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        </div>
       </div>
 
       {/* ================= CONNECT YOUR UPSTOX ACCOUNT ================= */}
