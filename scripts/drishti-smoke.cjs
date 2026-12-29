@@ -1,0 +1,118 @@
+// CI-only harness. No backend, saved sessions, external resources or broker credentials.
+const { chromium } = require('playwright');
+const { build } = require('esbuild');
+const fs = require('node:fs');
+const path = require('node:path');
+const assert = require('node:assert/strict');
+
+const origin = 'http://127.0.0.1:4173';
+const dist = path.resolve('dist');
+const fixture = `
+  import { createRoot } from 'react-dom/client';
+  import { useState } from 'react';
+  import { SettingsDataSources } from './src/components/settings/SettingsDataSources.tsx';
+  import { loadIsolatedDiagnosticMode, saveIsolatedDiagnosticMode } from './src/utils/marketSync.ts';
+  function Panel() {
+    const [active, setActive] = useState(() => loadIsolatedDiagnosticMode());
+    return <SettingsDataSources dataSource="LIVE_UPSTOX"
+      isDiagnosticMode={active} onToggleDiagnosticMode={next => {
+        saveIsolatedDiagnosticMode(next); setActive(next);
+      }} onOpenImporter={()=>{}} onResetData={()=>{}} />;
+  }
+  createRoot(document.getElementById('root')).render(<Panel/>);
+`;
+
+async function main() {
+  const bundle = await build({
+    stdin: { contents: fixture, loader: 'tsx', resolveDir: process.cwd() },
+    write: false, bundle: true, jsx: 'automatic', platform: 'browser',
+    define: { 'process.env.NODE_ENV': '"production"' },
+    plugins: [{
+      name: 'fixture-only-auth',
+      setup(builder) {
+        builder.onResolve({ filter: /authService\.ts$/ }, () => ({path:'auth', namespace:'fixture'}));
+        builder.onLoad({filter: /.*/, namespace:'fixture'}, () => ({
+          contents: 'export const getFirebaseIdToken = async () => "local-test";'
+        }));
+      }
+    }]
+  });
+  fs.mkdirSync('browser-results', {recursive:true});
+  const browser = await chromium.launch();
+  try {
+    for (const [label, width, height] of [['desktop',1440,900],['mobile',390,844]]) {
+      const page = await browser.newPage({ viewport:{width,height}, serviceWorkers:'block' });
+      const errors = [], requests = [];
+      page.on('pageerror', err => errors.push(err.message));
+      page.setDefaultTimeout(10000);
+      await page.route('**/*', async route => {
+        const u = new URL(route.request().url());
+        if (u.pathname.startsWith('/api/market/') || u.hostname === 'api.upstox.com')
+          requests.push(u.pathname + u.search);
+        if (u.origin !== origin) return route.abort();
+        if (u.pathname === '/fixture') {
+          const styles = fs.readdirSync('dist/assets').filter(f=>f.endsWith('.css'))
+            .map(f=>'<link rel="stylesheet" href="/assets/'+f+'">').join('');
+          return route.fulfill({contentType:'text/html',body:styles+'<div id="root"></div><script src="/fixture.js"></script>'});
+        }
+        if (u.pathname === '/fixture.js')
+          return route.fulfill({contentType:'application/javascript',body:bundle.outputFiles[0].text});
+        if (['/api/market/status','/api/market/upstox/status'].includes(u.pathname))
+          return route.fulfill({json:{success:true,data:null}});
+        if (u.pathname === '/api/market/diagnostics/isolated')
+          return route.fulfill({json:{success:true,data:{
+            label:'Simulated daily response',status:'RATE_LIMITED',upstreamRequestSent:true,
+            cause:'UNKNOWN_HTTP_429',summary:'Simulated cooldown',latencyMs:7,
+            requestCounts:{requestsLast1m:1,requestsLast30m:1},
+            responseMetadata:{httpStatus:429,category:'historical_candles',
+              classificationConfidence:'LOW',responseFormat:'TEXT',retryAfterSeconds:327}
+          }}});
+        const file = path.resolve(dist, '.'+(u.pathname === '/' ? '/index.html' : u.pathname));
+        if (!file.startsWith(dist+path.sep) || !fs.existsSync(file) || !fs.statSync(file).isFile())
+          return route.fulfill({status:404,body:''});
+        return route.fulfill({path:file});
+      });
+      const button = name => page.getByRole('button',{name,exact:true});
+      const daily = button('Test RELIANCE Daily Candle');
+      const full = button('Run Feed Diagnostics');
+      const shot = name => page.screenshot({path:'browser-results/'+label+'-'+name+'.png'});
+      try {
+        await page.goto(origin);
+        await button('Sign in with Google').waitFor();
+        await shot('login');
+        assert.deepEqual(requests, [], 'Signed-out page requested market data');
+        await page.goto(origin+'/fixture');
+        await daily.waitFor();
+        assert(await daily.isDisabled());
+        await button('Enable Diagnostic Mode').click();
+        await button('Exit Diagnostic Mode').waitFor();
+        assert(await full.isDisabled());
+        assert(requests.every(url => ['/api/market/status','/api/market/upstox/status'].includes(url)));
+        requests.length = 0;
+        await page.clock.install();
+        await page.reload();
+        await button('Exit Diagnostic Mode').waitFor();
+        await page.clock.fastForward(31000);
+        assert.deepEqual(requests, [], 'Detected background requests after isolated reload');
+        await daily.click();
+        await page.getByText('Simulated cooldown',{exact:true}).waitFor();
+        await page.getByText('327s',{exact:true}).waitFor();
+        await page.clock.fastForward(31000);
+        assert.deepEqual(requests.filter(url=>!['/api/market/status','/api/market/upstox/status'].includes(url)),
+          ['/api/market/diagnostics/isolated?target=reliance_daily']);
+        await daily.scrollIntoViewIfNeeded();
+        await shot('simulated-429');
+        await button('Exit Diagnostic Mode').click();
+        await button('Enable Diagnostic Mode').waitFor();
+        assert(await full.isEnabled());
+        assert.deepEqual(errors, []);
+        console.log(label + ' passed login, isolation, reload and simulated HTTP 429');
+      } catch (error) {
+        console.error(errors);
+        await shot('failure').catch(()=>{});
+        throw error;
+      } finally { await page.close(); }
+    }
+  } finally { await browser.close(); }
+}
+main().catch(e => { console.error(e); process.exitCode = 1; });

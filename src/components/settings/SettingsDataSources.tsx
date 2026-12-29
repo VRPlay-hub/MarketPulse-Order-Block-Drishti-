@@ -195,6 +195,7 @@ export function SettingsDataSources({
   };
 
   const handleRunDiagnostics = async () => {
+    if (isDiagnosticMode || isPinging || isolatedRunningTarget) return;
     setIsPinging(true);
     setDiagnosticsLog('Running protected server-side Upstox diagnostics (auth, RELIANCE quote, indices, 1D/15M v3 candles, 24-equity mappings)...');
     setDiagnosticsReport(null);
@@ -219,7 +220,7 @@ export function SettingsDataSources({
   };
 
   const handleRunIsolatedProbe = async (target: IsolatedDiagnosticTargetClient) => {
-    if (isolatedRunningTarget) return;
+    if (!isDiagnosticMode || isPinging || isolatedRunningTarget) return;
     setIsolatedRunningTarget(target);
     setIsolatedError(null);
     try {
@@ -353,7 +354,8 @@ export function SettingsDataSources({
           </div>
           <button
             onClick={handleRunDiagnostics}
-            disabled={isPinging}
+            disabled={isPinging || isDiagnosticMode || isolatedRunningTarget !== null}
+            title={isDiagnosticMode ? 'Exit diagnostic mode to run the full feed checks' : undefined}
             className="flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium text-sky-300 bg-sky-950/60 hover:bg-sky-900/60 border border-sky-800/80 rounded transition cursor-pointer disabled:opacity-50"
           >
             <Activity className={`w-3.5 h-3.5 ${isPinging ? 'animate-spin' : ''}`} />
@@ -698,6 +700,7 @@ export function SettingsDataSources({
                 ) : (
                   <button
                     type="button"
+                    disabled={isPinging}
                     onClick={() => onToggleDiagnosticMode(true)}
                     className="px-3 py-1.5 rounded text-xs font-medium bg-slate-900 hover:bg-slate-800 text-amber-300 border border-amber-600/50 cursor-pointer"
                   >
@@ -715,7 +718,7 @@ export function SettingsDataSources({
                   Isolated Candle Diagnostics
                 </h3>
                 <p className="text-[11px] text-slate-400 mt-0.5">
-                  Owner-only manual probes. Each button sends at most 1 genuine upstream request, never auto-retries, respects active cooldowns, and displays safe HTTP metadata only.
+                  Enable Diagnostic Mode above to use these buttons. Each button sends at most 1 genuine upstream request, never auto-retries, respects active cooldowns, and displays safe HTTP metadata only.
                 </p>
               </div>
               <button
@@ -736,7 +739,7 @@ export function SettingsDataSources({
                 <button
                   key={item.target}
                   type="button"
-                  disabled={isolatedRunningTarget !== null}
+                  disabled={!isDiagnosticMode || isPinging || isolatedRunningTarget !== null}
                   onClick={() => void handleRunIsolatedProbe(item.target)}
                   className="px-3 py-1.5 rounded text-xs font-medium text-sky-200 bg-sky-950/60 hover:bg-sky-900/60 border border-sky-700/70 transition cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
                 >
