@@ -85,6 +85,75 @@ import {
   type MarketSessionStatusClient
 } from './services/marketDataClient.ts';
 
+const COMPLETED_DAILY_CACHE_PREFIX = 'mp_completed_daily_candles_';
+
+interface StoredDailyCandleCache {
+  istDateISO: string;
+  entries: Record<string, OHLCVCandle[]>;
+}
+
+function loadOwnerCompletedDailyCandles(uid: string | null, istDateISO: string): Record<string, OHLCVCandle[]> {
+  if (!uid || typeof window === 'undefined' || !window.localStorage) return {};
+  try {
+    const raw = window.localStorage.getItem(`${COMPLETED_DAILY_CACHE_PREFIX}${uid}`);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as StoredDailyCandleCache;
+    if (!parsed || parsed.istDateISO !== istDateISO || typeof parsed.entries !== 'object') {
+      return {};
+    }
+    return parsed.entries || {};
+  } catch {
+    return {};
+  }
+}
+
+function saveOwnerCompletedDailyCandles(
+  uid: string | null,
+  istDateISO: string,
+  quotes: StockQuote[]
+): void {
+  if (!uid || typeof window === 'undefined' || !window.localStorage) return;
+  try {
+    const existing = loadOwnerCompletedDailyCandles(uid, istDateISO);
+    let updated = false;
+    for (const q of quotes) {
+      if (q.isDemoData !== false || !q.candlesAvailable || !Array.isArray(q.candles1D) || q.candles1D.length < 2) {
+        continue;
+      }
+      // Strictly cache ONLY completed historical daily bars (never developing current-day bars)
+      const completed = q.candles1D.filter(c => !c.isDeveloping && c.timestamp && c.timestamp < istDateISO);
+      if (completed.length >= 2) {
+        existing[q.symbol] = completed.slice(-80);
+        updated = true;
+      }
+    }
+    if (updated) {
+      const payload: StoredDailyCandleCache = { istDateISO, entries: existing };
+      window.localStorage.setItem(`${COMPLETED_DAILY_CACHE_PREFIX}${uid}`, JSON.stringify(payload));
+    }
+  } catch {
+    // Ignore storage quota or privacy-mode errors safely
+  }
+}
+
+function clearAllOwnerCompletedDailyCandles(): void {
+  if (typeof window === 'undefined' || !window.localStorage) return;
+  try {
+    const toDelete: string[] = [];
+    for (let i = 0; i < window.localStorage.length; i++) {
+      const k = window.localStorage.key(i);
+      if (k && k.startsWith(COMPLETED_DAILY_CACHE_PREFIX)) {
+        toDelete.push(k);
+      }
+    }
+    for (const k of toDelete) {
+      window.localStorage.removeItem(k);
+    }
+  } catch {
+    // Ignore storage errors safely
+  }
+}
+
 export default function App() {
   const [theme, setTheme] = useState<'dark' | 'light'>('dark');
   const [currentSection, setCurrentSection] = useState<NavSection>('overview');
@@ -111,6 +180,10 @@ export default function App() {
   const snapshotAbortRef = useRef<AbortController | null>(null);
   const snapshotBackoffUntilMsRef = useRef<number>(0);
   const snapshotRetryAttemptRef = useRef<number>(0);
+  const candleRateLimitUntilMsRef = useRef<number>(0);
+  const intradayRateLimitUntilMsRef = useRef<number>(0);
+  const activeSymbolRef = useRef<string>(activeSymbol);
+  activeSymbolRef.current = activeSymbol;
   const analyticsLastRecalcMsRef = useRef<number>(0);
   const tabCoordinatorRef = useRef<ReturnType<typeof createTabCoordinator<MarketSnapshotClient, OHLCVCandle>> | null>(null);
   const dataEpochRef = useRef<number>(0);
@@ -125,7 +198,7 @@ export default function App() {
 
   const handleUpstoxAuthExpired = useCallback(() => {
     setIsUpstoxAuthExpired(true);
-    setFeedState('DATA_UNAVAILABLE');
+    setFeedState('AUTH_EXPIRED');
   }, []);
 
   const candleUpdateListenersRef = useRef<Set<(update: SharedCandleUpdate) => void>>(new Set());
@@ -180,12 +253,15 @@ export default function App() {
     snapshotInFlightRef.current = false;
     snapshotBackoffUntilMsRef.current = 0;
     snapshotRetryAttemptRef.current = 0;
+    candleRateLimitUntilMsRef.current = 0;
+    intradayRateLimitUntilMsRef.current = 0;
     openRecheckAttemptsRef.current = 0;
     if (closeReconcileTimerRef.current !== null) {
       window.clearTimeout(closeReconcileTimerRef.current);
       closeReconcileTimerRef.current = null;
     }
     analyticsLastRecalcMsRef.current = 0;
+    clearAllOwnerCompletedDailyCandles();
     setStocks([]);
     setIndices([]);
     setWatchlists([]);
@@ -228,9 +304,8 @@ export default function App() {
     }
   }, []);
 
-  // Progressively hydrate genuine Upstox daily candles for tracked securities in bounded batches.
-  // Sends explicit symbol slices and merges per-symbol immutably so stateless Cloudflare Worker isolates
-  // never overwrite previously hydrated batches with empty candle arrays.
+  // Progressively hydrate genuine Upstox daily candles in conservative, active-symbol-first batches.
+  // Stops immediately when historical_candles enters cooldown so we never burst 24 requests into HTTP 429.
   const hydrateAllCandlesBounded = useCallback(async (
     initialQuotes: StockQuote[],
     targetSymbolsOverride?: string[]
@@ -238,16 +313,27 @@ export default function App() {
     if (isHydratingRef.current) return;
     if (initialQuotes.length === 0) return;
     if (initialQuotes.every(q => q.isDemoData === true)) return;
+    if (isUpstoxAuthExpired || candleRateLimitUntilMsRef.current > Date.now()) {
+      return;
+    }
 
     const epochAtStart = dataEpochRef.current;
-    const candidates = targetSymbolsOverride
+    const rawCandidates = targetSymbolsOverride
       ? initialQuotes.filter(q => targetSymbolsOverride.includes(q.symbol))
       : initialQuotes.filter(q => q.dataAvailable !== false && !q.candlesAvailable);
 
-    if (candidates.length === 0) return;
+    if (rawCandidates.length === 0) return;
+
+    // Prioritize currently viewed activeSymbol first so the user's chart/metrics hydrate immediately
+    const prioritySymbol = resolveCanonicalSymbol(activeSymbolRef.current);
+    const candidates = [...rawCandidates].sort((a, b) => {
+      if (a.symbol === prioritySymbol && b.symbol !== prioritySymbol) return -1;
+      if (b.symbol === prioritySymbol && a.symbol !== prioritySymbol) return 1;
+      return 0;
+    });
 
     isHydratingRef.current = true;
-    const batchSize = 8;
+    const batchSize = 4;
     const totalTracked = initialQuotes.length;
     const failedSymbols: string[] = [];
 
@@ -262,6 +348,12 @@ export default function App() {
     try {
       for (let offset = 0; offset < candidates.length; offset += batchSize) {
         if (epochAtStart !== dataEpochRef.current) return;
+        if (candleRateLimitUntilMsRef.current > Date.now()) {
+          // Cooldown became active — stop immediately without sending remaining batches
+          failedSymbols.push(...candidates.slice(offset).map(c => c.symbol));
+          break;
+        }
+
         const sliceSymbols = candidates.slice(offset, offset + batchSize).map(s => s.symbol);
         try {
           const hydrated = await fetchMarketQuotes(sliceSymbols, {
@@ -272,11 +364,17 @@ export default function App() {
           if (epochAtStart !== dataEpochRef.current) return;
 
           if (hydrated && hydrated.length > 0) {
+            let batchLoadedCount = 0;
             for (const item of hydrated) {
-              if (!item.candlesAvailable) {
+              if (item.candlesAvailable) {
+                batchLoadedCount += 1;
+              } else {
                 failedSymbols.push(item.symbol);
               }
             }
+            const istDateISO = sessionStatusRef.current?.istDateISO ?? getMarketSessionInfo().istDateISO;
+            saveOwnerCompletedDailyCandles(verifiedUidRef.current, istDateISO, hydrated);
+
             setStocks(prev => {
               const merged = mergeStockQuotesPreservingCandles(
                 prev,
@@ -286,12 +384,12 @@ export default function App() {
                     ...p,
                     nowMs: Date.now(),
                     sessionState: sessionStatusRef.current?.state ?? getMarketSessionInfo().sessionState,
-                    istDateISO: sessionStatusRef.current?.istDateISO ?? getMarketSessionInfo().istDateISO
+                    istDateISO
                   })
               );
               const loadedCount = merged.filter(s => s.candlesAvailable === true).length;
               setCandleLoadState({
-                isHydrating: offset + batchSize < candidates.length,
+                isHydrating: offset + batchSize < candidates.length && batchLoadedCount > 0,
                 total: merged.length,
                 loaded: loadedCount,
                 failed: failedSymbols.length,
@@ -299,12 +397,28 @@ export default function App() {
               });
               return merged;
             });
+
+            // If an entire batch returned zero candles (likely upstream 429 cooldown or outage), stop immediately
+            if (batchLoadedCount === 0) {
+              failedSymbols.push(...candidates.slice(offset + batchSize).map(c => c.symbol));
+              break;
+            }
           } else {
             failedSymbols.push(...sliceSymbols);
+            break;
           }
         } catch (batchErr) {
           if (batchErr instanceof ApiAuthError) {
             throw batchErr;
+          }
+          if (batchErr instanceof MarketApiError && batchErr.status === 429) {
+            const delayMs = computeBackoffDelayMs(0, {
+              retryAfterSeconds: batchErr.retryAfterSeconds ?? null,
+              baseDelayMs: 60000
+            });
+            candleRateLimitUntilMsRef.current = Math.max(candleRateLimitUntilMsRef.current, Date.now() + delayMs);
+            failedSymbols.push(...candidates.slice(offset).map(c => c.symbol));
+            break;
           }
           failedSymbols.push(...sliceSymbols);
           setCandleLoadState(prev => ({
@@ -312,6 +426,11 @@ export default function App() {
             failed: failedSymbols.length,
             failedSymbols: [...failedSymbols]
           }));
+        }
+
+        // Conservative inter-batch pacing between 4-symbol slices to avoid burst throttling
+        if (offset + batchSize < candidates.length) {
+          await new Promise(resolve => window.setTimeout(resolve, 250));
         }
       }
     } catch (err) {
@@ -329,7 +448,7 @@ export default function App() {
         }));
       }
     }
-  }, []);
+  }, [isUpstoxAuthExpired]);
 
   // Applies a combined market snapshot (either fetched directly or received from leader tab via BroadcastChannel)
   const applyMarketSnapshot = useCallback((
@@ -349,6 +468,16 @@ export default function App() {
       if (snapshotBackoffUntilMsRef.current <= Date.now()) {
         snapshotBackoffUntilMsRef.current = 0;
       }
+    }
+    if (status?.candleRateLimitUntilMs && status.candleRateLimitUntilMs > Date.now()) {
+      candleRateLimitUntilMsRef.current = Math.max(candleRateLimitUntilMsRef.current, status.candleRateLimitUntilMs);
+    } else if (status && !status.candleRateLimitUntilMs && candleRateLimitUntilMsRef.current <= Date.now()) {
+      candleRateLimitUntilMsRef.current = 0;
+    }
+    if (status?.intradayRateLimitUntilMs && status.intradayRateLimitUntilMs > Date.now()) {
+      intradayRateLimitUntilMsRef.current = Math.max(intradayRateLimitUntilMsRef.current, status.intradayRateLimitUntilMs);
+    } else if (status && !status.intradayRateLimitUntilMs && intradayRateLimitUntilMsRef.current <= Date.now()) {
+      intradayRateLimitUntilMsRef.current = 0;
     }
     if (snapshot.session) {
       setSessionStatus(prev => ({
@@ -402,19 +531,42 @@ export default function App() {
         analyticsNotice: incoming.analyticsNotice || 'Quote refresh failed — showing last genuine price (stale).'
       });
 
-      let mergedSnapshot: StockQuote[] = latestQuotes;
+      // Restore completed daily candles from owner-scoped client cache when Worker isolate is cold
+      const effectiveIstDateISO = snapshot.session?.istDateISO ?? sessionStatusRef.current?.istDateISO ?? getMarketSessionInfo().istDateISO;
+      const cachedDailyMap = isUpstoxProvider
+        ? loadOwnerCompletedDailyCandles(verifiedUidRef.current, effectiveIstDateISO)
+        : {};
+      const enrichedQuotes = isUpstoxProvider
+        ? latestQuotes.map(q => {
+            if (q.candlesAvailable || q.isDemoData !== false || q.dataAvailable === false) return q;
+            const cachedBars = cachedDailyMap[q.symbol];
+            if (!Array.isArray(cachedBars) || cachedBars.length < 2) return q;
+            return {
+              ...q,
+              candles1D: cachedBars,
+              candlesAvailable: true,
+              candleCount: cachedBars.length
+            };
+          })
+        : latestQuotes;
+
+      if (isUpstoxProvider) {
+        saveOwnerCompletedDailyCandles(verifiedUidRef.current, effectiveIstDateISO, latestQuotes);
+      }
+
+      let mergedSnapshot: StockQuote[] = enrichedQuotes;
       setStocks(prev => {
         const prevMap = new Map(prev.map(s => [s.symbol, s]));
         if (shouldRecalcAnalytics || prev.length === 0) {
           const baseMerged = mergeStockQuotesPreservingCandles(
             prev,
-            latestQuotes,
+            enrichedQuotes,
             p =>
               deriveStockAnalyticsFromCandles({
                 ...p,
                 nowMs,
                 sessionState: snapshot.session?.state ?? sessionStatusRef.current?.state ?? getMarketSessionInfo().sessionState,
-                istDateISO: snapshot.session?.istDateISO ?? sessionStatusRef.current?.istDateISO ?? getMarketSessionInfo().istDateISO
+                istDateISO: effectiveIstDateISO
               })
           );
           mergedSnapshot = baseMerged.map(item => {
@@ -429,7 +581,7 @@ export default function App() {
           return mergedSnapshot;
         }
         // Lightweight price-only merge between 30s analytical recalc windows (preserves existing scores/OBs/candles)
-        mergedSnapshot = latestQuotes.map(q => {
+        mergedSnapshot = enrichedQuotes.map(q => {
           const existing = prevMap.get(q.symbol);
           if (q.dataAvailable === false) {
             if (existing && existing.lastPrice > 0 && existing.isDemoData === false) {
@@ -465,7 +617,9 @@ export default function App() {
 
       if (isUpstoxProvider) {
         const allUnavailable = latestQuotes.every(q => q.dataAvailable === false);
-        if (allUnavailable) {
+        const candleCooling = candleRateLimitUntilMsRef.current > Date.now();
+        const candlesLoadedCount = mergedSnapshot.filter(q => q.candlesAvailable === true).length;
+        if (allUnavailable && !status?.authExpired) {
           setFeedState('DATA_UNAVAILABLE');
         } else {
           const resolved = resolveCollectionFeedState({
@@ -473,6 +627,10 @@ export default function App() {
             stocks: mergedSnapshot,
             indices: latestIndices,
             feedState: status?.feedState,
+            authExpired: Boolean(status?.authExpired),
+            candleRateLimited: candleCooling,
+            manualMode: refreshIntervalSec === 0,
+            candlesLoadedCount,
             isPollingActive:
               refreshIntervalSec > 0 &&
               Boolean(snapshot.session ? snapshot.session.isOpen : getMarketSessionInfo().isOpen)
@@ -483,9 +641,9 @@ export default function App() {
           setCandleLoadState(prev => ({
             ...prev,
             total: mergedSnapshot.length,
-            loaded: mergedSnapshot.length - missingCandles.length
+            loaded: candlesLoadedCount
           }));
-          if (options.allowHydration && missingCandles.length > 0) {
+          if (options.allowHydration && missingCandles.length > 0 && !candleCooling && !status?.authExpired) {
             void hydrateAllCandlesBounded(mergedSnapshot, missingCandles.map(q => q.symbol));
           }
         }
@@ -573,7 +731,7 @@ export default function App() {
         setIsUpstoxAuthExpired(true);
         setStocks(prev => markQuotesStaleAfterRefreshFailure(prev, failureReason, checkedAt));
         setIndices(prev => markIndicesStaleAfterRefreshFailure(prev, checkedAt));
-        setFeedState('DATA_UNAVAILABLE');
+        setFeedState('AUTH_EXPIRED');
       } else {
         const delayMs = computeBackoffDelayMs(snapshotRetryAttemptRef.current++, {
           baseDelayMs: 10000,
@@ -932,6 +1090,9 @@ export default function App() {
   }, [providerStatus?.lastTickTime, lastTickTime, stocks, indices]);
 
   const handleRetryFailedCandles = useCallback(() => {
+    if (candleRateLimitUntilMsRef.current > Date.now() || isUpstoxAuthExpired) {
+      return;
+    }
     if (candleLoadState.failedSymbols.length > 0 && stocks.length > 0) {
       void hydrateAllCandlesBounded(stocks, candleLoadState.failedSymbols);
     } else if (stocks.length > 0) {
@@ -940,7 +1101,7 @@ export default function App() {
         void hydrateAllCandlesBounded(stocks, missing);
       }
     }
-  }, [candleLoadState.failedSymbols, hydrateAllCandlesBounded, stocks]);
+  }, [candleLoadState.failedSymbols, hydrateAllCandlesBounded, isUpstoxAuthExpired, stocks]);
 
   // Sync theme with HTML root class
   useEffect(() => {
@@ -1124,6 +1285,9 @@ export default function App() {
         lastTickTime={effectiveLastMarketTimestamp}
         serverCheckedAt={providerStatus?.serverCheckedAt}
         isPollingActive={isPollingEligible}
+        refreshIntervalSec={refreshIntervalSec}
+        rateLimitUntilMs={providerStatus?.rateLimitUntilMs ?? null}
+        candleRateLimitUntilMs={providerStatus?.candleRateLimitUntilMs ?? null}
       />
 
       {/* Top Navbar */}
@@ -1133,6 +1297,8 @@ export default function App() {
         indices={indices}
         dataSource={dataSource}
         feedState={feedState}
+        rateLimitUntilMs={providerStatus?.rateLimitUntilMs ?? null}
+        candleRateLimitUntilMs={providerStatus?.candleRateLimitUntilMs ?? null}
         currentUser={currentUser}
         onOpenAuth={() => setIsAuthModalOpen(true)}
         onOpenImporter={() => setIsImporterOpen(true)}
@@ -1221,6 +1387,8 @@ export default function App() {
                 isPageVisible={isPageVisible}
                 isUpstoxAuthExpired={isUpstoxAuthExpired}
                 rateLimitUntilMs={providerStatus?.rateLimitUntilMs ?? null}
+                candleRateLimitUntilMs={providerStatus?.candleRateLimitUntilMs ?? null}
+                intradayRateLimitUntilMs={providerStatus?.intradayRateLimitUntilMs ?? null}
                 onUpstoxAuthExpired={handleUpstoxAuthExpired}
                 onBroadcastCandleUpdate={handleBroadcastCandleUpdate}
                 subscribeCandleUpdates={handleSubscribeCandleUpdates}
@@ -1265,6 +1433,8 @@ export default function App() {
                 onChangeRefreshInterval={handleChangeRefreshInterval}
                 isPollingActive={isPollingEligible}
                 lastMarketTimestamp={effectiveLastMarketTimestamp}
+                rateLimitUntilMs={providerStatus?.rateLimitUntilMs ?? null}
+                candleRateLimitUntilMs={providerStatus?.candleRateLimitUntilMs ?? null}
                 candleLoadState={candleLoadState}
                 onRetryCandles={handleRetryFailedCandles}
                 onOpenImporter={() => setIsImporterOpen(true)}

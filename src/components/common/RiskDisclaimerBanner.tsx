@@ -1,6 +1,8 @@
+import { useEffect, useState } from 'react';
 import { ShieldAlert, Radio, Clock, AlertTriangle } from 'lucide-react';
 import type { DataSourceType } from '../../types/market.js';
 import { getFeedStateDisplay, type MarketFeedState } from '../../utils/marketFormat.js';
+import { formatCooldownDuration } from '../../utils/marketSync.ts';
 
 interface RiskDisclaimerBannerProps {
   dataSource?: DataSourceType;
@@ -8,6 +10,9 @@ interface RiskDisclaimerBannerProps {
   lastTickTime?: string;
   serverCheckedAt?: string;
   isPollingActive?: boolean;
+  refreshIntervalSec?: number;
+  rateLimitUntilMs?: number | null;
+  candleRateLimitUntilMs?: number | null;
 }
 
 export function RiskDisclaimerBanner({
@@ -15,14 +20,43 @@ export function RiskDisclaimerBanner({
   feedState,
   lastTickTime,
   serverCheckedAt,
-  isPollingActive
+  isPollingActive,
+  refreshIntervalSec,
+  rateLimitUntilMs = null,
+  candleRateLimitUntilMs = null
 }: RiskDisclaimerBannerProps) {
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  const quoteCooldownSec = (rateLimitUntilMs ?? 0) > nowMs
+    ? Math.max(1, Math.ceil(((rateLimitUntilMs ?? 0) - nowMs) / 1000))
+    : 0;
+  const candleCooldownSec = (candleRateLimitUntilMs ?? 0) > nowMs
+    ? Math.max(1, Math.ceil(((candleRateLimitUntilMs ?? 0) - nowMs) / 1000))
+    : 0;
+  const activeCooldownUntil = Math.max(rateLimitUntilMs ?? 0, candleRateLimitUntilMs ?? 0);
+
+  useEffect(() => {
+    if (activeCooldownUntil <= Date.now()) return;
+    setNowMs(Date.now());
+    const timer = window.setInterval(() => {
+      const current = Date.now();
+      setNowMs(current);
+      if (current >= activeCooldownUntil) {
+        window.clearInterval(timer);
+      }
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [activeCooldownUntil]);
+
   const effectiveState: MarketFeedState = feedState
     ? feedState
     : dataSource === 'CSV_UPLOADED'
     ? 'CSV_DATASET'
     : dataSource === 'LIVE_UPSTOX'
-    ? (isPollingActive ? 'PERIODICALLY_REFRESHED' : 'CONNECTED_UPSTOX')
+    ? (refreshIntervalSec === 0
+        ? 'CACHED_MANUAL_MODE'
+        : isPollingActive
+        ? 'PERIODICALLY_REFRESHED'
+        : 'CONNECTED_UPSTOX')
     : 'DEMO_MODE';
 
   const display = getFeedStateDisplay(effectiveState);
@@ -66,11 +100,19 @@ export function RiskDisclaimerBanner({
   }[display.tone];
 
   const IconComponent =
-    effectiveState === 'LIVE_QUOTES' || effectiveState === 'PERIODICALLY_REFRESHED'
+    effectiveState === 'LIVE_QUOTES' ||
+    effectiveState === 'LIVE_QUOTES_WITH_ANALYTICS' ||
+    effectiveState === 'PERIODICALLY_REFRESHED'
       ? Radio
-      : effectiveState === 'MARKET_CLOSED' || effectiveState === 'LAST_CLOSE'
+      : effectiveState === 'MARKET_CLOSED' ||
+        effectiveState === 'LAST_CLOSE' ||
+        effectiveState === 'CACHED_MANUAL_MODE'
       ? Clock
-      : effectiveState === 'STALE_DATA' || effectiveState === 'DATA_UNAVAILABLE'
+      : effectiveState === 'STALE_DATA' ||
+        effectiveState === 'DATA_UNAVAILABLE' ||
+        effectiveState === 'LIVE_QUOTES_CANDLES_RATE_LIMITED' ||
+        effectiveState === 'PARTIAL_DATA' ||
+        effectiveState === 'AUTH_EXPIRED'
       ? AlertTriangle
       : ShieldAlert;
 
@@ -96,6 +138,12 @@ export function RiskDisclaimerBanner({
             ? `Market: ${lastTickTime}`
             : 'Market: Awaiting quote'}
         </span>
+        {quoteCooldownSec > 0 && (
+          <span className="text-amber-300 font-semibold">· Quote retry: {formatCooldownDuration(quoteCooldownSec)}</span>
+        )}
+        {candleCooldownSec > 0 && (
+          <span className="text-amber-300 font-semibold">· Candle retry: {formatCooldownDuration(candleCooldownSec)}</span>
+        )}
         {serverCheckedAt && effectiveState !== 'DEMO_MODE' && (
           <span className="text-slate-400">· Checked: {serverCheckedAt}</span>
         )}

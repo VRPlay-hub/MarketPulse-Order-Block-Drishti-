@@ -30,9 +30,10 @@ import {
 } from '../../services/marketDataClient.ts';
 import {
   REFRESH_INTERVAL_OPTIONS,
-  resolveRefreshSchedule
+  resolveRefreshSchedule,
+  formatCooldownDuration
 } from '../../utils/marketSync.ts';
-import { formatISTTimestamp } from '../../utils/marketFormat.ts';
+import { formatISTTimestamp, getFeedStateDisplay } from '../../utils/marketFormat.ts';
 
 interface SettingsDataSourcesProps {
   dataSource: DataSourceType;
@@ -42,6 +43,8 @@ interface SettingsDataSourcesProps {
   onChangeRefreshInterval?: (sec: number) => void;
   isPollingActive?: boolean;
   lastMarketTimestamp?: string;
+  rateLimitUntilMs?: number | null;
+  candleRateLimitUntilMs?: number | null;
   candleLoadState?: {
     isHydrating: boolean;
     total: number;
@@ -56,10 +59,12 @@ export function SettingsDataSources({
   dataSource,
   onOpenImporter,
   onResetData,
-  refreshIntervalSec = 30,
+  refreshIntervalSec = 5,
   onChangeRefreshInterval,
   isPollingActive = false,
   lastMarketTimestamp,
+  rateLimitUntilMs = null,
+  candleRateLimitUntilMs = null,
   candleLoadState,
   onRetryCandles
 }: SettingsDataSourcesProps) {
@@ -67,6 +72,7 @@ export function SettingsDataSources({
   const [isPinging, setIsPinging] = useState(false);
   const [diagnosticsLog, setDiagnosticsLog] = useState<string | null>(null);
   const [diagnosticsReport, setDiagnosticsReport] = useState<FeedDiagnosticsClientReport | null>(null);
+  const [nowMs, setNowMs] = useState(() => Date.now());
 
   // Upstox Session Connection State
   const [upstoxStatus, setUpstoxStatus] = useState<UpstoxClientSessionStatus | null>(null);
@@ -100,6 +106,30 @@ export function SettingsDataSources({
     }, 30000);
     return () => clearInterval(interval);
   }, []);
+
+  const effectiveQuoteCooldownUntil = Math.max(
+    rateLimitUntilMs ?? 0,
+    providerStatus?.rateLimitUntilMs ?? 0
+  );
+  const effectiveCandleCooldownUntil = Math.max(
+    candleRateLimitUntilMs ?? 0,
+    providerStatus?.candleRateLimitUntilMs ?? 0,
+    providerStatus?.intradayRateLimitUntilMs ?? 0
+  );
+  const maxActiveCooldownUntil = Math.max(effectiveQuoteCooldownUntil, effectiveCandleCooldownUntil);
+
+  useEffect(() => {
+    if (maxActiveCooldownUntil <= Date.now()) return;
+    setNowMs(Date.now());
+    const timer = window.setInterval(() => {
+      const current = Date.now();
+      setNowMs(current);
+      if (current >= maxActiveCooldownUntil) {
+        window.clearInterval(timer);
+      }
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [maxActiveCooldownUntil]);
 
   const handleConnectUpstox = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -161,8 +191,10 @@ export function SettingsDataSources({
       setProviderStatus(status);
       setDiagnosticsReport(report);
       const passedCount = report.checks.filter(c => c.status === 'PASS').length;
+      const rateLimitedCount = report.checks.filter(c => c.status === 'RATE_LIMITED' || c.status === 'SKIPPED_COOLDOWN').length;
+      const suffix = rateLimitedCount > 0 ? ` • ${rateLimitedCount} rate-limited/cooldown` : '';
       setDiagnosticsLog(
-        `DIAGNOSTICS ${report.overallStatus}: ${passedCount}/${report.checks.length} checks passed in ${report.totalLatencyMs}ms • Provider: ${report.providerName} • Session: ${report.marketSessionState}`
+        `DIAGNOSTICS ${report.overallStatus}: ${passedCount}/${report.checks.length} checks passed in ${report.totalLatencyMs}ms${suffix} • Provider: ${report.providerName} • Session: ${report.marketSessionState}`
       );
     } catch (err) {
       setDiagnosticsLog(`ERROR: Diagnostics failed: ${err instanceof Error ? err.message : String(err)}`);
@@ -193,47 +225,79 @@ export function SettingsDataSources({
       </div>
 
       {/* Accurate Feed Status Callout */}
-      {upstoxStatus?.isConnected ? (
-        <div className={`flex items-center justify-between px-3.5 py-2 rounded text-xs ${
-          providerStatus?.feedState === 'DATA_UNAVAILABLE'
+      {upstoxStatus?.isConnected ? (() => {
+        const isCandleCooling = effectiveCandleCooldownUntil > nowMs;
+        const isQuoteCooling = effectiveQuoteCooldownUntil > nowMs;
+        const candleRemSec = isCandleCooling ? Math.max(1, Math.ceil((effectiveCandleCooldownUntil - nowMs) / 1000)) : 0;
+        const quoteRemSec = isQuoteCooling ? Math.max(1, Math.ceil((effectiveQuoteCooldownUntil - nowMs) / 1000)) : 0;
+
+        const effectiveBannerState =
+          providerStatus?.authExpired || providerStatus?.feedState === 'AUTH_EXPIRED'
+            ? 'AUTH_EXPIRED'
+            : providerStatus?.feedState === 'DATA_UNAVAILABLE'
+            ? 'DATA_UNAVAILABLE'
+            : isCandleCooling && !isQuoteCooling
+            ? 'LIVE_QUOTES_CANDLES_RATE_LIMITED'
+            : providerStatus?.feedState === 'LIVE_QUOTES_CANDLES_RATE_LIMITED'
+            ? 'LIVE_QUOTES_CANDLES_RATE_LIMITED'
+            : providerStatus?.feedState === 'PARTIAL_DATA'
+            ? 'PARTIAL_DATA'
+            : providerStatus?.feedState === 'STALE_DATA' || isQuoteCooling
+            ? 'STALE_DATA'
+            : providerStatus?.feedState === 'MARKET_CLOSED' || providerStatus?.feedState === 'LAST_CLOSE'
+            ? 'MARKET_CLOSED'
+            : refreshIntervalSec === 0
+            ? 'CACHED_MANUAL_MODE'
+            : providerStatus?.feedState || 'CONNECTED_UPSTOX';
+
+        const bannerDisplay = getFeedStateDisplay(effectiveBannerState);
+        const containerTone =
+          bannerDisplay.tone === 'rose'
             ? 'bg-rose-950/40 border border-rose-600/40 text-rose-200'
-            : providerStatus?.feedState === 'MARKET_CLOSED'
+            : bannerDisplay.tone === 'amber'
+            ? 'bg-amber-950/40 border border-amber-600/40 text-amber-200'
+            : bannerDisplay.tone === 'sky'
             ? 'bg-sky-950/40 border border-sky-600/40 text-sky-200'
-            : 'bg-emerald-950/40 border border-emerald-600/40 text-emerald-200'
-        }`}>
-          <div className="flex items-center gap-2">
-            <span className={`px-2 py-0.5 rounded text-[10px] font-bold uppercase shrink-0 ${
-              providerStatus?.feedState === 'DATA_UNAVAILABLE'
-                ? 'bg-rose-500 text-white'
-                : providerStatus?.feedState === 'MARKET_CLOSED'
-                ? 'bg-sky-500 text-slate-950'
-                : 'bg-emerald-500 text-slate-950'
-            }`}>
-              {providerStatus?.feedState === 'DATA_UNAVAILABLE'
-                ? 'UPSTOX DATA UNAVAILABLE'
-                : providerStatus?.feedState === 'MARKET_CLOSED'
-                ? 'UPSTOX CONNECTED — MARKET CLOSED'
-                : 'UPSTOX CONNECTED (CACHED POLLING)'}
-            </span>
-            <span className="text-slate-300">
-              {providerStatus?.feedState === 'DATA_UNAVAILABLE'
-                ? 'Upstox token is configured, but upstream quote calls failed. Synthetic fallback is disabled.'
-                : providerStatus?.feedState === 'MARKET_CLOSED'
-                ? 'NSE regular session is closed (Mon–Fri, 09:15–15:30 IST). Showing last available Upstox prices.'
-                : 'Authenticated session active. Server-side proxy periodically refreshes NSE quotes and caches historical candles.'}
+            : 'bg-emerald-950/40 border border-emerald-600/40 text-emerald-200';
+        const pillTone =
+          bannerDisplay.tone === 'rose'
+            ? 'bg-rose-500 text-white'
+            : bannerDisplay.tone === 'amber'
+            ? 'bg-amber-500 text-slate-950'
+            : bannerDisplay.tone === 'sky'
+            ? 'bg-sky-500 text-slate-950'
+            : 'bg-emerald-500 text-slate-950';
+        const rightTone =
+          bannerDisplay.tone === 'rose'
+            ? 'text-rose-400'
+            : bannerDisplay.tone === 'amber'
+            ? 'text-amber-400'
+            : bannerDisplay.tone === 'sky'
+            ? 'text-sky-400'
+            : 'text-emerald-400';
+
+        return (
+          <div className={`flex flex-wrap items-center justify-between gap-2 px-3.5 py-2 rounded text-xs ${containerTone}`}>
+            <div className="flex flex-wrap items-center gap-2">
+              <span className={`px-2 py-0.5 rounded text-[10px] font-bold uppercase shrink-0 ${pillTone}`}>
+                {bannerDisplay.badge}
+              </span>
+              <span className="text-slate-300">{bannerDisplay.description}</span>
+            </div>
+            <span className={`font-mono text-[10px] ${rightTone}`}>
+              {quoteRemSec > 0
+                ? `QUOTES COOLDOWN: ${formatCooldownDuration(quoteRemSec)}`
+                : candleRemSec > 0
+                ? `CANDLES COOLDOWN: ${formatCooldownDuration(candleRemSec)}`
+                : refreshIntervalSec === 0
+                ? 'MANUAL MODE'
+                : isPollingActive
+                ? 'POLLING ACTIVE'
+                : 'CACHED PROXY'}
             </span>
           </div>
-          <span className={`font-mono text-[10px] hidden sm:inline ${
-            providerStatus?.feedState === 'DATA_UNAVAILABLE'
-              ? 'text-rose-400'
-              : providerStatus?.feedState === 'MARKET_CLOSED'
-              ? 'text-sky-400'
-              : 'text-emerald-400'
-          }`}>
-            {isPollingActive ? 'POLLING ACTIVE' : 'CACHED PROXY'}
-          </span>
-        </div>
-      ) : (
+        );
+      })() : (
         <div className="flex items-center justify-between px-3.5 py-2 rounded bg-amber-950/40 border border-amber-600/40 text-xs text-amber-200">
           <div className="flex items-center gap-2">
             <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-amber-500 text-slate-950 uppercase shrink-0">
@@ -372,29 +436,89 @@ export function SettingsDataSources({
 
         {diagnosticsReport && diagnosticsReport.checks.length > 0 && (
           <div className="rounded bg-slate-950 border border-slate-800 divide-y divide-slate-800/80 text-[11px] font-mono">
-            {diagnosticsReport.checks.map(check => (
-              <div key={check.id} className="px-3 py-2 flex flex-col sm:flex-row sm:items-center justify-between gap-1.5">
-                <div className="flex items-center gap-2">
-                  <span className={`px-1.5 py-0.5 rounded text-[9px] font-bold uppercase shrink-0 ${
-                    check.status === 'PASS'
-                      ? 'bg-emerald-950 text-emerald-300 border border-emerald-700'
-                      : check.status === 'WARN'
-                      ? 'bg-amber-950 text-amber-300 border border-amber-700'
-                      : 'bg-rose-950 text-rose-300 border border-rose-700'
-                  }`}>
-                    {check.status}
-                  </span>
-                  <span className="text-slate-200 font-semibold">{check.label}</span>
-                  {check.code && (
-                    <span className="text-[10px] text-slate-400">[{check.code}]</span>
+            {diagnosticsReport.checks.map(check => {
+              const badgeStyle =
+                check.status === 'PASS'
+                  ? 'bg-emerald-950 text-emerald-300 border border-emerald-700'
+                  : check.status === 'RATE_LIMITED' || check.status === 'SKIPPED_COOLDOWN' || check.status === 'WARN' || check.status === 'STALE'
+                  ? 'bg-amber-950 text-amber-300 border border-amber-700'
+                  : 'bg-rose-950 text-rose-300 border border-rose-700';
+
+              const metaParts: string[] = [];
+              if (check.category) metaParts.push(`cat:${check.category}`);
+              if (check.httpStatus) metaParts.push(`HTTP ${check.httpStatus}`);
+              if (check.upstreamErrorCode) metaParts.push(`code:${check.upstreamErrorCode}`);
+              if (check.rateLimitCause) metaParts.push(`cause:${check.rateLimitCause}`);
+              if (typeof check.originalRetryAfterSeconds === 'number' && check.originalRetryAfterSeconds > 0) {
+                metaParts.push(`Retry-After:${check.originalRetryAfterSeconds}s`);
+              }
+              if (typeof check.remainingCooldownSeconds === 'number' && check.remainingCooldownSeconds > 0) {
+                metaParts.push(`remaining:${formatCooldownDuration(check.remainingCooldownSeconds)}`);
+              }
+              if (check.nextRetryAtIST) metaParts.push(`next:${check.nextRetryAtIST}`);
+              if (check.cacheStatus === 'HIT') {
+                metaParts.push('cache:HIT');
+              } else if (check.upstreamRequestSent === false) {
+                metaParts.push('probe:skipped');
+              }
+              if (typeof check.requestsLast1m === 'number' || typeof check.requestsLast30m === 'number') {
+                metaParts.push(`req:${check.requestsLast1m ?? 0}/1m · ${check.requestsLast30m ?? 0}/30m`);
+              }
+
+              return (
+                <div key={check.id} className="px-3 py-2 space-y-1">
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1.5">
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <span className={`px-1.5 py-0.5 rounded text-[9px] font-bold uppercase shrink-0 ${badgeStyle}`}>
+                        {check.status}
+                      </span>
+                      <span className="text-slate-200 font-semibold">{check.label}</span>
+                      {check.code && (
+                        <span className="text-[10px] text-slate-400">[{check.code}]</span>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-3 text-slate-400">
+                      <span className="text-slate-300">{check.detail}</span>
+                      <span className="tabular-nums text-slate-500 shrink-0">{check.latencyMs}ms</span>
+                    </div>
+                  </div>
+                  {metaParts.length > 0 && (
+                    <div className="text-[10px] text-slate-500 flex flex-wrap gap-x-2.5 gap-y-0.5">
+                      {metaParts.map((part, idx) => (
+                        <span key={idx}>{part}</span>
+                      ))}
+                    </div>
                   )}
                 </div>
-                <div className="flex items-center gap-3 text-slate-400">
-                  <span className="text-slate-300">{check.detail}</span>
-                  <span className="tabular-nums text-slate-500 shrink-0">{check.latencyMs}ms</span>
+              );
+            })}
+            {diagnosticsReport.requestStats && (
+              <div className="px-3 py-2 bg-slate-900/60 text-[10px] text-slate-400 space-y-1">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-slate-300 font-semibold uppercase">API Rate-Limit &amp; Request Telemetry ({diagnosticsReport.requestStats.scope})</span>
+                  <span className="text-slate-500">{diagnosticsReport.requestStats.note}</span>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2 pt-1">
+                  {(['quotes', 'historical_candles', 'intraday_candles', 'market_info'] as const).map(cat => {
+                    const stats = diagnosticsReport.requestStats?.categories[cat];
+                    if (!stats) return null;
+                    return (
+                      <div key={cat} className="p-2 rounded bg-slate-950 border border-slate-800">
+                        <div className="text-slate-300 font-semibold">{cat}</div>
+                        <div className="text-slate-400">
+                          {stats.requestsLast1m}/1m • {stats.requestsLast30m}/30m
+                        </div>
+                        <div className={stats.isLimited ? 'text-amber-300 font-semibold' : 'text-emerald-400'}>
+                          {stats.isLimited
+                            ? `Cooldown ${formatCooldownDuration(stats.remainingSeconds)}`
+                            : 'Ready'}
+                        </div>
+                      </div>
+                    );
+                  })}
                 </div>
               </div>
-            ))}
+            )}
             {diagnosticsReport.unavailableInstruments.length > 0 && (
               <div className="px-3 py-2 bg-amber-950/20 text-amber-200 text-[11px]">
                 <span className="font-semibold">Unavailable instruments:</span>{' '}

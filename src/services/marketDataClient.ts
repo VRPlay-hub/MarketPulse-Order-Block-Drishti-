@@ -5,6 +5,7 @@ import type {
   TimeFrame
 } from '../types/market.ts';
 import { getFirebaseIdToken } from './authService.ts';
+import { parseRetryAfterSeconds } from '../utils/marketSync.ts';
 
 export class ApiAuthError extends Error {
   readonly status: 401 | 403 | 503;
@@ -124,6 +125,32 @@ export async function verifyOwnerAccess(): Promise<VerifiedOwnerInfo> {
   return json.data;
 }
 
+export type UpstoxApiCategoryClient =
+  | 'quotes'
+  | 'historical_candles'
+  | 'intraday_candles'
+  | 'market_info';
+
+export type RateLimitCauseClient =
+  | 'BROKER_QUOTA'
+  | 'GATEWAY_THROTTLING'
+  | 'RATE_LIMITED_UNKNOWN';
+
+export interface CategoryRateLimitClientSnapshot {
+  category: UpstoxApiCategoryClient;
+  isLimited: boolean;
+  cooldownUntilMs: number | null;
+  remainingSeconds: number;
+  originalRetryAfterSeconds: number | null;
+  nextRetryAtIST: string | null;
+  cause: RateLimitCauseClient | null;
+  lastErrorCode: string | null;
+  lastHttpStatus: number | null;
+  lastSanitizedUpstreamCode: string | null;
+  requestsLast1m: number;
+  requestsLast30m: number;
+}
+
 export interface ProviderClientStatus {
   providerId: string;
   providerName: string;
@@ -135,10 +162,15 @@ export interface ProviderClientStatus {
   feedState?:
     | 'CONNECTED_UPSTOX'
     | 'LIVE_QUOTES'
+    | 'LIVE_QUOTES_WITH_ANALYTICS'
+    | 'LIVE_QUOTES_CANDLES_RATE_LIMITED'
+    | 'PARTIAL_DATA'
+    | 'CACHED_MANUAL_MODE'
     | 'PERIODICALLY_REFRESHED'
     | 'MARKET_CLOSED'
     | 'LAST_CLOSE'
     | 'STALE_DATA'
+    | 'AUTH_EXPIRED'
     | 'DATA_UNAVAILABLE'
     | 'DEMO_MODE'
     | 'CSV_DATASET';
@@ -148,6 +180,10 @@ export interface ProviderClientStatus {
   holidayName?: string;
   authExpired?: boolean;
   rateLimitUntilMs?: number | null;
+  candleRateLimitUntilMs?: number | null;
+  intradayRateLimitUntilMs?: number | null;
+  rateLimitsByCategory?: Record<UpstoxApiCategoryClient, CategoryRateLimitClientSnapshot>;
+  requestMetricsScope?: 'per_isolate';
   demoNotice?: string;
   lastTickTime: string;
   lastMarketTimestamp?: string | null;
@@ -274,8 +310,7 @@ export async function fetchMarketSnapshot(
   return dedupeInFlightGet(url, Boolean(options.forceRefresh || options.signal), async () => {
     const res = await authenticatedFetch(url, { signal: options.signal });
     if (!res.ok) {
-      const retryHeader = res.headers.get('Retry-After');
-      const retrySec = retryHeader && /^\d+$/.test(retryHeader.trim()) ? Number(retryHeader.trim()) : undefined;
+      const retrySec = parseRetryAfterSeconds(res.headers.get('Retry-After')) ?? undefined;
       const { message, code } = await parseErrorResponse(res);
       throw new MarketApiError(res.status, message, code, retrySec);
     }
@@ -355,8 +390,7 @@ export async function fetchMarketCandlesWithMeta(
       signal: options.signal
     });
     if (!res.ok) {
-      const retryHeader = res.headers.get('Retry-After');
-      const retrySec = retryHeader && /^\d+$/.test(retryHeader.trim()) ? Number(retryHeader.trim()) : undefined;
+      const retrySec = parseRetryAfterSeconds(res.headers.get('Retry-After')) ?? undefined;
       const { message, code } = await parseErrorResponse(res);
       throw new MarketApiError(res.status, message, code, retrySec);
     }
@@ -375,21 +409,43 @@ export async function fetchMarketIndices(options: { signal?: AbortSignal } = {})
   return json.data;
 }
 
+export type FeedDiagnosticClientStatus =
+  | 'PASS'
+  | 'WARN'
+  | 'FAIL'
+  | 'FAILED'
+  | 'RATE_LIMITED'
+  | 'SKIPPED_COOLDOWN'
+  | 'AUTH_EXPIRED'
+  | 'STALE'
+  | 'UNAVAILABLE';
+
 export interface FeedDiagnosticClientCheck {
   id: string;
   label: string;
-  status: 'PASS' | 'WARN' | 'FAIL';
+  status: FeedDiagnosticClientStatus;
   latencyMs: number;
   code?: string;
   detail: string;
   count?: number;
+  category?: UpstoxApiCategoryClient;
+  httpStatus?: number | null;
+  upstreamErrorCode?: string | null;
+  rateLimitCause?: RateLimitCauseClient | null;
+  originalRetryAfterSeconds?: number | null;
+  remainingCooldownSeconds?: number | null;
+  nextRetryAtIST?: string | null;
+  upstreamRequestSent?: boolean;
+  cacheStatus?: 'HIT' | 'MISS' | 'BYPASSED' | 'NOT_APPLICABLE';
+  requestsLast1m?: number;
+  requestsLast30m?: number;
 }
 
 export interface FeedDiagnosticsClientReport {
   overallStatus: 'HEALTHY' | 'DEGRADED' | 'FAILED' | 'DEMO_MODE';
   providerId: string;
   providerName: string;
-  marketSessionState: 'OPEN' | 'PRE_OPEN' | 'CLOSED' | 'WEEKEND';
+  marketSessionState: 'OPEN' | 'PRE_OPEN' | 'CLOSED' | 'WEEKEND' | 'HOLIDAY';
   checkedAtIST: string;
   totalLatencyMs: number;
   lastMarketTimestampIST: string | null;
@@ -399,6 +455,11 @@ export interface FeedDiagnosticsClientReport {
   availableInstruments: string[];
   unavailableInstruments: Array<{ symbol: string; instrumentKey: string; reason: string }>;
   checks: FeedDiagnosticClientCheck[];
+  requestStats?: {
+    scope: 'per_isolate';
+    note: string;
+    categories: Record<UpstoxApiCategoryClient, CategoryRateLimitClientSnapshot>;
+  };
 }
 
 export async function fetchFeedDiagnostics(): Promise<FeedDiagnosticsClientReport> {

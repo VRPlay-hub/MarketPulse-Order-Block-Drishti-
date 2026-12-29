@@ -354,7 +354,7 @@ test('Phase 10: UpstoxMarketProvider never inherits synthetic mock fields and de
             net_change: 18.25,
             ohlc: { open: 1280, high: 1300, low: 1275, close: 1277.25 },
             volume: 2400000,
-            last_trade_time: '1773124200000'
+            last_trade_time: String(Date.now())
           }
         }
       }), { status: 200, headers: { 'Content-Type': 'application/json' } });
@@ -633,11 +633,11 @@ test('Phase 10.1: runDiagnostics reports genuine checks, partial unavailable ins
           'NSE_EQ:INE002A01018': {
             instrument_token: 'NSE_EQ|INE002A01018',
             last_price: 1320.0,
-            last_trade_time: '1773124200000'
+            last_trade_time: String(Date.now())
           },
-          'NSE_INDEX:Nifty 50': { last_price: 24500, last_trade_time: '1773124200000' },
-          'NSE_INDEX:Nifty Bank': { last_price: 52000, last_trade_time: '1773124200000' },
-          'NSE_INDEX:India VIX': { last_price: 14.2, last_trade_time: '1773124200000' }
+          'NSE_INDEX:Nifty 50': { last_price: 24500, last_trade_time: String(Date.now()) },
+          'NSE_INDEX:Nifty Bank': { last_price: 52000, last_trade_time: String(Date.now()) },
+          'NSE_INDEX:India VIX': { last_price: 14.2, last_trade_time: String(Date.now()) }
         }
       }), { status: 200, headers: { 'Content-Type': 'application/json' } });
     }
@@ -930,10 +930,20 @@ test('Phase 10.2: 401 circuit breaker stops repeated unauthorized calls & 429 ho
     assert.equal(res429.meta.retryAfterSeconds, 45);
     const countAfter429 = fetchCount;
 
-    // Subsequent call within active Retry-After window short-circuits without hitting upstream
-    const qDuringWindow = await rotatedProvider.getQuotes(['RELIANCE']);
-    assert.equal(qDuringWindow[0].dataAvailable, false);
+    // Subsequent candle call within active Retry-After window short-circuits without hitting upstream
+    const candleDuringWindow = await rotatedProvider.getCandlesWithMeta('RELIANCE', '15M', 20);
+    assert.equal(candleDuringWindow.candles.length, 0);
     assert.equal(fetchCount, countAfter429);
+
+    // Phase 10.2.4: Quotes category is isolated from candle 429; a 429 on quotes then short-circuits quotes
+    const qFirst = await rotatedProvider.getQuotes(['RELIANCE']);
+    assert.equal(qFirst[0].dataAvailable, false);
+    const countAfterQuote429 = fetchCount;
+    assert.equal(countAfterQuote429, countAfter429 + 1);
+
+    const qSecond = await rotatedProvider.getQuotes(['RELIANCE']);
+    assert.equal(qSecond[0].dataAvailable, false);
+    assert.equal(fetchCount, countAfterQuote429); // quote cooldown short-circuits!
   } finally {
     globalThis.fetch = originalFetch;
     resetProviderTelemetryForTests();

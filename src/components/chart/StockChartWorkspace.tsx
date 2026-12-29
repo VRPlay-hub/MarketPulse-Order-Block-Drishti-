@@ -48,6 +48,7 @@ import {
 import {
   computeBackoffDelayMs,
   computeCandleUpdatePlan,
+  formatCooldownDuration,
   mergeCandlesPreserveCompleted,
   normalizeSessionLifecycleState,
   resolveRefreshSchedule,
@@ -77,7 +78,12 @@ interface StockChartWorkspaceProps {
   holidayName?: string;
   isPageVisible?: boolean;
   isUpstoxAuthExpired?: boolean;
+  /** Quote-category cooldown (kept for backwards compatibility; does not block candle requests). */
   rateLimitUntilMs?: number | null;
+  /** Scoped historical candle API cooldown epoch ms (1D/1W and fallback for intraday history). */
+  candleRateLimitUntilMs?: number | null;
+  /** Scoped intraday candle API cooldown epoch ms (15M/1H/4H). */
+  intradayRateLimitUntilMs?: number | null;
   onUpstoxAuthExpired?: (message: string) => void;
   onChartSyncMeta?: (meta: CandleResponseMeta) => void;
   onBroadcastCandleUpdate?: (update: SharedCandleUpdate) => void;
@@ -100,6 +106,8 @@ export function StockChartWorkspace({
   isPageVisible = true,
   isUpstoxAuthExpired = false,
   rateLimitUntilMs = null,
+  candleRateLimitUntilMs = null,
+  intradayRateLimitUntilMs = null,
   onUpstoxAuthExpired,
   onChartSyncMeta,
   onBroadcastCandleUpdate,
@@ -226,12 +234,39 @@ export function StockChartWorkspace({
   authExpiredActiveRef.current = authExpiredActive;
   const backoffUntilMsRef = useRef(backoffUntilMs);
   backoffUntilMsRef.current = backoffUntilMs;
-  const rateLimitUntilMsRef = useRef(rateLimitUntilMs ?? 0);
-  rateLimitUntilMsRef.current = rateLimitUntilMs ?? 0;
+  const candleRateLimitUntilMsRef = useRef(candleRateLimitUntilMs ?? 0);
+  candleRateLimitUntilMsRef.current = candleRateLimitUntilMs ?? 0;
+  const intradayRateLimitUntilMsRef = useRef(intradayRateLimitUntilMs ?? 0);
+  intradayRateLimitUntilMsRef.current = intradayRateLimitUntilMs ?? 0;
   const normalizedSessionRef = useRef(normalizedSession);
   normalizedSessionRef.current = normalizedSession;
   const refreshIntervalSecRef = useRef(refreshIntervalSec);
   refreshIntervalSecRef.current = refreshIntervalSec;
+  void rateLimitUntilMs; // Quote cooldown intentionally does not block candle requests
+
+  // Live 1s countdown when candle endpoint is in cooldown
+  const [countdownNowMs, setCountdownNowMs] = useState(() => Date.now());
+  const relevantServerCooldownUntil = isIntraday
+    ? Math.max(intradayRateLimitUntilMs ?? 0, candleRateLimitUntilMs ?? 0)
+    : (candleRateLimitUntilMs ?? 0);
+  const effectiveCooldownUntilMs = Math.max(backoffUntilMs, relevantServerCooldownUntil);
+
+  useEffect(() => {
+    if (effectiveCooldownUntilMs <= Date.now()) return;
+    setCountdownNowMs(Date.now());
+    const timer = window.setInterval(() => {
+      const now = Date.now();
+      setCountdownNowMs(now);
+      if (now >= effectiveCooldownUntilMs) {
+        window.clearInterval(timer);
+      }
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [effectiveCooldownUntilMs]);
+
+  const cooldownRemainingSec = effectiveCooldownUntilMs > countdownNowMs
+    ? Math.max(1, Math.ceil((effectiveCooldownUntilMs - countdownNowMs) / 1000))
+    : 0;
 
   useEffect(() => {
     setIsLocalAuthExpired(isUpstoxAuthExpired);
@@ -258,8 +293,21 @@ export function StockChartWorkspace({
       return;
     }
 
-    const activeCooldownUntil = Math.max(backoffUntilMsRef.current, rateLimitUntilMsRef.current);
-    if (opts.isBackground && activeCooldownUntil > Date.now()) {
+    const targetTf = timeframeRef.current;
+    const tfIsIntraday = isIntradayTimeframe(targetTf);
+    const serverScopedCooldown = tfIsIntraday
+      ? Math.max(intradayRateLimitUntilMsRef.current, candleRateLimitUntilMsRef.current)
+      : candleRateLimitUntilMsRef.current;
+    const activeCooldownUntil = Math.max(backoffUntilMsRef.current, serverScopedCooldown);
+
+    // Prevent BOTH background polling AND manual refreshes from bypassing active broker cooldowns
+    if (activeCooldownUntil > Date.now()) {
+      const remainingSec = Math.max(1, Math.ceil((activeCooldownUntil - Date.now()) / 1000));
+      setCandleFetchError(
+        `Candle API rate-limited — retry available in ${formatCooldownDuration(remainingSec)}. Showing cached bars if available.`
+      );
+      setIsLoadingCandles(false);
+      setIsBackgroundRefreshing(false);
       return;
     }
 
@@ -342,15 +390,20 @@ export function StockChartWorkspace({
         setCandleMeta(meta);
         onChartSyncMetaRef.current?.(meta);
 
-        if (meta.errorCode === 'HTTP_429' || meta.errorCode === 'NETWORK_ERROR' || meta.errorCode === 'UPSTREAM_ERROR') {
+        if (
+          meta.errorCode === 'HTTP_429' ||
+          meta.errorCode === 'RATE_LIMITED_COOLDOWN' ||
+          meta.errorCode === 'NETWORK_ERROR' ||
+          meta.errorCode === 'UPSTREAM_ERROR'
+        ) {
           const delayMs = computeBackoffDelayMs(retryAttemptRef.current++, {
             retryAfterSeconds: meta.retryAfterSeconds ?? null,
             baseDelayMs: Math.max(15000, refreshIntervalSecRef.current * 1000 || 30000),
             maxDelayMs: 300000
           });
           const until = Date.now() + delayMs;
-          backoffUntilMsRef.current = until;
-          setBackoffUntilMs(until);
+          backoffUntilMsRef.current = Math.max(backoffUntilMsRef.current, until);
+          setBackoffUntilMs(backoffUntilMsRef.current);
         }
       }
     } catch (err) {
@@ -428,9 +481,16 @@ export function StockChartWorkspace({
   // Initial load on symbol / timeframe / provider change
   useEffect(() => {
     retryAttemptRef.current = 0;
-    backoffUntilMsRef.current = 0;
-    setBackoffUntilMs(0);
-    setCandleFetchError(null);
+    // Preserve active broker cooldowns across symbol/timeframe switches so switching symbols never hammers a rate-limited endpoint
+    const serverCooldown = isIntradayTimeframe(timeframeRef.current)
+      ? Math.max(intradayRateLimitUntilMsRef.current, candleRateLimitUntilMsRef.current)
+      : candleRateLimitUntilMsRef.current;
+    const stillCooling = Math.max(backoffUntilMsRef.current, serverCooldown);
+    if (stillCooling <= Date.now()) {
+      backoffUntilMsRef.current = 0;
+      setBackoffUntilMs(0);
+      setCandleFetchError(null);
+    }
     if (isUpstoxModeRef.current) {
       // Clear only when switching to a genuinely different symbol/timeframe
       if (loadedChartKeyRef.current !== fullResetKey) {
@@ -904,7 +964,14 @@ export function StockChartWorkspace({
   };
 
   const handleManualRefresh = () => {
-    setBackoffUntilMs(0);
+    const activeCooldownUntil = Math.max(backoffUntilMsRef.current, relevantServerCooldownUntil);
+    if (activeCooldownUntil > Date.now()) {
+      const remainingSec = Math.max(1, Math.ceil((activeCooldownUntil - Date.now()) / 1000));
+      setCandleFetchError(
+        `Candle API is cooling down — next retry in ${formatCooldownDuration(remainingSec)}. Cached bars are preserved.`
+      );
+      return;
+    }
     retryAttemptRef.current = 0;
     void loadCandles({ mode: 'incremental', forceRefresh: true, isBackground: hasCandles });
   };
@@ -1131,12 +1198,16 @@ export function StockChartWorkspace({
           {isUpstoxMode && (
             <button
               onClick={handleManualRefresh}
-              disabled={isLoadingCandles || isBackgroundRefreshing}
+              disabled={isLoadingCandles || isBackgroundRefreshing || cooldownRemainingSec > 0}
               className="flex items-center gap-1 px-2 py-1 text-xs font-mono rounded border border-slate-700 bg-slate-900 text-slate-200 hover:text-white hover:border-sky-500 transition-colors cursor-pointer disabled:opacity-50"
-              title="Revalidate chart candles from Upstox v3 (rate-limit protected)"
+              title={
+                cooldownRemainingSec > 0
+                  ? `Rate-limit cooldown active (${formatCooldownDuration(cooldownRemainingSec)} remaining)`
+                  : 'Revalidate chart candles from Upstox v3 (rate-limit protected)'
+              }
             >
               <RefreshCw className={`w-3.5 h-3.5 ${(isLoadingCandles || isBackgroundRefreshing) ? 'animate-spin text-sky-400' : ''}`} />
-              <span>Refresh</span>
+              <span>{cooldownRemainingSec > 0 ? `Retry ${formatCooldownDuration(cooldownRemainingSec)}` : 'Refresh'}</span>
             </button>
           )}
 

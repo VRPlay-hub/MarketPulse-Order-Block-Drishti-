@@ -703,32 +703,42 @@ export function computeCandleUpdatePlan(
   return { type: 'SET_DATA', reason: 'length_changed' };
 }
 
+const MAX_SANITY_RETRY_AFTER_SEC = 86400; // 24h overflow guard only — never shortens realistic broker Retry-After values
+
 /**
- * Parses an HTTP Retry-After header (delay seconds or HTTP-date) into bounded seconds.
+ * Parses an HTTP Retry-After header (delay seconds or HTTP-date) into full seconds.
+ * When `maxSeconds` is omitted, respects the complete broker-provided duration (guarded only at 24h
+ * against corrupt headers) instead of clamping to 300 seconds.
  */
 export function parseRetryAfterSeconds(
   headerValue: string | null | undefined,
   nowMs: number = Date.now(),
-  maxSeconds = 300
+  maxSeconds?: number
 ): number | null {
   if (!headerValue || !headerValue.trim()) return null;
   const trimmed = headerValue.trim();
+  const cap =
+    typeof maxSeconds === 'number' && Number.isFinite(maxSeconds) && maxSeconds > 0
+      ? maxSeconds
+      : MAX_SANITY_RETRY_AFTER_SEC;
   if (/^\d+(\.\d+)?$/.test(trimmed)) {
     const secs = Math.ceil(Number(trimmed));
     if (Number.isFinite(secs) && secs >= 0) {
-      return Math.min(maxSeconds, secs);
+      return Math.min(cap, secs);
     }
   }
   const dateMs = Date.parse(trimmed);
   if (Number.isFinite(dateMs)) {
     const diffSec = Math.ceil((dateMs - nowMs) / 1000);
-    return Math.min(maxSeconds, Math.max(0, diffSec));
+    return Math.min(cap, Math.max(0, diffSec));
   }
   return null;
 }
 
 /**
- * Computes bounded exponential backoff delay in milliseconds, always honoring Retry-After when present.
+ * Computes bounded exponential backoff delay in milliseconds when no Retry-After is provided,
+ * and ALWAYS honors the complete broker-provided Retry-After duration without shortening it.
+ * Optional positive jitter (`jitterFraction`, e.g. 0.1) is strictly additive so we never retry early.
  */
 export function computeBackoffDelayMs(
   attempt: number,
@@ -736,22 +746,51 @@ export function computeBackoffDelayMs(
     retryAfterSeconds?: number | null;
     baseDelayMs?: number;
     maxDelayMs?: number;
+    jitterFraction?: number;
+    randomFn?: () => number;
   } = {}
 ): number {
   const baseDelayMs = options.baseDelayMs ?? 15000;
   const maxDelayMs = options.maxDelayMs ?? 300000;
   const safeAttempt = Math.max(0, Math.floor(attempt));
-  const exp = Math.min(maxDelayMs, baseDelayMs * Math.pow(2, safeAttempt));
+  const jitterFraction =
+    typeof options.jitterFraction === 'number' && Number.isFinite(options.jitterFraction) && options.jitterFraction > 0
+      ? Math.min(0.5, options.jitterFraction)
+      : 0;
+  const rand = options.randomFn ?? Math.random;
+  const addPositiveJitter = (ms: number): number => {
+    if (jitterFraction <= 0) return ms;
+    return Math.ceil(ms + ms * jitterFraction * Math.max(0, Math.min(1, rand())));
+  };
 
   if (
     typeof options.retryAfterSeconds === 'number' &&
     Number.isFinite(options.retryAfterSeconds) &&
     options.retryAfterSeconds > 0
   ) {
-    return Math.min(maxDelayMs, Math.max(exp, options.retryAfterSeconds * 1000));
+    // Explicit broker Retry-After is a hard floor: NEVER clamp it down with maxDelayMs
+    const retryMs = Math.ceil(options.retryAfterSeconds * 1000);
+    const expUncapped = Math.min(Math.max(maxDelayMs, retryMs), baseDelayMs * Math.pow(2, safeAttempt));
+    const floorMs = Math.max(retryMs, Math.min(maxDelayMs, expUncapped));
+    return addPositiveJitter(floorMs);
   }
 
-  return exp;
+  const exp = Math.min(maxDelayMs, baseDelayMs * Math.pow(2, safeAttempt));
+  return addPositiveJitter(exp);
+}
+
+/**
+ * Formats remaining cooldown seconds cleanly for UI countdown badges (e.g. "14m 58s" or "42s").
+ */
+export function formatCooldownDuration(seconds: number): string {
+  const s = Math.max(0, Math.ceil(seconds));
+  if (s < 60) return `${s}s`;
+  const mins = Math.floor(s / 60);
+  const rem = s % 60;
+  if (mins < 60) return rem > 0 ? `${mins}m ${rem}s` : `${mins}m`;
+  const hrs = Math.floor(mins / 60);
+  const remMins = mins % 60;
+  return remMins > 0 ? `${hrs}h ${remMins}m` : `${hrs}h`;
 }
 
 export const REFRESH_INTERVAL_OPTIONS = [0, 5, 10, 15, 30, 60, 120] as const;

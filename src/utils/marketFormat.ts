@@ -11,10 +11,15 @@ import { resolveCanonicalSymbol } from '../data/trackedUniverse.ts';
 export type MarketFeedState =
   | 'CONNECTED_UPSTOX'
   | 'LIVE_QUOTES'
+  | 'LIVE_QUOTES_WITH_ANALYTICS'
+  | 'LIVE_QUOTES_CANDLES_RATE_LIMITED'
+  | 'PARTIAL_DATA'
+  | 'CACHED_MANUAL_MODE'
   | 'PERIODICALLY_REFRESHED'
   | 'MARKET_CLOSED'
   | 'LAST_CLOSE'
   | 'STALE_DATA'
+  | 'AUTH_EXPIRED'
   | 'DATA_UNAVAILABLE'
   | 'DEMO_MODE'
   | 'CSV_DATASET';
@@ -544,6 +549,12 @@ export function getFeedStateDisplay(state: MarketFeedState): {
   tone: 'emerald' | 'sky' | 'amber' | 'rose' | 'slate';
 } {
   switch (state) {
+    case 'LIVE_QUOTES_WITH_ANALYTICS':
+      return {
+        badge: 'LIVE QUOTES — ANALYTICS AVAILABLE',
+        description: 'Connected to Upstox API. Live NSE quotes and cached historical candle analytics are available.',
+        tone: 'emerald'
+      };
     case 'LIVE_QUOTES':
       return {
         badge: 'LIVE QUOTES (UPSTOX)',
@@ -555,6 +566,24 @@ export function getFeedStateDisplay(state: MarketFeedState): {
         badge: 'PERIODICALLY REFRESHED',
         description: 'Connected to Upstox API v2. Quotes refresh periodically via server proxy during market hours (pauses when tab is hidden or market is closed).',
         tone: 'emerald'
+      };
+    case 'LIVE_QUOTES_CANDLES_RATE_LIMITED':
+      return {
+        badge: 'LIVE QUOTES — CANDLES RATE LIMITED',
+        description: 'Live NSE quotes and indices remain active, while Upstox historical candle requests are paused under an active rate-limit cooldown.',
+        tone: 'amber'
+      };
+    case 'PARTIAL_DATA':
+      return {
+        badge: 'PARTIAL DATA AVAILABLE',
+        description: 'Some NSE quotes or historical candle analytics are currently unavailable. Displaying genuine available data without synthetic fill-ins.',
+        tone: 'amber'
+      };
+    case 'CACHED_MANUAL_MODE':
+      return {
+        badge: 'CACHED DATA — MANUAL MODE',
+        description: 'Automatic polling is Off. Showing the latest retrieved NSE prices and cached candles until you manually refresh.',
+        tone: 'sky'
       };
     case 'CONNECTED_UPSTOX':
       return {
@@ -580,6 +609,12 @@ export function getFeedStateDisplay(state: MarketFeedState): {
         description: 'Connected to Upstox API v2, but the latest upstream market timestamp is older than the freshness threshold.',
         tone: 'amber'
       };
+    case 'AUTH_EXPIRED':
+      return {
+        badge: 'AUTHENTICATION EXPIRED',
+        description: 'Upstox rejected credentials (HTTP 401/403). Market polling is paused until the server token is refreshed.',
+        tone: 'rose'
+      };
     case 'DATA_UNAVAILABLE':
       return {
         badge: 'DATA UNAVAILABLE',
@@ -604,6 +639,7 @@ export function getFeedStateDisplay(state: MarketFeedState): {
 
 /**
  * Helper to check whether a stock or index collection represents real Upstox data vs unavailable vs demo.
+ * Accurately surfaces candle rate limits, partial data, auth expiry, and manual (Off) mode.
  */
 export function resolveCollectionFeedState(params: {
   dataSource: string;
@@ -611,26 +647,73 @@ export function resolveCollectionFeedState(params: {
   indices: MarketIndexSummary[];
   feedState?: MarketFeedState;
   isPollingActive?: boolean;
+  authExpired?: boolean;
+  candleRateLimited?: boolean;
+  manualMode?: boolean;
+  candlesLoadedCount?: number;
 }): MarketFeedState {
   if (params.dataSource === 'CSV_UPLOADED') return 'CSV_DATASET';
   if (params.dataSource === 'DEMO_SYNTHETIC') return 'DEMO_MODE';
+  if (params.authExpired || params.feedState === 'AUTH_EXPIRED') return 'AUTH_EXPIRED';
+
   const anyUnavailable =
     params.stocks.length > 0 && params.stocks.every(s => s.dataAvailable === false) &&
     params.indices.every(i => i.dataAvailable === false);
+  const someStocksUnavailable =
+    params.stocks.length > 0 &&
+    params.stocks.some(s => s.dataAvailable === false) &&
+    params.stocks.some(s => s.dataAvailable !== false);
   const anyStale = params.stocks.some(s => s.feedStatus === 'STALE') || params.indices.some(i => i.feedStatus === 'STALE');
+  const anyClosed = params.stocks.some(s => s.feedStatus === 'MARKET_CLOSED') || params.indices.some(i => i.feedStatus === 'MARKET_CLOSED');
+  const anyLive =
+    params.stocks.some(s => s.feedStatus === 'LIVE' && s.isDemoData === false) ||
+    params.indices.some(i => i.feedStatus === 'LIVE' && i.isDemoData === false);
+  const totalStocks = params.stocks.length;
+  const loadedCandles =
+    typeof params.candlesLoadedCount === 'number'
+      ? params.candlesLoadedCount
+      : params.stocks.filter(s => s.candlesAvailable === true).length;
+  const hasCompleteCandles = totalStocks > 0 && loadedCandles >= totalStocks;
 
-  if (params.feedState && params.feedState !== 'DEMO_MODE') {
+  if (anyUnavailable) return 'DATA_UNAVAILABLE';
+  if (anyStale) {
     if (
-      anyUnavailable &&
-      (params.feedState === 'LIVE_QUOTES' || params.feedState === 'PERIODICALLY_REFRESHED' || params.feedState === 'CONNECTED_UPSTOX')
-    ) {
-      return 'DATA_UNAVAILABLE';
-    }
-    if (
-      anyStale &&
-      (params.feedState === 'LIVE_QUOTES' || params.feedState === 'PERIODICALLY_REFRESHED' || params.feedState === 'CONNECTED_UPSTOX')
+      !params.feedState ||
+      params.feedState === 'LIVE_QUOTES' ||
+      params.feedState === 'LIVE_QUOTES_WITH_ANALYTICS' ||
+      params.feedState === 'PERIODICALLY_REFRESHED' ||
+      params.feedState === 'CONNECTED_UPSTOX'
     ) {
       return 'STALE_DATA';
+    }
+  }
+
+  // Surface independent historical candle rate-limit clearly while quotes remain healthy
+  if (params.candleRateLimited && (anyLive || !anyClosed)) {
+    return 'LIVE_QUOTES_CANDLES_RATE_LIMITED';
+  }
+
+  // Explicit manual mode (refresh = Off) must NEVER show PERIODICALLY_REFRESHED
+  if (params.manualMode && (anyLive || anyClosed || params.feedState === 'LIVE_QUOTES' || params.feedState === 'PERIODICALLY_REFRESHED' || params.feedState === 'MARKET_CLOSED' || params.feedState === 'CACHED_MANUAL_MODE')) {
+    if (someStocksUnavailable) return 'PARTIAL_DATA';
+    if (anyClosed && !anyLive) return 'MARKET_CLOSED';
+    return 'CACHED_MANUAL_MODE';
+  }
+
+  if (anyLive) {
+    if (someStocksUnavailable) return 'PARTIAL_DATA';
+    if (totalStocks > 0 && loadedCandles < totalStocks && params.candlesLoadedCount !== undefined) {
+      return 'PARTIAL_DATA';
+    }
+    if (params.isPollingActive) {
+      return hasCompleteCandles ? 'PERIODICALLY_REFRESHED' : 'LIVE_QUOTES';
+    }
+    return hasCompleteCandles ? 'LIVE_QUOTES_WITH_ANALYTICS' : 'LIVE_QUOTES';
+  }
+
+  if (params.feedState && params.feedState !== 'DEMO_MODE') {
+    if (params.feedState === 'PERIODICALLY_REFRESHED' && !params.isPollingActive) {
+      return 'CACHED_MANUAL_MODE';
     }
     if (params.feedState === 'LIVE_QUOTES' && params.isPollingActive) {
       return 'PERIODICALLY_REFRESHED';
@@ -638,18 +721,7 @@ export function resolveCollectionFeedState(params: {
     return params.feedState;
   }
 
-  if (anyUnavailable) return 'DATA_UNAVAILABLE';
-  if (anyStale) return 'STALE_DATA';
-
-  const anyClosed = params.stocks.some(s => s.feedStatus === 'MARKET_CLOSED') || params.indices.some(i => i.feedStatus === 'MARKET_CLOSED');
   if (anyClosed) return 'MARKET_CLOSED';
-
-  const anyLive = params.stocks.some(s => s.feedStatus === 'LIVE' && s.isDemoData === false) ||
-    params.indices.some(i => i.feedStatus === 'LIVE' && i.isDemoData === false);
-  if (anyLive) {
-    return params.isPollingActive ? 'PERIODICALLY_REFRESHED' : 'LIVE_QUOTES';
-  }
-
   return 'CONNECTED_UPSTOX';
 }
 

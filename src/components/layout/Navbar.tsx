@@ -1,3 +1,4 @@
+import { useEffect, useState } from 'react';
 import { Sun, Moon, Upload, BookOpen, Menu, LogIn } from 'lucide-react';
 import type { MarketIndexSummary, DataSourceType } from '../../types/market.ts';
 import type { AppUser } from '../../services/authService.ts';
@@ -7,6 +8,7 @@ import {
   getPriceChangeColorClass,
   type MarketFeedState
 } from '../../utils/marketFormat.ts';
+import { formatCooldownDuration } from '../../utils/marketSync.ts';
 import { PriceFlash } from '../common/PriceFlash.tsx';
 
 interface NavbarProps {
@@ -15,6 +17,8 @@ interface NavbarProps {
   indices: MarketIndexSummary[];
   dataSource: DataSourceType;
   feedState?: MarketFeedState;
+  rateLimitUntilMs?: number | null;
+  candleRateLimitUntilMs?: number | null;
   currentUser: AppUser | null;
   onOpenAuth: () => void;
   onOpenImporter: () => void;
@@ -28,12 +32,33 @@ export function Navbar({
   indices,
   dataSource,
   feedState,
+  rateLimitUntilMs = null,
+  candleRateLimitUntilMs = null,
   currentUser,
   onOpenAuth,
   onOpenImporter,
   onOpenGuide,
   onToggleMobileMenu
 }: NavbarProps) {
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  const activeCooldownUntil = Math.max(rateLimitUntilMs ?? 0, candleRateLimitUntilMs ?? 0);
+
+  useEffect(() => {
+    if (activeCooldownUntil <= Date.now()) return;
+    setNowMs(Date.now());
+    const timer = window.setInterval(() => {
+      const current = Date.now();
+      setNowMs(current);
+      if (current >= activeCooldownUntil) {
+        window.clearInterval(timer);
+      }
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [activeCooldownUntil]);
+
+  const cooldownRemainingSec = activeCooldownUntil > nowMs
+    ? Math.max(1, Math.ceil((activeCooldownUntil - nowMs) / 1000))
+    : 0;
   const nifty = indices.find(i => i.symbol === 'NIFTY');
   const bankNifty = indices.find(i => i.symbol === 'BANKNIFTY');
   const vix = indices.find(i => i.symbol === 'VIX');
@@ -110,6 +135,7 @@ export function Navbar({
       <div className="hidden md:flex items-center gap-3 text-xs text-slate-300 overflow-x-auto no-scrollbar min-w-0 flex-1 justify-center">
         <span className={`px-2 py-0.5 rounded text-[10px] font-bold border font-mono tracking-tight whitespace-nowrap shrink-0 ${badgeToneClass}`}>
           {badgeInfo.badge}
+          {cooldownRemainingSec > 0 ? ` • ${formatCooldownDuration(cooldownRemainingSec)}` : ''}
         </span>
 
         {renderIndexTicker(nifty, 'NIFTY 50', true)}
