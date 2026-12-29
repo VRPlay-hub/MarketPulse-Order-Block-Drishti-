@@ -83,6 +83,7 @@ export function SettingsDataSources({
   const [isolatedResults, setIsolatedResults] = useState<
     Partial<Record<IsolatedDiagnosticTargetClient, IsolatedDiagnosticResultClient>>
   >({});
+  const [copyStatus, setCopyStatus] = useState('');
   const [isolatedError, setIsolatedError] = useState<string | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
 
@@ -221,6 +222,7 @@ export function SettingsDataSources({
 
   const handleRunIsolatedProbe = async (target: IsolatedDiagnosticTargetClient) => {
     if (!isDiagnosticMode || isPinging || isolatedRunningTarget) return;
+    setCopyStatus('');
     setIsolatedRunningTarget(target);
     setIsolatedError(null);
     try {
@@ -232,6 +234,28 @@ export function SettingsDataSources({
       setIsolatedError(err instanceof Error ? err.message : 'Isolated diagnostic request failed.');
     } finally {
       setIsolatedRunningTarget(null);
+    }
+  };
+
+  // Export an explicit subset only. Never copy free-form summaries, headers or account data.
+  const copyReport = async () => {
+    const rows = Object.values(isolatedResults).map(result => {
+      const meta = result.responseMetadata;
+      return {
+        target: result.target, checkedAtIST: result.checkedAtIST, status: result.status,
+        sent: result.upstreamRequestSent, http: meta.httpStatus, latencyMs: result.latencyMs,
+        format: meta.responseFormat, cfRayPresent: meta.cfRayPresent,
+        code: /^UDAPI[0-9]+$/.test(meta.upstreamErrorCode ?? '') ? meta.upstreamErrorCode : null,
+        cause: result.cause, confidence: meta.classificationConfidence,
+        retryAfterSeconds: meta.retryAfterSeconds, candleCount: result.candleCount,
+        requestsThisIsolate30m: result.requestCounts.requestsLast30m
+      };
+    });
+    try {
+      await navigator.clipboard.writeText(JSON.stringify(rows));
+      setCopyStatus('Report copied');
+    } catch {
+      setCopyStatus('Copy unavailable. Allow clipboard access or use the results below.');
     }
   };
 
@@ -257,7 +281,9 @@ export function SettingsDataSources({
       </div>
 
       {/* Accurate Feed Status Callout */}
-      {upstoxStatus?.isConnected ? (() => {
+      {isDiagnosticMode ? (
+        <p className="text-xs text-amber-300">Isolated mode is active. Select a single test below. Automatic requests are paused.</p>
+      ) : upstoxStatus?.isConnected ? (() => {
         const isCandleCooling = effectiveCandleCooldownUntil > nowMs;
         const isQuoteCooling = effectiveQuoteCooldownUntil > nowMs;
         const candleRemSec = isCandleCooling ? Math.max(1, Math.ceil((effectiveCandleCooldownUntil - nowMs) / 1000)) : 0;
@@ -364,7 +390,7 @@ export function SettingsDataSources({
         </div>
 
         {/* Separated Health Breakdown (never conflates quote health with candle or analytics availability) */}
-        {(() => {
+        {(!isDiagnosticMode || providerStatus) && (() => {
           const badgeClass = (value: string | undefined) => {
             switch (value) {
               case 'AUTHENTICATED':
@@ -756,6 +782,11 @@ export function SettingsDataSources({
 
             {Object.values(isolatedResults).length > 0 && (
               <div className="space-y-2">
+                <button type="button" disabled={isolatedRunningTarget !== null} onClick={copyReport}
+                  className="rounded border border-sky-700 px-3 py-2 text-xs text-sky-300">
+                  Copy diagnostic report
+                </button>
+                <span role="status" className="ml-2 text-xs">{copyStatus}</span>
                 {(['reliance_quote', 'reliance_daily', 'reliance_intraday_15m'] as const).map(targetKey => {
                   const res = isolatedResults[targetKey];
                   if (!res) return null;

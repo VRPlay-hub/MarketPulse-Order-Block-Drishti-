@@ -43,6 +43,7 @@ async function main() {
     for (const [label, width, height] of [['desktop',1440,900],['mobile',390,844]]) {
       const page = await browser.newPage({ viewport:{width,height}, serviceWorkers:'block' });
       const errors = [], requests = [];
+      await page.context().grantPermissions(['clipboard-read','clipboard-write'], {origin});
       page.on('pageerror', err => errors.push(err.message));
       page.setDefaultTimeout(10000);
       await page.route('**/*', async route => {
@@ -61,7 +62,7 @@ async function main() {
           return route.fulfill({json:{success:true,data:null}});
         if (u.pathname === '/api/market/diagnostics/isolated')
           return route.fulfill({json:{success:true,data:{
-            label:'Simulated daily response',status:'RATE_LIMITED',upstreamRequestSent:true,
+            target:'reliance_daily',label:'Simulated daily response',status:'RATE_LIMITED',upstreamRequestSent:true,
             cause:'UNKNOWN_HTTP_429',summary:'Simulated cooldown',latencyMs:7,
             requestCounts:{requestsLast1m:1,requestsLast30m:1},
             responseMetadata:{httpStatus:429,category:'historical_candles',
@@ -100,6 +101,11 @@ async function main() {
         await page.clock.fastForward(31000);
         assert.deepEqual(requests.filter(url=>!['/api/market/status','/api/market/upstox/status'].includes(url)),
           ['/api/market/diagnostics/isolated?target=reliance_daily']);
+        await button('Copy diagnostic report').click();
+        await page.getByText('Report copied',{exact:true}).waitFor();
+        const report = await page.evaluate(() => navigator.clipboard.readText());
+        assert.equal(JSON.parse(report)[0].retryAfterSeconds,327);
+        assert(!report.includes('Simulated cooldown') && !report.includes('local-test'));
         await daily.scrollIntoViewIfNeeded();
         await shot('simulated-429');
         await button('Exit Diagnostic Mode').click();
