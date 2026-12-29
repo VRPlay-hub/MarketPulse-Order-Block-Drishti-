@@ -9,6 +9,7 @@ const origin = 'http://127.0.0.1:4173';
 const dist = path.resolve('dist');
 const fixture = `
   import { createRoot } from 'react-dom/client';
+  import App from './src/App.tsx';
   import { useState } from 'react';
   import { SettingsDataSources } from './src/components/settings/SettingsDataSources.tsx';
   import { loadIsolatedDiagnosticMode, saveIsolatedDiagnosticMode } from './src/utils/marketSync.ts';
@@ -19,7 +20,7 @@ const fixture = `
         saveIsolatedDiagnosticMode(next); setActive(next);
       }} onOpenImporter={()=>{}} onResetData={()=>{}} />;
   }
-  createRoot(document.getElementById('root')).render(<Panel/>);
+  createRoot(document.getElementById('root')).render(location.search ? <App/> : <Panel/>);
 `;
 
 async function main() {
@@ -30,10 +31,28 @@ async function main() {
     plugins: [{
       name: 'fixture-only-auth',
       setup(builder) {
-        builder.onResolve({ filter: /authService\.ts$/ }, () => ({path:'auth', namespace:'fixture'}));
-        builder.onLoad({filter: /.*/, namespace:'fixture'}, () => ({
-          contents: 'export const getFirebaseIdToken = async () => "local-test";'
+        const mocks = {
+          authService: `
+            const user = { uid:'test-id', email:'fixture@example.com', displayName:'Test Owner', provider:'firebase-google', emailVerified:true };
+            export const initializeAuth = () => () => {};
+            export const subscribeAuth = fn => { fn(user,true); return () => {}; };
+            export const getFirebaseIdToken = async () => 'local-test';
+            export const getCurrentUser = () => user, isProductionEnvironment = () => true;
+            export const signOutUser = async()=>{}, signInWithGoogle = async()=>user,
+              switchTestTrader = signInWithGoogle, registerSecureAccount = signInWithGoogle,
+              loginSecureAccount = signInWithGoogle;
+          `,
+          persistenceService: `
+            export const getUserWatchlists = async()=>[], getUserTrades = async()=>[], getUserChartPreferences = async()=>null;
+            export const saveUserWatchlists = async()=>{}, deleteUserWatchlist = async()=>{}, saveUserTrade = async()=>{},
+              deleteUserTrade = async()=>{}, saveUserChartPreferences = async()=>{}, calculateJournalPerformanceStats = ()=>({});
+          `,
+          firebase: 'export const testConnection = async()=>true;'
+        };
+        builder.onResolve({filter:/\/(authService|persistenceService|firebase)\.[jt]s$/}, args => ({
+          path:path.parse(args.path).name, namespace:'fixture'
         }));
+        builder.onLoad({filter: /.*/, namespace:'fixture'}, args => ({contents:mocks[args.path]}));
       }
     }]
   });
@@ -51,6 +70,8 @@ async function main() {
         if (u.pathname.startsWith('/api/market/') || u.hostname === 'api.upstox.com')
           requests.push(u.pathname + u.search);
         if (u.origin !== origin) return route.abort();
+        if (u.pathname === '/api/market/auth/verify')
+          return route.fulfill({json:{data:{authorized:true}}});
         if (u.pathname === '/fixture') {
           const styles = fs.readdirSync('dist/assets').filter(f=>f.endsWith('.css'))
             .map(f=>'<link rel="stylesheet" href="/assets/'+f+'">').join('');
@@ -111,6 +132,17 @@ async function main() {
         await button('Exit Diagnostic Mode').click();
         await button('Enable Diagnostic Mode').waitFor();
         assert(await full.isEnabled());
+        requests.length = 0;
+        await page.goto(origin+'/fixture?diagnostics=isolated');
+        await daily.waitFor();
+        assert(await full.isDisabled());
+        await page.clock.fastForward(61000);
+        await page.reload();
+        await daily.waitFor();
+        await page.clock.fastForward(61000);
+        assert.deepEqual(requests, ['/api/market/auth/verify','/api/market/auth/verify'],
+          'Isolated app boot or reload attempted an extra request');
+        await shot('isolated-boot');
         assert.deepEqual(errors, []);
         console.log(label + ' passed login, isolation, reload and simulated HTTP 429');
       } catch (error) {

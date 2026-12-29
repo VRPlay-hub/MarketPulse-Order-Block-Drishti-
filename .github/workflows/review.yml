@@ -2,8 +2,6 @@ name: Drishti review checks
 on:
   pull_request:
     branches: [main]
-  push:
-    branches: ['codex/**']
 permissions:
   contents: read
 concurrency:

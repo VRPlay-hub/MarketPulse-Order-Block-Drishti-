@@ -564,3 +564,26 @@ test('Phase 10.2.5: healthy quotes paired with rate-limited candles report overa
     }
   });
 });
+
+test('Only a documented rate-limit code can confirm an Upstox quota on a 429', async () => {
+  const original = globalThis.fetch;
+  try {
+    for (const errorCode of ['UDAPI10000', 'UDAPI10006', 'UDAPI10050', 'UDAPI99999']) {
+      UpstoxSessionManager.clearToken();
+      UpstoxSessionManager.setToken('mock-isolated-test-' + errorCode);
+      globalThis.fetch = async () => Response.json(
+        { errors: [{ errorCode, message: 'Too many requests' }] },
+        { status: 429, headers: { 'Retry-After': '327' } }
+      );
+      const provider = new UpstoxMarketProvider();
+      const result = await provider.runIsolatedDiagnostic('reliance_daily');
+      assert.equal(result.responseMetadata.upstreamErrorCode, errorCode);
+      assert.equal(result.cause, 'UNKNOWN_HTTP_429');
+      assert.equal(result.responseMetadata.retryAfterSeconds, 327);
+      assert.equal((await provider.runIsolatedDiagnostic('reliance_daily')).status, 'SKIPPED_COOLDOWN');
+    }
+  } finally {
+    globalThis.fetch = original;
+    UpstoxSessionManager.clearToken();
+  }
+});
