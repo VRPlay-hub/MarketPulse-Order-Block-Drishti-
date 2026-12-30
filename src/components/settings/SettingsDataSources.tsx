@@ -38,6 +38,17 @@ import {
 } from '../../utils/marketSync.ts';
 import { formatISTTimestamp, getFeedStateDisplay } from '../../utils/marketFormat.ts';
 
+// Tab-scoped deadlines survive a reload even when a different Worker handles the next call.
+// Store only the two numeric deadlines, never the probe payload or user information.
+type ProbeGroup = 'quotes' | 'candles';
+const probeKey = (group: ProbeGroup) => 'drishti_probe_until_' + group;
+function readDeadline(group: ProbeGroup): number {
+  try {
+    const until = Number(sessionStorage.getItem(probeKey(group)));
+    return Number.isSafeInteger(until) && until > Date.now() ? until : 0;
+  } catch { return 0; }
+}
+
 interface SettingsDataSourcesProps {
   dataSource: DataSourceType;
   onOpenImporter: () => void;
@@ -123,15 +134,22 @@ export function SettingsDataSources({
     return () => clearInterval(interval);
   }, [isDiagnosticMode]);
 
+  const [deadlines, setDeadlines] = useState(() => ({
+    quotes: readDeadline('quotes'), candles: readDeadline('candles')
+  }));
   const effectiveQuoteCooldownUntil = Math.max(
+    deadlines.quotes,
     rateLimitUntilMs ?? 0,
     providerStatus?.rateLimitUntilMs ?? 0
   );
   const effectiveCandleCooldownUntil = Math.max(
+    deadlines.candles,
     candleRateLimitUntilMs ?? 0,
     providerStatus?.candleRateLimitUntilMs ?? 0,
     providerStatus?.intradayRateLimitUntilMs ?? 0
   );
+  const deadlineFor = (target: IsolatedDiagnosticTargetClient) =>
+    target === 'reliance_quote' ? effectiveQuoteCooldownUntil : effectiveCandleCooldownUntil;
   const maxActiveCooldownUntil = Math.max(effectiveQuoteCooldownUntil, effectiveCandleCooldownUntil);
 
   useEffect(() => {
@@ -196,7 +214,7 @@ export function SettingsDataSources({
   };
 
   const handleRunDiagnostics = async () => {
-    if (isDiagnosticMode || isPinging || isolatedRunningTarget) return;
+    if (isDiagnosticMode || isPinging || isolatedRunningTarget || maxActiveCooldownUntil > Date.now()) return;
     setIsPinging(true);
     setDiagnosticsLog('Running protected server-side Upstox diagnostics (auth, RELIANCE quote, indices, 1D/15M v3 candles, 24-equity mappings)...');
     setDiagnosticsReport(null);
@@ -221,15 +239,21 @@ export function SettingsDataSources({
   };
 
   const handleRunIsolatedProbe = async (target: IsolatedDiagnosticTargetClient) => {
-    if (!isDiagnosticMode || isPinging || isolatedRunningTarget) return;
+    if (!isDiagnosticMode || isPinging || isolatedRunningTarget || deadlineFor(target) > Date.now()) return;
     setCopyStatus('');
     setIsolatedRunningTarget(target);
     setIsolatedError(null);
     try {
       const result = await runIsolatedDiagnostic(target);
+      if (result.status === 'RATE_LIMITED' || result.status === 'SKIPPED_COOLDOWN') {
+        const group = target === 'reliance_quote' ? 'quotes' : 'candles';
+        const seconds = result.cooldownRemainingSeconds ?? result.responseMetadata.retryAfterSeconds ?? 30;
+        const until = Math.max(deadlineFor(target), Date.now() + Math.max(1, seconds) * 1000);
+        try { sessionStorage.setItem(probeKey(group), String(until)); } catch { /* In-memory protection still applies. */ }
+        setDeadlines(prev => ({ ...prev, [group]: Math.max(prev[group], until) }));
+      }
       setIsolatedResults(prev => ({ ...prev, [target]: result }));
-      // Refresh local-only status snapshot so separated health cards reflect the latest probe outcome
-      await loadStatus();
+      // Keep the per-probe result authoritative even when local status comes from another Worker.
     } catch (err) {
       setIsolatedError(err instanceof Error ? err.message : 'Isolated diagnostic request failed.');
     } finally {
@@ -244,6 +268,7 @@ export function SettingsDataSources({
       return {
         target: result.target, checkedAtIST: result.checkedAtIST, status: result.status,
         sent: result.upstreamRequestSent, http: meta.httpStatus, latencyMs: result.latencyMs,
+        edge1015: meta.errorReason === 'Edge rate limit (1015)' && meta.serverHeader === 'cloudflare',
         format: meta.responseFormat, cfRayPresent: meta.cfRayPresent,
         code: /^UDAPI[0-9]+$/.test(meta.upstreamErrorCode ?? '') ? meta.upstreamErrorCode : null,
         cause: result.cause, confidence: meta.classificationConfidence,
@@ -380,7 +405,7 @@ export function SettingsDataSources({
           </div>
           <button
             onClick={handleRunDiagnostics}
-            disabled={isPinging || isDiagnosticMode || isolatedRunningTarget !== null}
+            disabled={isPinging || isDiagnosticMode || isolatedRunningTarget !== null || maxActiveCooldownUntil > nowMs}
             title={isDiagnosticMode ? 'Exit diagnostic mode to run the full feed checks' : undefined}
             className="flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium text-sky-300 bg-sky-950/60 hover:bg-sky-900/60 border border-sky-800/80 rounded transition cursor-pointer disabled:opacity-50"
           >
@@ -390,7 +415,27 @@ export function SettingsDataSources({
         </div>
 
         {/* Separated Health Breakdown (never conflates quote health with candle or analytics availability) */}
-        {(!isDiagnosticMode || providerStatus) && (() => {
+        {isDiagnosticMode && (
+          <div className="grid gap-2 sm:grid-cols-3">
+            {([
+              ['reliance_quote', 'Quote'],
+              ['reliance_daily', 'Daily candles'],
+              ['reliance_intraday_15m', '15-minute candles']
+            ] as const).map(([key, label]) => {
+              const last = isolatedResults[key];
+              return (
+                <div key={key} className="rounded border border-slate-800 bg-slate-950 p-3 text-xs">
+                  <div className="text-slate-400">{label} · Last test</div>
+                  <div className="mt-1 font-mono font-semibold">
+                    {isolatedRunningTarget === key ? 'Checking…' : last?.status ?? 'Not tested'}
+                  </div>
+                  {last && <div className="mt-1 text-slate-400">{last.checkedAtIST}</div>}
+                </div>
+              );
+            })}
+          </div>
+        )}
+        {!isDiagnosticMode && (() => {
           const badgeClass = (value: string | undefined) => {
             switch (value) {
               case 'AUTHENTICATED':
@@ -537,7 +582,7 @@ export function SettingsDataSources({
           );
         })()}
 
-        {diagnosticsLog && (
+        {!isDiagnosticMode && diagnosticsLog && (
           <div className={`p-2.5 rounded bg-slate-950/80 border font-mono text-[11px] ${
             diagnosticsReport?.overallStatus === 'FAILED'
               ? 'border-rose-700/70 text-rose-300'
@@ -549,7 +594,7 @@ export function SettingsDataSources({
           </div>
         )}
 
-        {diagnosticsReport && diagnosticsReport.checks.length > 0 && (
+        {!isDiagnosticMode && diagnosticsReport && diagnosticsReport.checks.length > 0 && (
           <div className="rounded bg-slate-950 border border-slate-800 divide-y divide-slate-800/80 text-[11px] font-mono">
             {diagnosticsReport.checks.map(check => {
               const badgeStyle =
@@ -744,15 +789,16 @@ export function SettingsDataSources({
                   Isolated Candle Diagnostics
                 </h3>
                 <p className="text-[11px] text-slate-400 mt-0.5">
-                  Enable Diagnostic Mode above to use these buttons. Each button sends at most 1 genuine upstream request, never auto-retries, respects active cooldowns, and displays safe HTTP metadata only.
+                  {isDiagnosticMode ? 'Choose one read-only test.' : 'Enable Diagnostic Mode above to use these buttons.'} Each button sends at most 1 genuine upstream request, never auto-retries, respects active cooldowns, and displays safe HTTP metadata only.
                 </p>
               </div>
               <button
                 type="button"
                 onClick={loadStatus}
+                title="Check cooldowns known to this Worker without running any broker tests"
                 className="px-2.5 py-1 rounded text-[11px] font-mono text-slate-300 bg-slate-950 hover:bg-slate-900 border border-slate-700 cursor-pointer"
               >
-                Refresh Local Status
+                Check Local Cooldowns
               </button>
             </div>
 
@@ -765,7 +811,7 @@ export function SettingsDataSources({
                 <button
                   key={item.target}
                   type="button"
-                  disabled={!isDiagnosticMode || isPinging || isolatedRunningTarget !== null}
+                  disabled={!isDiagnosticMode || isPinging || isolatedRunningTarget !== null || deadlineFor(item.target) > nowMs}
                   onClick={() => void handleRunIsolatedProbe(item.target)}
                   className="px-3 py-1.5 rounded text-xs font-medium text-sky-200 bg-sky-950/60 hover:bg-sky-900/60 border border-sky-700/70 transition cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
                 >
@@ -774,6 +820,12 @@ export function SettingsDataSources({
               ))}
             </div>
 
+            {effectiveCandleCooldownUntil > nowMs && (
+              <p className="text-xs text-amber-300">Candle tests paused for {formatCooldownDuration((effectiveCandleCooldownUntil - nowMs) / 1000)}. Both candle tests wait together as a precaution. No automatic retry.</p>
+            )}
+            {effectiveQuoteCooldownUntil > nowMs && (
+              <p className="text-xs text-amber-300">Quote test paused for {formatCooldownDuration((effectiveQuoteCooldownUntil - nowMs) / 1000)}.</p>
+            )}
             {isolatedError && (
               <div className="p-2.5 rounded bg-rose-950/40 border border-rose-700/70 text-rose-200 text-xs font-mono">
                 {isolatedError}
@@ -845,6 +897,7 @@ export function SettingsDataSources({
         </div>
       </div>
 
+      {!isDiagnosticMode && <>
       {/* ================= CONNECT YOUR UPSTOX ACCOUNT ================= */}
       <div className="bg-slate-900/60 border border-slate-800 rounded p-5 space-y-4">
         {/* Section Header & Status Indicator */}
@@ -1183,6 +1236,7 @@ export function SettingsDataSources({
         </div>
       </div>
 
+      </>}
       {/* Regulatory & Intellectual Property Safeguards */}
       <div className="bg-slate-900/60 border border-slate-800 rounded p-5 space-y-3">
         <h2 className="text-xs font-semibold text-slate-200 uppercase tracking-wide flex items-center gap-2">

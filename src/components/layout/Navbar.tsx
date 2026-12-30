@@ -12,6 +12,7 @@ import { formatCooldownDuration } from '../../utils/marketSync.ts';
 import { PriceFlash } from '../common/PriceFlash.tsx';
 
 interface NavbarProps {
+  isDiagnosticMode?: boolean;
   theme: 'dark' | 'light';
   onToggleTheme: () => void;
   indices: MarketIndexSummary[];
@@ -27,6 +28,7 @@ interface NavbarProps {
 }
 
 export function Navbar({
+  isDiagnosticMode = false,
   theme,
   onToggleTheme,
   indices,
@@ -70,7 +72,9 @@ export function Navbar({
     : dataSource === 'LIVE_UPSTOX'
     ? 'CONNECTED_UPSTOX'
     : 'DEMO_MODE';
-  const badgeInfo = getFeedStateDisplay(effectiveState);
+  const badgeInfo = isDiagnosticMode
+    ? { badge: 'DIAGNOSTICS • POLLING PAUSED', tone: 'amber' }
+    : getFeedStateDisplay(effectiveState);
 
   const badgeToneClass =
     badgeInfo.tone === 'emerald'

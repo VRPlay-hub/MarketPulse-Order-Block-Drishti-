@@ -1374,7 +1374,7 @@ export default function App() {
       )}
 
       {/* Risk Notice Banner */}
-      <RiskDisclaimerBanner
+      {!isDiagnosticMode && <RiskDisclaimerBanner
         dataSource={dataSource}
         feedState={feedState}
         lastTickTime={effectiveLastMarketTimestamp}
@@ -1383,10 +1383,11 @@ export default function App() {
         refreshIntervalSec={refreshIntervalSec}
         rateLimitUntilMs={providerStatus?.rateLimitUntilMs ?? null}
         candleRateLimitUntilMs={providerStatus?.candleRateLimitUntilMs ?? null}
-      />
+      />}
 
       {/* Top Navbar */}
       <Navbar
+        isDiagnosticMode={isDiagnosticMode}
         theme={theme}
         onToggleTheme={() => setTheme(prev => prev === 'dark' ? 'light' : 'dark')}
         indices={indices}

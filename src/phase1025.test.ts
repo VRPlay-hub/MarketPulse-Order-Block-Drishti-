@@ -587,3 +587,29 @@ test('Only a documented rate-limit code can confirm an Upstox quota on a 429', a
     UpstoxSessionManager.clearToken();
   }
 });
+
+test('Isolated candle probes distinguish a Cloudflare 1015 marker from ordinary plain text', async () => {
+  const previous = globalThis.fetch;
+  try {
+    for (const [body, server, expected] of [
+      ['error code: 1015\n', 'cloudflare', 'SUSPECTED_GATEWAY_THROTTLING'],
+      ['error code: 1015', 'other', 'UNKNOWN_HTTP_429'],
+      ['Too Many Requests', 'cloudflare', 'UNKNOWN_HTTP_429'],
+      ['unrelated order 1015', 'cloudflare', 'UNKNOWN_HTTP_429']
+    ] as const) {
+      UpstoxSessionManager.clearToken();
+      UpstoxSessionManager.setToken('phase11-local-only-candle-check');
+      globalThis.fetch = async () => new Response(body, {
+        status: 429, headers: {server, 'cf-ray':'fixture', 'Retry-After':'388', 'Content-Type':'text/plain'}
+      });
+      const result = await new UpstoxMarketProvider().runIsolatedDiagnostic('reliance_daily');
+      assert.equal(result.cause, expected);
+      assert.equal(result.responseMetadata.retryAfterSeconds, 388);
+      assert.equal(result.status, 'RATE_LIMITED');
+      assert.equal(result.responseMetadata.upstreamErrorCode, null);
+    }
+  } finally {
+    globalThis.fetch = previous;
+    UpstoxSessionManager.clearToken();
+  }
+});
