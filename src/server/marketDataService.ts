@@ -324,11 +324,8 @@ export function getAllRateLimitSnapshots(nowMs: number = Date.now()): Record<Ups
   };
 }
 
-const CONFIRMED_UPSTOX_RATE_LIMIT_CODES = new Set([
-  'UDAPI10005',
-  'UDAPI10006',
-  'UDAPI10050'
-]);
+// https://upstox.com/developer/api-documentation/rate-limiting/
+const CONFIRMED_UPSTOX_RATE_LIMIT_CODES = new Set(['UDAPI10005']);
 
 const SAFE_ERROR_REASON_ALLOWLIST: Array<{ test: RegExp; reason: string }> = [
   { test: /too many request sent/i, reason: 'Too Many Request Sent' },
@@ -429,9 +426,7 @@ function classifyRateLimitCause(params: {
   reason: string;
 } {
   const upperCode = (params.sanitizedCode || '').toUpperCase();
-  const isConfirmedUpstoxCode =
-    CONFIRMED_UPSTOX_RATE_LIMIT_CODES.has(upperCode) ||
-    /^UDAPI\d+$/.test(upperCode);
+  const isConfirmedUpstoxCode = CONFIRMED_UPSTOX_RATE_LIMIT_CODES.has(upperCode);
 
   if (params.responseFormat === 'JSON' && isConfirmedUpstoxCode) {
     return {

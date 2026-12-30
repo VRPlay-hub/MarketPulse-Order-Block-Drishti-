@@ -158,7 +158,12 @@ function clearAllOwnerCompletedDailyCandles(): void {
 
 export default function App() {
   const [theme, setTheme] = useState<'dark' | 'light'>('dark');
-  const [currentSection, setCurrentSection] = useState<NavSection>('overview');
+  // A support link must enter isolation before authorization can start the initial snapshot.
+  const [startIsolated] = useState(() =>
+    loadIsolatedDiagnosticMode() ||
+    (typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('diagnostics') === 'isolated')
+  );
+  const [currentSection, setCurrentSection] = useState<NavSection>(startIsolated ? 'settings' : 'overview');
   const [activeSymbol, setActiveSymbol] = useState<string>('RELIANCE');
   const [stocks, setStocks] = useState<StockQuote[]>([]);
   const [indices, setIndices] = useState<MarketIndexSummary[]>([]);
@@ -167,7 +172,7 @@ export default function App() {
   const [providerStatus, setProviderStatus] = useState<ProviderClientStatus | null>(null);
   const [feedState, setFeedState] = useState<MarketFeedState>('DEMO_MODE');
   const [refreshIntervalSec, setRefreshIntervalSec] = useState<number>(() => loadSavedRefreshInterval());
-  const [isDiagnosticMode, setIsDiagnosticMode] = useState<boolean>(() => loadIsolatedDiagnosticMode());
+  const [isDiagnosticMode, setIsDiagnosticMode] = useState<boolean>(startIsolated);
   const isDiagnosticModeRef = useRef<boolean>(isDiagnosticMode);
   isDiagnosticModeRef.current = isDiagnosticMode;
   const refreshSchedule = useMemo(() => resolveRefreshSchedule(refreshIntervalSec), [refreshIntervalSec]);
@@ -225,6 +230,13 @@ export default function App() {
   }, []);
 
   const handleToggleDiagnosticMode = useCallback((nextEnabled: boolean) => {
+    if (!nextEnabled) {
+      const url = new URL(window.location.href);
+      if (url.searchParams.get('diagnostics') === 'isolated') {
+        url.searchParams.delete('diagnostics');
+        window.history.replaceState(window.history.state, '', url);
+      }
+    }
     saveIsolatedDiagnosticMode(nextEnabled);
     isDiagnosticModeRef.current = nextEnabled;
     setIsDiagnosticMode(nextEnabled);
@@ -718,7 +730,7 @@ export default function App() {
     try {
       const snapshot = await fetchMarketSnapshot(undefined, {
         forceRefresh,
-        signal: options.isPeriodicTick ? controller.signal : undefined
+        signal: controller.signal
       });
 
       if (controller.signal.aborted || epochAtStart !== dataEpochRef.current) return;
@@ -780,6 +792,17 @@ export default function App() {
       }
     }
   }, [applyMarketSnapshot]);
+
+  // A cold isolated boot has no snapshot. Restore the normal initial load on explicit exit.
+  const wasIsolated = useRef(isDiagnosticMode);
+  useEffect(() => {
+    const justExited = wasIsolated.current && !isDiagnosticMode;
+    wasIsolated.current = isDiagnosticMode;
+    if (justExited && authGateStatus === 'authorized' && !providerStatus &&
+        dataSource !== 'CSV_UPLOADED' && !isUpstoxAuthExpired && !snapshotInFlightRef.current) {
+      void loadProtectedMarketData();
+    }
+  }, [isDiagnosticMode, authGateStatus, providerStatus, dataSource, isUpstoxAuthExpired, loadProtectedMarketData]);
 
   // Verify signed-in Google user against backend /api/market/auth/verify
   const runServerAuthorization = useCallback(async (user: AppUser) => {
