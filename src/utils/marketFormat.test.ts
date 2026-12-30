@@ -327,3 +327,17 @@ test('Phase 10.1: detectLiquidityLevels skips PDH/PDL labels when includePrevBar
   assert.equal(intraLevels.some(l => l.levelType === 'PREV_DAY_HIGH' || l.levelType === 'PREV_DAY_LOW'), false);
   assert.ok(intraLevels.some(l => l.levelType === 'SWING_HIGH' || l.levelType === 'SWING_LOW'));
 });
+
+test('Session dates use the quote clock across the IST midnight boundary', () => {
+  const original = Date.now;
+  let now = Date.parse('2026-12-29T23:59:59+05:30');
+  try {
+    Date.now = () => now;
+    assert.equal(getMarketSessionInfo().istDateISO, '2026-12-29');
+    now += 1000;
+    assert.equal(getMarketSessionInfo().istDateISO, '2026-12-30');
+    assert.equal(getMarketSessionInfo(now - 1000).istDateISO, '2026-12-29');
+  } finally {
+    Date.now = original;
+  }
+});

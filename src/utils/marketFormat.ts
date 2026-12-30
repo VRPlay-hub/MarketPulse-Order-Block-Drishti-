@@ -169,7 +169,7 @@ export interface MarketSessionOptions {
  * Supports official Upstox holiday calendars when provided.
  */
 export function getMarketSessionInfo(
-  nowInput: Date | number = new Date(),
+  nowInput: Date | number = Date.now(),
   options: MarketSessionOptions = {}
 ): MarketSessionInfo {
   const date = nowInput instanceof Date ? nowInput : new Date(nowInput);
