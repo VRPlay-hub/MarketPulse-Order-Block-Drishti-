@@ -116,8 +116,10 @@ async function main() {
         await button('Exit Diagnostic Mode').waitFor();
         await page.clock.fastForward(31000);
         assert.deepEqual(requests, [], 'Detected background requests after isolated reload');
+        assert.equal(await page.getByText('Not tested',{exact:true}).count(),3);
         await daily.click();
         await page.getByText('Simulated cooldown',{exact:true}).waitFor();
+        assert.equal(await page.getByText('Not tested',{exact:true}).count(),2);
         await page.getByText('327s',{exact:true}).waitFor();
         await page.clock.fastForward(31000);
         assert.deepEqual(requests.filter(url=>!['/api/market/status','/api/market/upstox/status'].includes(url)),

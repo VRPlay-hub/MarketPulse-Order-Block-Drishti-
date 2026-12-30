@@ -253,8 +253,7 @@ export function SettingsDataSources({
         setDeadlines(prev => ({ ...prev, [group]: Math.max(prev[group], until) }));
       }
       setIsolatedResults(prev => ({ ...prev, [target]: result }));
-      // Refresh local-only status snapshot so separated health cards reflect the latest probe outcome
-      await loadStatus();
+      // Keep the per-probe result authoritative even when local status comes from another Worker.
     } catch (err) {
       setIsolatedError(err instanceof Error ? err.message : 'Isolated diagnostic request failed.');
     } finally {
@@ -416,7 +415,27 @@ export function SettingsDataSources({
         </div>
 
         {/* Separated Health Breakdown (never conflates quote health with candle or analytics availability) */}
-        {(!isDiagnosticMode || providerStatus) && (() => {
+        {isDiagnosticMode && (
+          <div className="grid gap-2 sm:grid-cols-3">
+            {([
+              ['reliance_quote', 'Quote'],
+              ['reliance_daily', 'Daily candles'],
+              ['reliance_intraday_15m', '15-minute candles']
+            ] as const).map(([key, label]) => {
+              const last = isolatedResults[key];
+              return (
+                <div key={key} className="rounded border border-slate-800 bg-slate-950 p-3 text-xs">
+                  <div className="text-slate-400">{label} · Last test</div>
+                  <div className="mt-1 font-mono font-semibold">
+                    {isolatedRunningTarget === key ? 'Checking…' : last?.status ?? 'Not tested'}
+                  </div>
+                  {last && <div className="mt-1 text-slate-400">{last.checkedAtIST}</div>}
+                </div>
+              );
+            })}
+          </div>
+        )}
+        {!isDiagnosticMode && (() => {
           const badgeClass = (value: string | undefined) => {
             switch (value) {
               case 'AUTHENTICATED':
@@ -563,7 +582,7 @@ export function SettingsDataSources({
           );
         })()}
 
-        {diagnosticsLog && (
+        {!isDiagnosticMode && diagnosticsLog && (
           <div className={`p-2.5 rounded bg-slate-950/80 border font-mono text-[11px] ${
             diagnosticsReport?.overallStatus === 'FAILED'
               ? 'border-rose-700/70 text-rose-300'
@@ -575,7 +594,7 @@ export function SettingsDataSources({
           </div>
         )}
 
-        {diagnosticsReport && diagnosticsReport.checks.length > 0 && (
+        {!isDiagnosticMode && diagnosticsReport && diagnosticsReport.checks.length > 0 && (
           <div className="rounded bg-slate-950 border border-slate-800 divide-y divide-slate-800/80 text-[11px] font-mono">
             {diagnosticsReport.checks.map(check => {
               const badgeStyle =
@@ -776,9 +795,10 @@ export function SettingsDataSources({
               <button
                 type="button"
                 onClick={loadStatus}
+                title="Check cooldowns known to this Worker without running any broker tests"
                 className="px-2.5 py-1 rounded text-[11px] font-mono text-slate-300 bg-slate-950 hover:bg-slate-900 border border-slate-700 cursor-pointer"
               >
-                Refresh Local Status
+                Check Local Cooldowns
               </button>
             </div>
 
