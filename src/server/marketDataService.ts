@@ -378,6 +378,10 @@ function sanitizeUpstreamRequestId(headers: Headers): string | null {
 
 function allowlistErrorReason(rawText: string, responseFormat: ResponseBodyFormat): string | null {
   if (responseFormat === 'EMPTY') return 'Empty response body';
+  // Match only an explicit plain-text error marker. Never return the response body.
+  if (responseFormat === 'TEXT' && /^\s*error\s+code\s*:\s*1015\s*$/i.test(rawText)) {
+    return 'Edge rate limit (1015)';
+  }
   if (responseFormat === 'HTML') {
     for (const rule of SAFE_ERROR_REASON_ALLOWLIST) {
       if (rule.test.test(rawText)) return `${rule.reason} (HTML)`;
@@ -438,6 +442,13 @@ function classifyRateLimitCause(params: {
 
   const serverLower = (params.serverHeader || '').toLowerCase();
   const reasonLower = (params.errorReason || '').toLowerCase();
+  if (reasonLower === 'edge rate limit (1015)' && serverLower === 'cloudflare') {
+    return {
+      cause: 'SUSPECTED_GATEWAY_THROTTLING',
+      confidence: 'MEDIUM',
+      reason: 'Cloudflare returned error code 1015. The rule and its scope are unknown.'
+    };
+  }
   const hasGatewayServer =
     serverLower.includes('akamai') ||
     serverLower.includes('cloudfront') ||

@@ -129,6 +129,17 @@ async function main() {
         assert(!report.includes('Simulated cooldown') && !report.includes('local-test'));
         await daily.scrollIntoViewIfNeeded();
         await shot('simulated-429');
+        const intraday = button('Test RELIANCE Intraday 15M Candle');
+        const quote = button('Test RELIANCE Quote');
+        assert(await daily.isDisabled() && await intraday.isDisabled());
+        assert(await quote.isEnabled());
+        await page.reload();
+        await daily.waitFor();
+        assert(await daily.isDisabled() && await intraday.isDisabled(), 'Cooldown lost on reload');
+        assert(await quote.isEnabled());
+        await page.clock.fastForward(300000);
+        assert(await daily.isEnabled() && await intraday.isEnabled());
+        assert.equal(requests.filter(url=>url.includes('diagnostics/isolated')).length,1);
         await button('Exit Diagnostic Mode').click();
         await button('Enable Diagnostic Mode').waitFor();
         assert(await full.isEnabled());
@@ -142,6 +153,9 @@ async function main() {
         await page.clock.fastForward(61000);
         assert.deepEqual(requests, ['/api/market/auth/verify','/api/market/auth/verify'],
           'Isolated app boot or reload attempted an extra request');
+        assert.equal(await page.getByText('Disconnected',{exact:true}).count(),0);
+        assert.equal(await page.getByText('DEMO DATA — NOT LIVE MARKET DATA',{exact:true}).count(),0);
+        assert.equal(await button('Connect & Verify').count(),0);
         await shot('isolated-boot');
         assert.deepEqual(errors, []);
         console.log(label + ' passed login, isolation, reload and simulated HTTP 429');
