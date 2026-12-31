@@ -218,13 +218,11 @@ test('runAdvancedBacktest applies documented conservative assumption on intrabar
     collisionResolution: 'CONSERVATIVE_STOP_FIRST'
   });
 
-  if (res.trades.length > 0) {
-    const collisionTrade = res.trades.find(t => t.collisionOccurred);
-    if (collisionTrade) {
-      assert.equal(collisionTrade.reason, 'STOP_HIT');
-      assert.equal(collisionTrade.isWin, false);
-    }
-  }
+  const collisionTrade = res.trades.find(t => t.collisionOccurred);
+  assert.ok(collisionTrade, 'The fixture must exercise a collision');
+  assert.equal(collisionTrade.entryPrice, 101);
+  assert.equal(collisionTrade.reason, 'STOP_HIT');
+  assert.equal(collisionTrade.isWin, false);
 });
 
 test('runAdvancedBacktest prevents look-ahead bias and overlapping trades', () => {
@@ -333,4 +331,103 @@ test('generateTradesCsv, generateEquityCurveCsv, and generateStrategySummaryCsv 
   assert.ok(summaryCsv.includes('Starting Capital'));
   assert.ok(summaryCsv.includes('Final Portfolio Equity'));
   assert.ok(summaryCsv.includes('HISTORICAL SIMULATION — NOT PREDICTIVE OF FUTURE REALIZED PERFORMANCE'));
+});
+
+const candle = (open:number, high:number, low:number, close:number) => ({open,high,low,close});
+const base = {symbol:'EXAMPLE',initialCapital:1000, riskPerTradePercent:1, fixedQuantity:1,
+  positionSizingMode:'FIXED_QUANTITY', strategyDirection:'LONG_ONLY', stopLossBufferPercent:0,
+  targetMultiplier:2,brokeragePerTrade:0,slippagePercent:0,maxHoldingBars:2} satisfies BacktestParams;
+
+const setup = [
+  ...Array.from({length:9},()=>candle(99,101,98,100)),
+  candle(100,101,98,99),candle(99,111,98,110)
+];
+const touch = candle(110,111,100,102);
+const smallGain = candle(102,103,100,102);
+
+function simulate(rows:typeof setup, options:Partial<BacktestParams> = {}, short=false) {
+  const candles = [...setup,...rows].map((b,i)=>{
+    const timestamp = new Date(Date.UTC(2026,2,1+i)).toISOString().slice(0,10);
+    const prices = short ? {open:200-b.open,high:200-b.low,low:200-b.high,close:200-b.close} : b;
+    return {...prices,timestamp,timeUnix:Date.parse(timestamp)/1000,volume:1000};
+  });
+  return runAdvancedBacktest(candles,{...base,...options,strategyDirection:short?'SHORT_ONLY':'LONG_ONLY'});
+}
+
+test('long and short touch fills ignore a favourable extreme that may precede entry',()=>{
+  for (const short of [false,true]) {
+    const result=simulate([touch,smallGain],{},short);
+    assert.equal(result.trades.length,1);
+    const [t]=result.trades;
+    assert.equal(t.entryPrice,short?99:101);
+    assert.equal(t.exitPrice,short?98:102);
+    assert.equal(t.reason,'MAX_HOLDING_REACHED');
+    assert.equal(t.holdingBars,2);
+    assert.equal(t.netProfit,1);
+    assert.equal(generateTradesCsv([t],base.symbol).split('\r\n')[1].split(',')[13],'0.00');
+    assert.equal(t.riskRewardAchieved,0.33);
+  }
+});
+
+test('opening inside the zone gives price improvement, opening beyond skips the setup',()=>{
+  for (const short of [false,true]) {
+    const [t]=simulate([candle(100,102,99,101),smallGain],{},short).trades;
+    assert.equal(t.entryPrice,100);
+    assert.equal(simulate([candle(96,103,94,102),smallGain],{},short).trades.length,0);
+  }
+});
+
+test('a stop on the entry bar counts and later gaps fill at the opening price',()=>{
+  for (const short of [false,true]) {
+    const [immediate]=simulate([candle(105,106,95,104),smallGain],{},short).trades;
+    assert.equal(immediate.reason,'STOP_HIT');
+    assert.equal(immediate.exitDate,immediate.entryDate);
+    assert.equal(immediate.holdingBars,1);
+    assert.equal(immediate.riskRewardAchieved,-1);
+    const [gap]=simulate([touch,candle(95,112,92,110)],{},short).trades;
+    assert.equal(gap.exitPrice,short?105:95);
+    assert.equal(gap.riskRewardAchieved,-2);
+    assert.equal(gap.collisionOccurred,false);
+  }
+});
+
+test('open proximity and conservative collision rules differ only after a known entry',()=>{
+  const collision=candle(106,108,96,102);
+  for (const short of [false,true]) {
+    assert.equal(simulate([touch,collision],{},short).trades[0].reason,'STOP_HIT');
+    const opts = {collisionResolution:'OPEN_PROXIMITY'} as const;
+    assert.equal(simulate([touch,collision],opts,short).trades[0].reason,'TARGET_HIT');
+    assert.equal(simulate([collision,smallGain],opts,short).trades[0].reason,'STOP_HIT');
+  }
+});
+
+test('fees, signed net R and outcomes agree across trade, summary and exports',()=>{
+  for (const fee of [1,2]) {
+    const {trades,summary}=simulate([touch,smallGain],{brokeragePerTrade:fee});
+    const [t]=trades;
+    assert.equal(t.grossProfit,1);
+    assert.equal(t.isWin,false);
+    assert.equal(t.netProfit,1-fee);
+    assert.equal(summary.breakevenTrades,fee===1?1:0);
+    assert.equal(summary.losingTrades,fee===2?1:0);
+    assert.equal(summary.averageRiskReward,fee===1?0:-0.33);
+    assert.equal(summary.equityCurve.at(-1)?.equity,1001-fee);
+    const csv=generateTradesCsv(trades,base.symbol);
+    assert.ok(csv.includes(fee===1?',0.00,MAX_HOLDING_REACHED,BREAKEVEN,':',-0.33,MAX_HOLDING_REACHED,LOSS,'));
+    assert.ok(generateStrategySummaryCsv(summary,{...base,brokeragePerTrade:fee}).includes('Average Net R Multiple,'+summary.averageRiskReward+','));
+  }
+});
+
+test('maximum drawdown uses the peak at the loss even after later recovery',()=>{
+  const {summary,trades}=simulate([touch,candle(97,97,94,95),...setup,touch,candle(102,108,101,107)],{initialCapital:110});
+  assert.deepEqual(trades.map(t=>t.netProfit),[-4,6]);
+  assert.equal(summary.maxDrawdownPercent,3.64);
+  assert.equal(summary.maxDrawdownPercent,Math.max(...summary.equityCurve.map(p=>p.drawdown??0)));
+});
+
+test('time exits apply adverse slippage on both legs',()=>{
+  const [t]=simulate([touch,smallGain],{slippagePercent:0.1}).trades;
+  assert.equal(t.entryPrice,101.1);
+  assert.equal(t.exitPrice,101.9);
+  assert.equal(t.netProfit,0.8);
 });
