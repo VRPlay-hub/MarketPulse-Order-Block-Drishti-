@@ -205,7 +205,9 @@ async function main() {
         await page.goto(origin+'/fixture?chart');
         const waitChart = async tf => page.waitForFunction(tf=>{
           const x=window.fixtureChart;
-          if (!x || x.candleSeries.data().length !== 80) return false;
+          // A cached daily fallback may paint first. Wait for the broker fixture's
+          // distinct final close before checking indicators and viewport.
+          if (!x || x.candleSeries.data().length !== 80 || x.candleSeries.data()[79].close !== 179) return false;
           return typeof x.candleSeries.data()[79].time === (tf==='1D'?'string':'number');
         },tf);
         const measure = () => page.evaluate(()=>{
