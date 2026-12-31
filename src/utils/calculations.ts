@@ -60,7 +60,7 @@ export function calculateStrictRelativeVolume(
 
 export interface OrderBlockDetectionOptions {
   lookback?: number;
-  displacementMultiplier?: number; // threshold compared to average candle range
+  displacementMultiplier?: number; // threshold compared to average absolute candle body size
   requireBreakOfStructure?: boolean;
   zoneType?: 'BODY_ONLY' | 'FULL_CANDLE' | 'FULL_RANGE';
   symbol?: string;
@@ -87,7 +87,7 @@ export function detectOrderBlocks(
     timeframe = '1D'
   } = options;
 
-  // Compute average true range / candle body size for baseline displacement
+  // Compute average absolute candle body size for baseline displacement
   const bodySizes = candles.map(c => Math.abs(c.close - c.open));
   const avgBody = bodySizes.reduce((acc, v) => acc + v, 0) / (bodySizes.length || 1);
 
@@ -189,7 +189,7 @@ export function detectOrderBlocks(
             volumeSpikeRatio: volSpike,
             ruleVersion: 'v2.0-fvg-structure',
             confirmationStatus: isProvisional ? 'PROVISIONAL_INTRABAR' : 'CONFIRMED',
-            explanation: `Bearish candle preceding ${displacementRatio.toFixed(1)}x ATR upward displacement with ${brokeStructure ? (isProvisional ? 'provisional ' : 'confirmed ') + structureType : 'momentum expansion'}${fvg ? ' & Fair Value Gap (Rs.' + fvg.size + ')' : ''}${isProvisional ? ' (developing candle — awaiting bar close).' : '.'}`
+            explanation: `Bearish candle preceding ${displacementRatio.toFixed(1)}× average body upward displacement with ${brokeStructure ? (isProvisional ? 'provisional ' : 'confirmed ') + structureType : 'momentum expansion'}${fvg ? ' & Fair Value Gap (Rs.' + fvg.size + ')' : ''}${isProvisional ? ' (developing candle — awaiting bar close).' : '.'}`
           });
         }
       }
@@ -281,7 +281,7 @@ export function detectOrderBlocks(
             volumeSpikeRatio: volSpike,
             ruleVersion: 'v2.0-fvg-structure',
             confirmationStatus: isProvisional ? 'PROVISIONAL_INTRABAR' : 'CONFIRMED',
-            explanation: `Bullish candle preceding ${downDisplacementRatio.toFixed(1)}x ATR downward displacement with ${brokeStructure ? (isProvisional ? 'provisional ' : 'confirmed ') + structureType : 'momentum drop'}${fvg ? ' & Fair Value Gap (Rs.' + fvg.size + ')' : ''}${isProvisional ? ' (developing candle — awaiting bar close).' : '.'}`
+            explanation: `Bullish candle preceding ${downDisplacementRatio.toFixed(1)}× average body downward displacement with ${brokeStructure ? (isProvisional ? 'provisional ' : 'confirmed ') + structureType : 'momentum drop'}${fvg ? ' & Fair Value Gap (Rs.' + fvg.size + ')' : ''}${isProvisional ? ' (developing candle — awaiting bar close).' : '.'}`
           });
         }
       }

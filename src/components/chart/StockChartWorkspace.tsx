@@ -48,6 +48,7 @@ import {
 } from '../../utils/marketFormat.js';
 import {
   deriveDevelopingDailyCandleFromIntraday,
+  awaitingIntradaySlot,
   computeBackoffDelayMs,
   computeCandleUpdatePlan,
   formatCooldownDuration,
@@ -1073,6 +1074,9 @@ export function StockChartWorkspace({
     currentStock.feedStatus === 'STALE' ||
     authExpiredActive
   );
+  const awaitingSlot = !isStale && isUpstoxMode && isMarketOpen && latestCandle && candleMeta
+    ? awaitingIntradaySlot(timeframe, latestCandle.timeUnix, candleMeta.serverFetchedAtMs, candleMeta.marketSessionState)
+    : null;
   const refreshLabel =
     refreshIntervalSec > 0
       ? `Prices ${refreshIntervalSec}s • Candles ${effectiveCandleRefreshSec}s`
@@ -1356,14 +1360,15 @@ export function StockChartWorkspace({
             </span>
 
             <span className={`px-1.5 py-0.5 rounded text-[10px] font-mono border shrink-0 ${
-              isDevelopingLast
+              awaitingSlot || isDevelopingLast
                 ? 'bg-amber-500/15 text-amber-300 border-amber-500/40'
                 : 'bg-slate-900/70 text-slate-300 border-slate-700'
             }`}>
-              {isStale ? 'LAST KNOWN BAR' : isDevelopingLast ? 'DEVELOPING BAR' : 'CONFIRMED CLOSE'}
+              {isStale ? 'LAST KNOWN BAR' : awaitingSlot ? `AWAITING ${awaitingSlot} IST BAR` : isDevelopingLast ? 'DEVELOPING BAR' : 'CONFIRMED CLOSE'}
             </span>
 
             <span className="text-slate-300">
+              {awaitingSlot && <span className="text-amber-300">The last bar may still change. </span>}
               {chartSeries.candles.length} {timeframe} bars
               {latestCandle?.timestamp ? ` • Broker bar: ${latestCandle.timestamp}${isIntraday ? ' IST' : ''}` : ''}
               {lastChartRefreshIST ? ` • Checked: ${lastChartRefreshIST}` : ''}
@@ -1435,6 +1440,10 @@ export function StockChartWorkspace({
             <span className="text-[11px] font-mono text-slate-400">{zoneBasis === 'FULL_RANGE' ? 'Full Wick' : 'Body Only'}</span>
           </div>
 
+          <p className="text-xs text-slate-400">
+            Chart displacement requires at least 1.4× the average candle body in this window.
+            The daily scanner uses 1.6×.
+          </p>
           {activeOBs.length === 0 ? (
             <div className="text-xs text-slate-500 py-4 font-sans">
               No qualifying {timeframe} order blocks currently identified within this lookback window.

@@ -1133,3 +1133,20 @@ export function saveIsolatedDiagnosticMode(
     // Ignore storage quota/privacy restrictions
   }
 }
+
+/** Expected regular-session slot at the last successful check, independent of quote ticks.
+ * A missing slot says nothing about whether trades occurred. Never invent a bar. */
+export function awaitingIntradaySlot(
+  timeframe: TimeFrame, latestUnix: number, checkedMs: number, session: string
+): string | null {
+  if (normalizeSessionLifecycleState(session) !== 'MARKET_OPEN' ||
+      !['15M', '1H', '4H'].includes(timeframe) ||
+      !Number.isFinite(latestUnix) || latestUnix <= 0 || !Number.isFinite(checkedMs)) return null;
+  const { istDateISO, minuteOfDayIST } = getISTClockParts(checkedMs);
+  const start = 9 * 60 + 15;
+  if (minuteOfDayIST < start || minuteOfDayIST >= 15 * 60 + 30) return null;
+  const step = getCandleIntervalSeconds(timeframe) / 60;
+  const slot = start + Math.floor((minuteOfDayIST - start) / step) * step;
+  const label = [Math.floor(slot / 60), slot % 60].map(n => String(n).padStart(2, '0')).join(':');
+  return latestUnix * 1000 < Date.parse(istDateISO + 'T' + label + ':00+05:30') ? label : null;
+}
