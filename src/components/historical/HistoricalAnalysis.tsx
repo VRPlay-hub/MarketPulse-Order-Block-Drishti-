@@ -46,7 +46,7 @@ export function HistoricalAnalysis({ stocks, onSelectStock }: HistoricalAnalysis
   const [maxHoldingBars, setMaxHoldingBars] = useState<number>(10);
   const [collisionResolution, setCollisionResolution] = useState<CollisionResolution>('CONSERVATIVE_STOP_FIRST');
   const [showAdvancedParams, setShowAdvancedParams] = useState<boolean>(false);
-  const [tradeFilter, setTradeFilter] = useState<'ALL' | 'LONG' | 'SHORT' | 'WINS' | 'LOSSES'>('ALL');
+  const [tradeFilter, setTradeFilter] = useState<'ALL' | 'LONG' | 'SHORT' | 'WINS' | 'LOSSES' | 'BREAKEVEN'>('ALL');
   const [exportNotice, setExportNotice] = useState<string | null>(null);
 
   const currentStock = useMemo(() => {
@@ -101,8 +101,9 @@ export function HistoricalAnalysis({ stocks, onSelectStock }: HistoricalAnalysis
   const displayedTrades = useMemo(() => {
     if (tradeFilter === 'LONG') return trades.filter(t => t.direction === 'LONG');
     if (tradeFilter === 'SHORT') return trades.filter(t => t.direction === 'SHORT');
-    if (tradeFilter === 'WINS') return trades.filter(t => t.isWin);
-    if (tradeFilter === 'LOSSES') return trades.filter(t => !t.isWin);
+    if (tradeFilter === 'WINS') return trades.filter(t => t.netProfit > 0);
+    if (tradeFilter === 'BREAKEVEN') return trades.filter(t => t.netProfit === 0);
+    if (tradeFilter === 'LOSSES') return trades.filter(t => t.netProfit < 0);
     return trades;
   }, [trades, tradeFilter]);
 
@@ -149,7 +150,7 @@ export function HistoricalAnalysis({ stocks, onSelectStock }: HistoricalAnalysis
             Historical Analysis &amp; Rule-Based Backtesting
           </h1>
           <p className="text-xs text-slate-400 mt-0.5">
-            Bi-directional walk-forward simulation with realistic order fill assumptions, friction modeling & RFC 4180 reporting
+            Long and short simulations using OHLC bars, estimated costs and CSV reports
           </p>
         </div>
 
@@ -252,7 +253,13 @@ export function HistoricalAnalysis({ stocks, onSelectStock }: HistoricalAnalysis
       <div className="bg-amber-950/30 border border-amber-900/50 rounded p-3 text-xs text-amber-200/90 flex items-start gap-2.5">
         <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
         <div>
-          <strong className="text-amber-300">Methodological Note:</strong> Backtest engine simulates order block mitigations sequentially bar-by-bar with strictly no future data leakage. Intrabar collision assumption: if a bar reaches both Stop-Loss and Target, conservative execution assumes the stop loss triggered first.
+          <strong className="text-amber-300">Simulation assumptions</strong>
+          <p>Entries use the zone edge or a better open inside the zone. A gap beyond the zone skips entry.
+            Holding time includes the entry bar. After an intrabar entry, stops count immediately and a target requires a close at or beyond it.</p>
+          <p>Later gaps through stops use the open. Target fills are capped at the target.
+            When both levels are reached after an opening fill or on a later bar, {collisionResolution === 'OPEN_PROXIMITY'
+              ? 'the nearer level to the open wins, with ties going to the stop.'
+              : 'the stop takes priority.'} Slippage applies on entry and exit. Outcomes include fees.</p>
         </div>
       </div>
 
@@ -503,7 +510,7 @@ export function HistoricalAnalysis({ stocks, onSelectStock }: HistoricalAnalysis
           <span className="text-[10px] text-slate-400 uppercase block">Trades Executed</span>
           <div className="text-xl font-bold text-white mt-1 tabular-nums">{simulationResult.totalTrades}</div>
           <div className="text-[10px] text-slate-500">
-            {simulationResult.winningTrades}W / {simulationResult.losingTrades}L
+            {simulationResult.winningTrades}W / {simulationResult.losingTrades}L / {simulationResult.breakevenTrades} flat
           </div>
         </div>
 
@@ -523,8 +530,8 @@ export function HistoricalAnalysis({ stocks, onSelectStock }: HistoricalAnalysis
 
         <div className="bg-slate-900/60 border border-slate-800 rounded p-3 font-mono">
           <span className="text-[10px] text-slate-400 uppercase block">Profit Factor</span>
-          <div className="text-xl font-bold text-white mt-1 tabular-nums">{simulationResult.profitFactor}</div>
-          <div className="text-[10px] text-slate-500">Gross Win/Loss ratio</div>
+          <div className="text-xl font-bold text-white mt-1 tabular-nums">{simulationResult.losingTrades ? simulationResult.profitFactor : 'N/A'}</div>
+          <div className="text-[10px] text-slate-500">Net gains / net losses</div>
         </div>
 
         <div className="bg-slate-900/60 border border-slate-800 rounded p-3 font-mono">
@@ -542,9 +549,9 @@ export function HistoricalAnalysis({ stocks, onSelectStock }: HistoricalAnalysis
         </div>
 
         <div className="bg-slate-900/60 border border-slate-800 rounded p-3 font-mono">
-          <span className="text-[10px] text-slate-400 uppercase block">Avg R:R Achieved</span>
-          <div className="text-xl font-bold text-white mt-1 tabular-nums">{simulationResult.averageRiskReward || 1.0}x</div>
-          <div className="text-[10px] text-slate-500">Realized R multiple</div>
+          <span className="text-[10px] text-slate-400 uppercase block">Average net R</span>
+          <div className="text-xl font-bold text-white mt-1 tabular-nums">{simulationResult.averageRiskReward ?? 0}x</div>
+          <div className="text-[10px] text-slate-500">Net P&amp;L / initial risk</div>
         </div>
       </div>
 
@@ -653,7 +660,7 @@ export function HistoricalAnalysis({ stocks, onSelectStock }: HistoricalAnalysis
             {/* Filter Pills */}
             <div className="flex items-center gap-1 bg-slate-950 p-1 border border-slate-800 rounded text-[11px] font-mono">
               <Filter className="w-3 h-3 text-slate-500 ml-1" />
-              {(['ALL', 'LONG', 'SHORT', 'WINS', 'LOSSES'] as const).map(f => (
+              {(['ALL', 'LONG', 'SHORT', 'WINS', 'LOSSES', 'BREAKEVEN'] as const).map(f => (
                 <button
                   key={f}
                   onClick={() => setTradeFilter(f)}

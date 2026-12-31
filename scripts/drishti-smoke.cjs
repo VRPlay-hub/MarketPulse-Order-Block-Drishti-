@@ -26,7 +26,20 @@ const fixture = `
       marketSessionState="MARKET_OPEN" refreshIntervalSec={location.search === '?chart-auto' ? 5 : 0} preferences={{timeframe:'15M'}}
       onChartRateLimit={until=>window.testDeadline=until} />;
   }
+  import { HistoricalAnalysis } from './src/components/historical/HistoricalAnalysis.tsx';
+  function BacktestFixture() {
+    const rows = [...Array.from({length:9},()=>[99,101,98,100]),
+      [100,101,98,99],[99,111,98,110],[110,111,100,102],[102,103,100,101.12]];
+    const candles1D = rows.map(([open,high,low,close],i)=>({
+      ...dailyBars[i],open,high,low,close
+    }));
+    const stock = {symbol:'FIXTURE',companyName:'Offline example',isDemoData:true,candles1D};
+    return <div className="bg-slate-950 text-white p-4">
+      <HistoricalAnalysis stocks={[stock]} onSelectStock={()=>{}}/>
+    </div>;
+  }
   function Panel() {
+    if (location.hash === '#simulation') return <BacktestFixture/>;
     const [active, setActive] = useState(() => loadIsolatedDiagnosticMode());
     return <SettingsDataSources dataSource="LIVE_UPSTOX"
       isDiagnosticMode={active} onToggleDiagnosticMode={next => {
@@ -204,6 +217,22 @@ async function main() {
         assert.equal(await page.getByText('DEMO DATA — NOT LIVE MARKET DATA',{exact:true}).count(),0);
         assert.equal(await button('Connect & Verify').count(),0);
         await shot('isolated-boot');
+
+        const beforeSimulation = requests.length;
+        await page.goto(origin+'/fixture#simulation');
+        await button('LOSSES').click();
+        const trade = page.getByRole('row').filter({hasText:'BT-FIXTURE-1'});
+        await trade.waitFor();
+        const cells = trade.getByRole('cell');
+        assert.equal(await cells.nth(9).innerText(),'+Rs. 18.46');
+        assert.equal(await cells.nth(10).innerText(),'Rs. -21.54');
+        await shot('backtest');
+        for (const filter of ['WINS','BREAKEVEN']) {
+          await button(filter).click();
+          await page.getByText('No trades match the active filter ('+filter+').').waitFor();
+        }
+        assert.equal(requests.length,beforeSimulation);
+        console.log(label+' classified positive gross P&L with negative net P&L as a loss');
 
         await page.clock.setSystemTime(new Date('2026-03-10T09:29:55+05:30'));
         await page.goto(origin+'/fixture?chart');
