@@ -13,6 +13,19 @@ const fixture = `
   import { useState } from 'react';
   import { SettingsDataSources } from './src/components/settings/SettingsDataSources.tsx';
   import { loadIsolatedDiagnosticMode, saveIsolatedDiagnosticMode } from './src/utils/marketSync.ts';
+  import { StockChartWorkspace } from './src/components/chart/StockChartWorkspace.tsx';
+  const dailyBars = Array.from({length:80}, (_,i) => {
+    const timeUnix = Date.parse('2026-03-09T00:00:00+05:30')/1000 - (79-i)*86400;
+    return {timeUnix, timestamp:new Date((timeUnix+19800)*1000).toISOString().slice(0,10),
+      open:165, close:166, high:180, low:150, volume:900};
+  });
+  function ChartFixture() {
+    const stock = {symbol:'RELIANCE',companyName:'Fixture',isDemoData:false,lastPrice:179,
+      change:1,changePercent:1,relativeVolume:1,candles1D:dailyBars,liquidityLevels:[]};
+    return <StockChartWorkspace stocks={[stock]} selectedSymbol="RELIANCE" onSelectSymbol={()=>{}}
+      marketSessionState="MARKET_OPEN" refreshIntervalSec={0} preferences={{timeframe:'15M'}}
+      onChartRateLimit={until=>window.testDeadline=until} />;
+  }
   function Panel() {
     const [active, setActive] = useState(() => loadIsolatedDiagnosticMode());
     return <SettingsDataSources dataSource="LIVE_UPSTOX"
@@ -20,7 +33,7 @@ const fixture = `
         saveIsolatedDiagnosticMode(next); setActive(next);
       }} onOpenImporter={()=>{}} onResetData={()=>{}} />;
   }
-  createRoot(document.getElementById('root')).render(location.search ? <App/> : <Panel/>);
+  createRoot(document.getElementById('root')).render(location.search === '?chart' ? <ChartFixture/> : location.search ? <App/> : <Panel/>);
 `;
 
 async function main() {
@@ -31,6 +44,12 @@ async function main() {
     plugins: [{
       name: 'fixture-only-auth',
       setup(builder) {
+        // Expose chart handles only in this ephemeral, offline esbuild fixture.
+        builder.onLoad({filter:/StockChartWorkspace[.]tsx$/}, ({path}) => ({
+          loader:'tsx', contents:fs.readFileSync(path,'utf8').replace(
+            'chartInstanceRef.current = chart;',
+            'window.fixtureChart = {chart,candleSeries,volumeSeries,sma20Series,sma50Series}; chartInstanceRef.current = chart;')
+        }));
         const mocks = {
           authService: `
             const user = { uid:'test-id', email:'fixture@example.com', displayName:'Test Owner', provider:'firebase-google', emailVerified:true };
@@ -62,6 +81,11 @@ async function main() {
     for (const [label, width, height] of [['desktop',1440,900],['mobile',390,844]]) {
       const page = await browser.newPage({ viewport:{width,height}, serviceWorkers:'block' });
       const errors = [], requests = [];
+      let chartStep = 'opening';
+      const opening = Date.parse('2026-03-10T09:15:00+05:30')/1000;
+      const fixtureBar = (timeUnix,close) => ({
+        timeUnix,timestamp:new Date(timeUnix*1000).toISOString(),open:close-1,high:close+2,low:close-2,close,volume:close*10
+      });
       await page.context().grantPermissions(['clipboard-read','clipboard-write'], {origin});
       page.on('pageerror', err => errors.push(err.message));
       page.setDefaultTimeout(10000);
@@ -70,6 +94,23 @@ async function main() {
         if (u.pathname.startsWith('/api/market/') || u.hostname === 'api.upstox.com')
           requests.push(u.pathname + u.search);
         if (u.origin !== origin) return route.abort();
+        if (u.pathname === '/api/market/candles') {
+          if (chartStep === 'limited') return route.fulfill({json:{data:[],meta:{
+            errorCode:'HTTP_429',retryAfterSeconds:400,developingBarStatus:'UNAVAILABLE',
+            isDevelopingLastCandle:false,staleWarning:'Simulated candle cooldown'}}});
+          const dailyView = u.searchParams.get('timeframe') === '1D';
+          const data = Array.from({length:80},(_,i)=>{
+            const n = 79-i;
+            if (dailyView) {
+              const day = opening-33300-n*86400;
+              return {...fixtureBar(day,100+i),timestamp:new Date((day+19800)*1000).toISOString().slice(0,10)};
+            }
+            const t = n ? opening-Math.ceil(n/25)*86400+((25-n%25)%25)*900 : opening;
+            return fixtureBar(t,100+i);
+          });
+          if (!dailyView && chartStep === 'rollover') data.push(fixtureBar(opening+900,180));
+          return route.fulfill({json:{data,meta:{marketSessionState:'MARKET_OPEN',isDevelopingLastCandle:true}}});
+        }
         if (u.pathname === '/api/market/auth/verify')
           return route.fulfill({json:{data:{authorized:true}}});
         if (u.pathname === '/fixture') {
@@ -159,6 +200,62 @@ async function main() {
         assert.equal(await page.getByText('DEMO DATA — NOT LIVE MARKET DATA',{exact:true}).count(),0);
         assert.equal(await button('Connect & Verify').count(),0);
         await shot('isolated-boot');
+
+        await page.clock.setSystemTime(new Date('2026-03-10T09:29:55+05:30'));
+        await page.goto(origin+'/fixture?chart');
+        const waitChart = async tf => page.waitForFunction(tf=>{
+          const x=window.fixtureChart;
+          // A cached daily fallback may paint first. Wait for the broker fixture's
+          // distinct final close before checking indicators and viewport.
+          if (!x || x.candleSeries.data().length !== 80 || x.candleSeries.data()[79].close !== 179) return false;
+          return typeof x.candleSeries.data()[79].time === (tf==='1D'?'string':'number');
+        },tf);
+        const measure = () => page.evaluate(()=>{
+          const {chart,candleSeries,sma20Series,sma50Series,volumeSeries} = window.fixtureChart;
+          const bars=candleSeries.data();
+          return {range:chart.timeScale().getVisibleLogicalRange(),size:bars.length,
+            unique:new Set(bars.map(b=>b.time)).size, last:bars.at(-1).time,prev:bars.at(-2).time,
+            volume:volumeSeries.data().at(-1).value, fast:sma20Series.data().at(-1).value,
+            slow:sma50Series.data().at(-1).value};
+        });
+        await waitChart('15M');
+        await page.getByText(/PDH .*2026-03-09/).waitFor();
+        assert.equal(await page.getByText(/awaiting current session candle/).count(),0);
+        for (const tf of ['1D','15M']) {
+          await button(tf).click();
+          await waitChart(tf);
+          // Lightweight Charts applies fitContent on its next animation frame.
+          await page.waitForFunction(()=>{
+            const r=window.fixtureChart.chart.timeScale().getVisibleLogicalRange();
+            return r && r.from<2 && r.to>=78 && r.to<82;
+          });
+          const m=await measure();
+          assert(m.range.from < 2 && m.range.to >= 78 && m.range.to < 82, JSON.stringify(m));
+          assert.equal(m.fast,169.5);
+          assert.equal(m.slow,154.5);
+        }
+        await page.evaluate(()=>window.fixtureChart.chart.timeScale().setVisibleLogicalRange({from:35,to:71}));
+        await page.waitForFunction(()=>Math.abs(window.fixtureChart.chart.timeScale().getVisibleLogicalRange().from-35)<0.1);
+        chartStep='rollover';
+        await page.clock.setSystemTime(new Date('2026-03-10T09:30:05+05:30'));
+        await button('Refresh').click();
+        await page.waitForFunction(t=>window.fixtureChart.candleSeries.data().at(-1).time===t,opening+900);
+        // Index 71 becomes 70 after dropping the oldest bar. The timestamp
+        // on the right edge should not change while viewing earlier history.
+        await page.waitForFunction(()=>Math.abs(window.fixtureChart.chart.timeScale().getVisibleLogicalRange().to-70)<0.1);
+        const rolled=await measure();
+        assert.equal(rolled.size,80); assert.equal(rolled.unique,80);
+        assert.equal(rolled.prev,opening); assert.equal(rolled.volume,1800);
+        assert.equal(rolled.fast,170.5); assert.equal(rolled.slow,155.5);
+        assert(Math.abs(rolled.range.to-rolled.range.from-36)<0.1);
+        chartStep='limited';
+        await button('Refresh').click();
+        await page.getByText('LAST KNOWN BAR',{exact:true}).waitFor();
+        assert.equal(await page.getByText('CONFIRMED CLOSE',{exact:true}).count(),0);
+        assert(await page.evaluate(()=>window.testDeadline>Date.now()));
+        assert.equal((await measure()).last,opening+900);
+        await shot('preserved-chart');
+        console.log(label+' passed chart switches, SMA values, 09:30 rollover and retained bars under 429');
         assert.deepEqual(errors, []);
         console.log(label + ' passed login, isolation, reload and simulated HTTP 429');
       } catch (error) {

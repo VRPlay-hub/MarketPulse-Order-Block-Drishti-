@@ -570,7 +570,7 @@ export function getFeedStateDisplay(state: MarketFeedState): {
     case 'LIVE_QUOTES_CANDLES_RATE_LIMITED':
       return {
         badge: 'LIVE QUOTES — CANDLES RATE LIMITED',
-        description: 'Live NSE quotes and indices remain active, while Upstox historical candle requests are paused under an active rate-limit cooldown.',
+        description: 'Live NSE quotes and indices remain active, while some Upstox candle requests are paused during a rate-limit cooldown.',
         tone: 'amber'
       };
     case 'PARTIAL_DATA':
