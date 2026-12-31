@@ -37,6 +37,7 @@ import {
 } from '../../services/marketDataClient.ts';
 import {
   buildLightweightChartSeries,
+  formatISTDateISO,
   formatISTChartCrosshairTime,
   formatISTChartTickMark,
   formatISTTime,
@@ -46,6 +47,7 @@ import {
   isIntradayTimeframe
 } from '../../utils/marketFormat.js';
 import {
+  deriveDevelopingDailyCandleFromIntraday,
   computeBackoffDelayMs,
   computeCandleUpdatePlan,
   formatCooldownDuration,
@@ -86,6 +88,7 @@ interface StockChartWorkspaceProps {
   /** Scoped intraday candle API cooldown epoch ms (15M/1H/4H). */
   intradayRateLimitUntilMs?: number | null;
   onUpstoxAuthExpired?: (message: string) => void;
+  onChartRateLimit?: (untilMs: number) => void;
   onChartSyncMeta?: (meta: CandleResponseMeta) => void;
   onBroadcastCandleUpdate?: (update: SharedCandleUpdate) => void;
   subscribeCandleUpdates?: (cb: (update: SharedCandleUpdate) => void) => () => void;
@@ -111,10 +114,13 @@ export function StockChartWorkspace({
   candleRateLimitUntilMs = null,
   intradayRateLimitUntilMs = null,
   onUpstoxAuthExpired,
+  onChartRateLimit,
   onChartSyncMeta,
   onBroadcastCandleUpdate,
   subscribeCandleUpdates
 }: StockChartWorkspaceProps) {
+  const onChartRateLimitRef = useRef(onChartRateLimit);
+  onChartRateLimitRef.current = onChartRateLimit;
   const isDiagnosticModeRef = useRef<boolean>(isDiagnosticMode);
   isDiagnosticModeRef.current = isDiagnosticMode;
   const effectiveCandleRefreshSec =
@@ -129,6 +135,7 @@ export function StockChartWorkspace({
   const sma50SeriesRef = useRef<ISeriesApi<'Line'> | null>(null);
   const priceLinesRef = useRef<IPriceLine[]>([]);
   const prevSeriesCandlesRef = useRef<ChartCandlePoint[]>([]);
+
   const fittedChartKeyRef = useRef<string>('');
   const mountedChartKeyRef = useRef<string>('');
 
@@ -192,6 +199,7 @@ export function StockChartWorkspace({
   const isIntraday = isIntradayTimeframe(timeframe);
 
   // Live candle data + freshness telemetry (preserved across background refreshes!)
+  const [seriesKey, setSeriesKey] = useState('');
   const [liveCandles, setLiveCandles] = useState<OHLCVCandle[] | null>(null);
   const [candleMeta, setCandleMeta] = useState<CandleResponseMeta | null>(null);
   const [isLoadingCandles, setIsLoadingCandles] = useState(false);
@@ -364,6 +372,7 @@ export function StockChartWorkspace({
         retryAttemptRef.current = 0;
         backoffUntilMsRef.current = 0;
         setBackoffUntilMs(0);
+        setSeriesKey(targetKey);
         setLiveCandles(prev => {
           // On symbol/timeframe switch, replace cleanly; on incremental refresh, merge preserving completed history
           if (!prev || prev.length === 0 || loadedChartKeyRef.current !== targetKey) {
@@ -413,6 +422,9 @@ export function StockChartWorkspace({
           const until = Date.now() + delayMs;
           backoffUntilMsRef.current = Math.max(backoffUntilMsRef.current, until);
           setBackoffUntilMs(backoffUntilMsRef.current);
+          if (meta.errorCode === 'HTTP_429' || meta.errorCode === 'RATE_LIMITED_COOLDOWN') {
+            onChartRateLimitRef.current?.(backoffUntilMsRef.current);
+          }
         }
       }
     } catch (err) {
@@ -437,8 +449,9 @@ export function StockChartWorkspace({
           maxDelayMs: 300000
         });
         const until = Date.now() + delayMs;
-        backoffUntilMsRef.current = until;
-        setBackoffUntilMs(until);
+        backoffUntilMsRef.current = Math.max(backoffUntilMsRef.current, until);
+        setBackoffUntilMs(backoffUntilMsRef.current);
+        if (status === 429) onChartRateLimitRef.current?.(backoffUntilMsRef.current);
       }
 
       // Preserve existing valid candles on background refresh failures — never blank out or fall back to demo
@@ -466,6 +479,7 @@ export function StockChartWorkspace({
       if (!Array.isArray(update.candles) || update.candles.length === 0) return;
       const targetTimeframe = timeframeRef.current;
       const targetKey = fullResetKeyRef.current;
+      setSeriesKey(targetKey);
       setLiveCandles(prev => {
         if (!prev || prev.length === 0 || loadedChartKeyRef.current !== targetKey) {
           loadedChartKeyRef.current = targetKey;
@@ -598,16 +612,15 @@ export function StockChartWorkspace({
   const activeCandles = useMemo(() => {
     if (!currentStock) return [];
     if (currentStock.isDemoData === false) {
-      if (timeframe === '1D') {
-        return liveCandles && liveCandles.length > 0 ? liveCandles : currentStock.candles1D;
-      }
-      return liveCandles || [];
+      // Effects run after render. Never fit a new chart to the old symbol or interval.
+      if (seriesKey === fullResetKey && liveCandles?.length) return liveCandles;
+      return timeframe === '1D' ? currentStock.candles1D.slice(-80) : [];
     }
     if (timeframe === '1D') {
       return currentStock.candles1D;
     }
     return aggregateCandlesToTimeframe(currentStock.candles1D, timeframe);
-  }, [liveCandles, currentStock, timeframe]);
+  }, [liveCandles, currentStock, timeframe, seriesKey, fullResetKey]);
 
   // Normalized strictly ascending chart series payload (UTCTimestamp seconds for intraday, YYYY-MM-DD for 1D/1W)
   const chartSeries = useMemo(() => {
@@ -629,15 +642,36 @@ export function StockChartWorkspace({
   // Separate daily reference PDH/PDL levels from timeframe-specific intraday analytical swings
   const dailyReferenceLevels = useMemo(() => {
     if (!currentStock) return [];
-    return currentStock.liquidityLevels.filter(
+    const saved = currentStock.liquidityLevels.filter(
       l => l.levelType === 'PREV_DAY_HIGH' || l.levelType === 'PREV_DAY_LOW'
     );
-  }, [currentStock]);
+    if (!isUpstoxMode || !isMarketOpen || timeframe === '1W') return saved;
+    const nowMs = Date.now();
+    const today = formatISTDateISO(nowMs);
+    let daily = currentStock.candles1D;
+    if (timeframe === '1D') {
+      daily = activeCandles;
+    } else {
+      // Only aggregate an uninterrupted session from the opening bar.
+      // A partial window cannot establish the day's extremes.
+      const start = Date.parse(today + 'T09:15:00+05:30') / 1000;
+      const step = timeframe === '15M' ? 900 : timeframe === '1H' ? 3600 : 14400;
+      const session = activeCandles.filter(c => c.timeUnix >= start);
+      if (!session.length || !session.every((c, i) => c.timeUnix === start + i * step)) return saved;
+      const developing = deriveDevelopingDailyCandleFromIntraday(session, today, nowMs, normalizedSession);
+      if (!developing) return saved;
+      daily = [...daily.filter(c => formatISTDateISO(c.timeUnix * 1000) < today), developing];
+    }
+    const levels = detectLiquidityLevels(daily, currentStock.symbol, 0.15, {
+      includePrevBarAsPD: true, sessionState: normalizedSession, nowMs, istDateISO: today
+    }).filter(l => l.levelType === 'PREV_DAY_HIGH' || l.levelType === 'PREV_DAY_LOW');
+    return levels.length ? levels : saved;
+  }, [currentStock, activeCandles, timeframe, isUpstoxMode, isMarketOpen, normalizedSession]);
 
   const activeLiquidityLevels = useMemo(() => {
     if (!currentStock || activeCandles.length < 3) return [];
     return detectLiquidityLevels(activeCandles, currentStock.symbol, 0.15, {
-      includePrevBarAsPD: timeframe === '1D',
+      includePrevBarAsPD: false,
       sessionState: normalizedSession
     });
   }, [activeCandles, currentStock, timeframe, normalizedSession]);
@@ -769,6 +803,8 @@ export function StockChartWorkspace({
         priceLinesRef.current = [];
         prevSeriesCandlesRef.current = [];
         mountedChartKeyRef.current = '';
+        fittedChartKeyRef.current = '';
+
       }
     };
     // Intentionally excludes live candle data and overlay toggles so zoom/scroll/crosshair survive updates
@@ -1022,6 +1058,8 @@ export function StockChartWorkspace({
   const isDevelopingLast = Boolean(candleMeta?.isDevelopingLastCandle ?? latestCandle?.isDeveloping);
   const isStale = Boolean(
     candleFetchError ||
+    cooldownRemainingSec > 0 ||
+    candleMeta?.developingBarStatus === 'UNAVAILABLE' ||
     candleMeta?.cacheTier === 'stale_preserved' ||
     currentStock.feedStatus === 'STALE' ||
     authExpiredActive
@@ -1094,7 +1132,7 @@ export function StockChartWorkspace({
               {hasLtpCandleDiff && latestCandle && (
                 <span
                   className="ml-1.5 text-[10px] text-slate-400 tabular-nums"
-                  title="Latest broker OHLCV candle close may briefly lag LTP (5s LTP vs 10s candle refresh)"
+                  title="Latest broker OHLCV candle close may briefly lag LTP"
                 >
                   (Bar Close {formatPriceINR(latestCandle.close)})
                 </span>
@@ -1313,7 +1351,7 @@ export function StockChartWorkspace({
                 ? 'bg-amber-500/15 text-amber-300 border-amber-500/40'
                 : 'bg-slate-900/70 text-slate-300 border-slate-700'
             }`}>
-              {isDevelopingLast ? 'DEVELOPING BAR' : 'CONFIRMED CLOSE'}
+              {isStale ? 'LAST KNOWN BAR' : isDevelopingLast ? 'DEVELOPING BAR' : 'CONFIRMED CLOSE'}
             </span>
 
             <span className="text-slate-300">

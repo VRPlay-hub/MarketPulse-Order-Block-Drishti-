@@ -170,6 +170,8 @@ export default function App() {
   const [dataSource, setDataSource] = useState<DataSourceType>('DEMO_SYNTHETIC');
   const [lastTickTime, setLastTickTime] = useState<string | undefined>(undefined);
   const [providerStatus, setProviderStatus] = useState<ProviderClientStatus | null>(null);
+  // Remember chart throttling even when the next quote comes from another Worker.
+  const [chartBlockedUntil, setChartBlockedUntil] = useState(0);
   const [feedState, setFeedState] = useState<MarketFeedState>('DEMO_MODE');
   const [refreshIntervalSec, setRefreshIntervalSec] = useState<number>(() => loadSavedRefreshInterval());
   const [isDiagnosticMode, setIsDiagnosticMode] = useState<boolean>(startIsolated);
@@ -292,6 +294,7 @@ export default function App() {
     snapshotRetryAttemptRef.current = 0;
     candleRateLimitUntilMsRef.current = 0;
     intradayRateLimitUntilMsRef.current = 0;
+    setChartBlockedUntil(0);
     openRecheckAttemptsRef.current = 0;
     if (closeReconcileTimerRef.current !== null) {
       window.clearTimeout(closeReconcileTimerRef.current);
@@ -1136,6 +1139,12 @@ export default function App() {
   );
 
   // Derive genuine displayed market timestamp — never show "Awaiting first quote" when valid quotes/indices exist
+  const candleDeadline = Math.max(chartBlockedUntil, providerStatus?.candleRateLimitUntilMs ?? 0,
+    providerStatus?.intradayRateLimitUntilMs ?? 0);
+  const displayFeedState: MarketFeedState = candleDeadline > Date.now() &&
+    ['LIVE_QUOTES','LIVE_QUOTES_WITH_ANALYTICS','PERIODICALLY_REFRESHED','CONNECTED_UPSTOX'].includes(feedState)
+    ? 'LIVE_QUOTES_CANDLES_RATE_LIMITED' : feedState;
+
   const effectiveLastMarketTimestamp = useMemo(() => {
     const raw = providerStatus?.lastTickTime || lastTickTime;
     if (raw && raw !== 'Awaiting first quote' && raw !== 'Unavailable') {
@@ -1376,13 +1385,13 @@ export default function App() {
       {/* Risk Notice Banner */}
       {!isDiagnosticMode && <RiskDisclaimerBanner
         dataSource={dataSource}
-        feedState={feedState}
+        feedState={displayFeedState}
         lastTickTime={effectiveLastMarketTimestamp}
         serverCheckedAt={providerStatus?.serverCheckedAt}
         isPollingActive={isPollingEligible}
         refreshIntervalSec={refreshIntervalSec}
         rateLimitUntilMs={providerStatus?.rateLimitUntilMs ?? null}
-        candleRateLimitUntilMs={providerStatus?.candleRateLimitUntilMs ?? null}
+        candleRateLimitUntilMs={candleDeadline}
       />}
 
       {/* Top Navbar */}
@@ -1392,9 +1401,9 @@ export default function App() {
         onToggleTheme={() => setTheme(prev => prev === 'dark' ? 'light' : 'dark')}
         indices={indices}
         dataSource={dataSource}
-        feedState={feedState}
+        feedState={displayFeedState}
         rateLimitUntilMs={providerStatus?.rateLimitUntilMs ?? null}
-        candleRateLimitUntilMs={providerStatus?.candleRateLimitUntilMs ?? null}
+        candleRateLimitUntilMs={candleDeadline}
         currentUser={currentUser}
         onOpenAuth={() => setIsAuthModalOpen(true)}
         onOpenImporter={() => setIsImporterOpen(true)}
@@ -1424,7 +1433,7 @@ export default function App() {
                 watchlists={watchlists}
                 recentTrades={trades}
                 dataSource={dataSource}
-                feedState={feedState}
+                feedState={displayFeedState}
                 lastMarketTimestamp={effectiveLastMarketTimestamp}
                 serverCheckedAt={providerStatus?.serverCheckedAt}
                 isRefreshing={isRefreshing}
@@ -1484,7 +1493,8 @@ export default function App() {
                 isUpstoxAuthExpired={isUpstoxAuthExpired}
                 isDiagnosticMode={isDiagnosticMode}
                 rateLimitUntilMs={providerStatus?.rateLimitUntilMs ?? null}
-                candleRateLimitUntilMs={providerStatus?.candleRateLimitUntilMs ?? null}
+                onChartRateLimit={until => setChartBlockedUntil(prev => Math.max(prev, until))}
+                candleRateLimitUntilMs={Math.max(chartBlockedUntil, providerStatus?.candleRateLimitUntilMs ?? 0)}
                 intradayRateLimitUntilMs={providerStatus?.intradayRateLimitUntilMs ?? null}
                 onUpstoxAuthExpired={handleUpstoxAuthExpired}
                 onBroadcastCandleUpdate={handleBroadcastCandleUpdate}
@@ -1531,7 +1541,7 @@ export default function App() {
                 isPollingActive={isPollingEligible}
                 lastMarketTimestamp={effectiveLastMarketTimestamp}
                 rateLimitUntilMs={providerStatus?.rateLimitUntilMs ?? null}
-                candleRateLimitUntilMs={providerStatus?.candleRateLimitUntilMs ?? null}
+                candleRateLimitUntilMs={candleDeadline}
                 candleLoadState={candleLoadState}
                 isDiagnosticMode={isDiagnosticMode}
                 onToggleDiagnosticMode={handleToggleDiagnosticMode}
