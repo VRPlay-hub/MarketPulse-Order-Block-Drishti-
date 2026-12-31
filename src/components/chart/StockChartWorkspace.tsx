@@ -48,6 +48,7 @@ import {
 } from '../../utils/marketFormat.js';
 import {
   deriveDevelopingDailyCandleFromIntraday,
+  awaitingIntradaySlot,
   computeBackoffDelayMs,
   computeCandleUpdatePlan,
   formatCooldownDuration,
@@ -237,6 +238,13 @@ export function StockChartWorkspace({
   isUpstoxModeRef.current = isUpstoxMode;
   const fullResetKeyRef = useRef(fullResetKey);
   fullResetKeyRef.current = fullResetKey;
+  // The hint is valid only for this exact series and a complete retained window.
+  // The server compares the last bar's IST date against its own trading date.
+  const baselineRef = useRef<string | undefined>(undefined);
+  baselineRef.current = seriesKey === fullResetKey && liveCandles && liveCandles.length >= 80 &&
+    isIntradayTimeframe(timeframe) && liveCandles.at(-1)!.timeUnix > 0
+      ? formatISTDateISO(liveCandles.at(-1)!.timeUnix * 1000)
+      : undefined;
   const chartKeyRef = useRef(chartKey);
   chartKeyRef.current = chartKey;
   const timeframeRef = useRef(timeframe);
@@ -350,6 +358,7 @@ export function StockChartWorkspace({
     try {
       const result = await fetchMarketCandlesWithMeta(targetSymbol, targetTimeframe, 80, {
         mode: opts.mode,
+        baselineDate: opts.mode === 'incremental' && !opts.forceRefresh ? baselineRef.current : undefined,
         forceRefresh: opts.forceRefresh,
         signal: controller.signal
       });
@@ -729,6 +738,8 @@ export function StockChartWorkspace({
       },
       timeScale: {
         borderColor: '#1e293b',
+        // Price-axis width can settle after fitContent, especially on phones.
+        lockVisibleTimeRangeOnResize: true,
         timeVisible: isIntraday,
         secondsVisible: false,
         tickMarkFormatter: (time: Time) => {
@@ -822,9 +833,13 @@ export function StockChartWorkspace({
     if (!chart || !candleSeries || !hasCandles) return;
 
     const plan = computeCandleUpdatePlan(prevSeriesCandlesRef.current, chartSeries.candles);
-    const isNewChartKey = fittedChartKeyRef.current !== chartKey;
+    // The daily fallback can paint one frame before the requested series.
+    // Do not restore the fallback's transient range over the first broker fit.
+    const fitKey = isUpstoxMode && timeframe === '1D' && activeCandles !== liveCandles
+      ? chartKey + '_fallback' : chartKey;
+    const isNewChartKey = fittedChartKeyRef.current !== fitKey;
 
-    if (plan.type === 'UPDATE_LAST' || plan.type === 'APPEND_LAST') {
+    if (!isNewChartKey && (plan.type === 'UPDATE_LAST' || plan.type === 'APPEND_LAST')) {
       const idx = plan.index;
       const bar = chartSeries.candles[idx];
       candleSeries.update({
@@ -855,7 +870,7 @@ export function StockChartWorkspace({
         const lastSma50 = sma50Data[sma50Data.length - 1];
         sma50Series.update({ time: toChartTime(lastSma50.time), value: lastSma50.value });
       }
-    } else if (plan.type === 'SET_DATA') {
+    } else if (isNewChartKey || plan.type === 'SET_DATA') {
       const savedRange = !isNewChartKey ? chart.timeScale().getVisibleLogicalRange() : null;
 
       candleSeries.setData(
@@ -890,7 +905,7 @@ export function StockChartWorkspace({
 
       if (isNewChartKey) {
         chart.timeScale().fitContent();
-        fittedChartKeyRef.current = chartKey;
+        fittedChartKeyRef.current = fitKey;
       } else if (savedRange) {
         // When the 80-bar window rolls, logical indices shift. Follow the
         // newest bar at the live edge, otherwise keep a visible timestamp fixed.
@@ -907,7 +922,7 @@ export function StockChartWorkspace({
     }
 
     prevSeriesCandlesRef.current = chartSeries.candles.map(c => ({ ...c }));
-  }, [chartSeries, chartKey, hasCandles]);
+  }, [chartSeries, chartKey, hasCandles, activeCandles, liveCandles, isUpstoxMode, timeframe]);
 
   // 3. OVERLAY VISIBILITY TOGGLES (no chart recreation, zero viewport shift)
   useEffect(() => {
@@ -1073,6 +1088,9 @@ export function StockChartWorkspace({
     currentStock.feedStatus === 'STALE' ||
     authExpiredActive
   );
+  const awaitingSlot = !isStale && isUpstoxMode && isMarketOpen && latestCandle && candleMeta
+    ? awaitingIntradaySlot(timeframe, latestCandle.timeUnix, candleMeta.serverFetchedAtMs, candleMeta.marketSessionState)
+    : null;
   const refreshLabel =
     refreshIntervalSec > 0
       ? `Prices ${refreshIntervalSec}s • Candles ${effectiveCandleRefreshSec}s`
@@ -1356,14 +1374,15 @@ export function StockChartWorkspace({
             </span>
 
             <span className={`px-1.5 py-0.5 rounded text-[10px] font-mono border shrink-0 ${
-              isDevelopingLast
+              awaitingSlot || isDevelopingLast
                 ? 'bg-amber-500/15 text-amber-300 border-amber-500/40'
                 : 'bg-slate-900/70 text-slate-300 border-slate-700'
             }`}>
-              {isStale ? 'LAST KNOWN BAR' : isDevelopingLast ? 'DEVELOPING BAR' : 'CONFIRMED CLOSE'}
+              {isStale ? 'LAST KNOWN BAR' : awaitingSlot ? `AWAITING ${awaitingSlot} IST BAR` : isDevelopingLast ? 'DEVELOPING BAR' : 'CONFIRMED CLOSE'}
             </span>
 
             <span className="text-slate-300">
+              {awaitingSlot && <span className="text-amber-300">The last bar may still change. </span>}
               {chartSeries.candles.length} {timeframe} bars
               {latestCandle?.timestamp ? ` • Broker bar: ${latestCandle.timestamp}${isIntraday ? ' IST' : ''}` : ''}
               {lastChartRefreshIST ? ` • Checked: ${lastChartRefreshIST}` : ''}
@@ -1435,6 +1454,10 @@ export function StockChartWorkspace({
             <span className="text-[11px] font-mono text-slate-400">{zoneBasis === 'FULL_RANGE' ? 'Full Wick' : 'Body Only'}</span>
           </div>
 
+          <p className="text-xs text-slate-400">
+            Chart displacement requires at least 1.4× the average candle body in this window.
+            The daily scanner uses 1.6×.
+          </p>
           {activeOBs.length === 0 ? (
             <div className="text-xs text-slate-500 py-4 font-sans">
               No qualifying {timeframe} order blocks currently identified within this lookback window.

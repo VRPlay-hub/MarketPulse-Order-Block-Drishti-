@@ -129,7 +129,7 @@ export function OrderBlockScanner({ stocks, onSelectStock }: OrderBlockScannerPr
         <div className="space-y-1">
           <p className="font-semibold text-slate-200">Algorithmic Methodology Note:</p>
           <p className="text-slate-400">
-            Order blocks are analytical approximations identifying the last contrary candle prior to an aggressive price displacement exceeding 1.6x ATR. They represent structural areas of interest and possible liquidity imbalances rather than confirmed institutional orders.
+            Order blocks are analytical approximations identifying the last contrary candle prior to a displacement candle with a body at least 1.6× the average body size in the daily window. They represent structural areas of interest and possible liquidity imbalances rather than confirmed institutional orders.
           </p>
         </div>
       </div>

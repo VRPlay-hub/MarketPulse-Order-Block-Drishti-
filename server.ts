@@ -211,6 +211,7 @@ app.get('/api/market/candles', async (req: Request, res: Response) => {
 
     const result = await provider.getCandlesWithMeta(symbol, timeframe, count, {
       forceRefresh,
+      baselineDate: typeof req.query.baselineDate === 'string' ? req.query.baselineDate : undefined,
       mode
     });
     res.setHeader('Cache-Control', 'no-store');
