@@ -13,7 +13,7 @@ export function OrderBlockScanner({ stocks, onSelectStock }: OrderBlockScannerPr
   const [statusFilter, setStatusFilter] = useState<string>('ALL');
   const [requireBOS, setRequireBOS] = useState<boolean>(false);
   const [minDisplacement, setMinDisplacement] = useState<number>(0);
-  const [selectedOBDetail, setSelectedOBDetail] = useState<OrderBlockZone | null>(null);
+  const [detailId, setDetailId] = useState<string | null>(null);
 
   // Aggregate all order blocks from the stocks
   const allOrderBlocks = useMemo(() => {
@@ -21,6 +21,8 @@ export function OrderBlockScanner({ stocks, onSelectStock }: OrderBlockScannerPr
       .filter(s => isStockEligibleForDeepAnalytics(s))
       .flatMap(s => s.activeOrderBlocks);
   }, [stocks]);
+
+  const selectedOBDetail = allOrderBlocks.find(ob => ob.id === detailId);
 
   // Filtered order blocks
   const filteredOBs = useMemo(() => {
@@ -44,7 +46,7 @@ export function OrderBlockScanner({ stocks, onSelectStock }: OrderBlockScannerPr
           <div className="flex items-center gap-2">
             <h1 className="text-xl font-bold tracking-tight text-white">Rule-Based Order Block Scanner</h1>
             <span className="text-[11px] font-mono bg-sky-950 text-sky-400 border border-sky-800 px-2 py-0.5 rounded">
-              Engine v1.2
+              Engine v2.1
             </span>
           </div>
           <p className="text-xs text-slate-400 mt-0.5">
@@ -129,7 +131,7 @@ export function OrderBlockScanner({ stocks, onSelectStock }: OrderBlockScannerPr
         <div className="space-y-1">
           <p className="font-semibold text-slate-200">Algorithmic Methodology Note:</p>
           <p className="text-slate-400">
-            Order blocks are analytical approximations identifying the last contrary candle prior to a displacement candle with a body at least 1.6× the average body size in the daily window. They represent structural areas of interest and possible liquidity imbalances rather than confirmed institutional orders.
+            Daily zones require a structure break and a candle body at least 1.6× the mean of up to 20 bodies ending at that break. Charts use 1.4×. Displacement shows the signed close-to-close change. Provisional zones are excluded from structural scores.
           </p>
         </div>
       </div>
@@ -228,7 +230,7 @@ export function OrderBlockScanner({ stocks, onSelectStock }: OrderBlockScannerPr
                   return (
                     <tr
                       key={ob.id}
-                      onClick={() => setSelectedOBDetail(ob)}
+                      onClick={() => setDetailId(ob.id)}
                       className="hover:bg-slate-800/40 transition-colors cursor-pointer"
                     >
                       <td className="py-2.5 px-3 font-bold text-white">
@@ -311,7 +313,7 @@ export function OrderBlockScanner({ stocks, onSelectStock }: OrderBlockScannerPr
                 <h3 className="font-bold text-white font-mono">{selectedOBDetail.symbol} {selectedOBDetail.direction}</h3>
               </div>
               <button
-                onClick={() => setSelectedOBDetail(null)}
+                onClick={() => setDetailId(null)}
                 className="text-slate-400 hover:text-white text-xs px-2 py-1 rounded bg-slate-900 border border-slate-800"
               >
                 Close
@@ -358,7 +360,7 @@ export function OrderBlockScanner({ stocks, onSelectStock }: OrderBlockScannerPr
               <button
                 onClick={() => {
                   onSelectStock(selectedOBDetail.symbol);
-                  setSelectedOBDetail(null);
+                  setDetailId(null);
                 }}
                 className="px-4 py-2 bg-sky-600 hover:bg-sky-500 text-white rounded text-xs font-semibold cursor-pointer"
               >

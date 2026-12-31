@@ -14,6 +14,31 @@ const fixture = `
   import { SettingsDataSources } from './src/components/settings/SettingsDataSources.tsx';
   import { loadIsolatedDiagnosticMode, saveIsolatedDiagnosticMode } from './src/utils/marketSync.ts';
   import { StockChartWorkspace } from './src/components/chart/StockChartWorkspace.tsx';
+  import { MarketScanner } from './src/components/scanner/MarketScanner.tsx';
+  import { LiquidityBoard } from './src/components/liquidity/LiquidityBoard.tsx';
+  import { deriveStockAnalyticsFromCandles } from './src/utils/calculations.ts';
+  function RankingFixture() {
+    const [expired,setExpired] = useState(false);
+    const stocks = ['CURRENT','PRIOR','STALE'].map(symbol=>{
+      const candles = [2,3,4,5,6,9].map(day=>{
+        const timestamp = '2026-03-'+String(day).padStart(2,'0');
+        const sweep = symbol==='PRIOR' ? 6 : 9;
+        return {timestamp,timeUnix:Date.parse(timestamp+'T00:00:00+05:30')/1000,
+          open:100,close:100,low:day===3?95:day===sweep?94:99,high:101,volume:900};
+      });
+      const stale = symbol==='STALE'||(symbol==='CURRENT' && expired);
+      return {symbol,companyName:'Simulated equity',sector:'Test',lastPrice:100,change:0,
+        volume:900,changePercent:0,candles1D:candles,isDemoData:true,dataAvailable:true,
+        feedStatus:stale?'STALE':'LIVE',
+        ...deriveStockAnalyticsFromCandles({symbol,currentVolume:900,changePercent:0,candles,
+          istDateISO:'2026-03-09',sessionState:'MARKET_OPEN'})};
+    });
+    return <div className="bg-slate-950 text-white p-4">
+      <button onClick={()=>setExpired(true)}>Expire test quote</button>
+      <section data-testid="scanner"><MarketScanner stocks={stocks} watchlists={[]} onSelectStock={()=>{}} onAddToWatchlist={()=>{}} /></section>
+      <section data-testid="board"><LiquidityBoard stocks={stocks} onSelectStock={()=>{}} /></section>
+    </div>;
+  }
   const dailyBars = Array.from({length:80}, (_,i) => {
     const timeUnix = Date.parse('2026-03-09T00:00:00+05:30')/1000 - (79-i)*86400;
     return {timeUnix, timestamp:new Date((timeUnix+19800)*1000).toISOString().slice(0,10),
@@ -33,7 +58,7 @@ const fixture = `
         saveIsolatedDiagnosticMode(next); setActive(next);
       }} onOpenImporter={()=>{}} onResetData={()=>{}} />;
   }
-  createRoot(document.getElementById('root')).render(location.search.startsWith('?chart') ? <ChartFixture/> : location.search ? <App/> : <Panel/>);
+  createRoot(document.getElementById('root')).render(location.search === '?rankings' ? <RankingFixture/> : location.search.startsWith('?chart') ? <ChartFixture/> : location.search ? <App/> : <Panel/>);
 `;
 
 async function main() {
@@ -287,6 +312,26 @@ async function main() {
         assert(!requests.some(r=>r.includes('baselineDate=') && (r.includes('mode=full') || r.includes('refresh=1'))));
         console.log(label+' preserved 80 bars and recalculated both SMAs on session-only refresh');
         console.log(label+' passed chart switches, SMA values, 09:30 rollover and retained bars under 429');
+        const countBeforeRanking = requests.length;
+        await page.goto(origin+'/fixture?rankings');
+        const scanner = page.getByTestId('scanner');
+        const board = page.getByTestId('board');
+        const boardRow = name=>board.getByRole('row').filter({hasText:name});
+        await button('Session Sweep').click();
+        await scanner.getByText('Showing 1 of 3 stocks').waitFor();
+        const currentRow = scanner.getByRole('row').filter({hasText:'CURRENT'});
+        assert.equal(await currentRow.count(),1);
+        assert.match(await boardRow('CURRENT').innerText(),/2 Levels Swept/);
+        assert.match(await boardRow('PRIOR').innerText(),/None/);
+        assert.doesNotMatch(await boardRow('STALE').innerText(),/Swept/);
+        assert.equal(await currentRow.getByRole('cell').nth(7).innerText(),
+          await boardRow('CURRENT').getByRole('cell').nth(2).innerText());
+        await shot('rankings');
+        await button('Expire test quote').click();
+        await scanner.getByText('Showing 0 of 3 stocks').waitFor();
+        assert.doesNotMatch(await boardRow('CURRENT').innerText(),/Swept/);
+        assert.equal(requests.length,countBeforeRanking);
+        console.log(label+' passed scanner and board agreement, historical sweep exclusion and stale quote transition');
         assert.deepEqual(errors, []);
         console.log(label + ' passed login, isolation, reload and simulated HTTP 429');
       } catch (error) {

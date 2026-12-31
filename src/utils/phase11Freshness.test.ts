@@ -38,14 +38,14 @@ test('late closing revisions change both price and volume without losing the nex
 
 test('bullish and bearish gaps use wick boundaries and body displacement', () => {
   const bars = [bar(0,99,100),bar(1,100,101),bar(2,101,100),bar(3,100,110),bar(4,110,111)];
-  // Bodies average 2.8. True ranges are deliberately different.
+  // At confirmation the first four bodies average 3.25. Bar five can only establish the gap.
   for (const mirror of [false,true]) {
     const series = mirror ? bars.map(b=>({...b,open:200-b.open,close:200-b.close,high:200-b.low,low:200-b.high})) : bars;
     const [zone] = detectOrderBlocks(series);
     assert.equal(zone.direction,mirror?'BEARISH_SUPPLY':'BULLISH_DEMAND');
     assert.equal(zone.meanThreshold,mirror?99.5:100.5);
     assert.deepEqual(zone.fairValueGap,mirror?{low:91,high:98,size:7}:{low:102,high:109,size:7});
-    assert.ok(zone.explanation.includes('3.6× average body'));
-    assert.equal(detectOrderBlocks(series,{displacementMultiplier:3.6}).length,0);
+    assert.ok(zone.explanation.includes('3.1× average body'));
+    assert.equal(detectOrderBlocks(series,{displacementMultiplier:3.1}).length,0);
   }
 });

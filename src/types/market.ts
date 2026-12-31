@@ -58,6 +58,8 @@ export interface LiquidityLevel {
   timestamp: string;
   isSwept: boolean;
   sweptTimestamp?: string;
+  /** True for a sweep on the daily session selected for scoring. */
+  isSessionSweep?: boolean;
   description: string;
   status: 'ACTIVE' | 'SWEPT' | 'RECLAIMED';
 }
