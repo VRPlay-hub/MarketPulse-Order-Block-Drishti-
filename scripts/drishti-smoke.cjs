@@ -240,6 +240,9 @@ async function main() {
         await page.clock.setSystemTime(new Date('2026-03-10T09:30:05+05:30'));
         await button('Refresh').click();
         await page.waitForFunction(t=>window.fixtureChart.candleSeries.data().at(-1).time===t,opening+900);
+        // Index 71 becomes 70 after dropping the oldest bar. The timestamp
+        // on the right edge should not change while viewing earlier history.
+        await page.waitForFunction(()=>Math.abs(window.fixtureChart.chart.timeScale().getVisibleLogicalRange().to-70)<0.1);
         const rolled=await measure();
         assert.equal(rolled.size,80); assert.equal(rolled.unique,80);
         assert.equal(rolled.prev,opening); assert.equal(rolled.volume,1800);

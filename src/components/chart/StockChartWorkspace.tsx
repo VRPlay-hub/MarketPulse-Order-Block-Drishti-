@@ -135,7 +135,6 @@ export function StockChartWorkspace({
   const sma50SeriesRef = useRef<ISeriesApi<'Line'> | null>(null);
   const priceLinesRef = useRef<IPriceLine[]>([]);
   const prevSeriesCandlesRef = useRef<ChartCandlePoint[]>([]);
-
   const fittedChartKeyRef = useRef<string>('');
   const mountedChartKeyRef = useRef<string>('');
 
@@ -893,7 +892,17 @@ export function StockChartWorkspace({
         chart.timeScale().fitContent();
         fittedChartKeyRef.current = chartKey;
       } else if (savedRange) {
-        chart.timeScale().setVisibleLogicalRange(savedRange);
+        // When the 80-bar window rolls, logical indices shift. Follow the
+        // newest bar at the live edge, otherwise keep a visible timestamp fixed.
+        const before = prevSeriesCandlesRef.current;
+        const after = chartSeries.candles;
+        const following = savedRange.to >= before.length - 1;
+        const anchor = Math.max(0, Math.min(before.length - 1, Math.floor(savedRange.to)));
+        const mapped = after.findIndex(c => c.time === before[anchor]?.time);
+        const shift = following ? after.length - before.length : mapped < 0 ? 0 : mapped - anchor;
+        chart.timeScale().setVisibleLogicalRange({
+          from: savedRange.from + shift, to: savedRange.to + shift
+        });
       }
     }
 
