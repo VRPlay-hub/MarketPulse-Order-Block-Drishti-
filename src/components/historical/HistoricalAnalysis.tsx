@@ -432,7 +432,7 @@ export function HistoricalAnalysis({ stocks, onSelectStock }: HistoricalAnalysis
             )}
 
             <div>
-              <label className="text-slate-400 block mb-1">OB Displacement (x ATR):</label>
+              <label className="text-slate-400 block mb-1">OB displacement (× mean body, up to 20 bars)</label>
               <input
                 type="number"
                 step="0.1"

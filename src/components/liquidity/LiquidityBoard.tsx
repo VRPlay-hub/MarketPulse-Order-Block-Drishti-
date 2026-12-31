@@ -1,7 +1,7 @@
 import { useState, useMemo, Fragment } from 'react';
 import { Layers, Sliders, Check, AlertCircle, ArrowRight, Eye, ChevronDown, ChevronUp } from 'lucide-react';
 import type { StockQuote, ScoringWeights } from '../../types/market.js';
-import { calculateMarketScore } from '../../utils/calculations.js';
+import { calculateMarketScore, isSessionSweep, structureInputs } from '../../utils/calculations.js';
 import {
   formatPriceINR,
   formatSignedPercent,
@@ -42,21 +42,11 @@ export function LiquidityBoard({ stocks, onSelectStock }: LiquidityBoardProps) {
         };
       }
 
-      const hasBullOB = stock.activeOrderBlocks.some(o => o.direction === 'BULLISH_DEMAND' && o.status !== 'INVALIDATED');
-      const hasBearOB = stock.activeOrderBlocks.some(o => o.direction === 'BEARISH_SUPPLY' && o.status !== 'INVALIDATED');
-      const hasBullSweep = stock.liquidityLevels.some(l => l.isSwept && l.levelType.includes('LOW'));
-      const hasBearSweep = stock.liquidityLevels.some(l => l.isSwept && l.levelType.includes('HIGH'));
-      const hasBOS = stock.activeOrderBlocks.some(o => o.hasBreakOfStructure);
-
       const dynamicScore = calculateMarketScore({
         changePercent: stock.changePercent,
         relativeVolume: stock.relativeVolume > 0 ? stock.relativeVolume : null,
         trend: hasCandles ? stock.trend : null,
-        hasRecentBullishOB: hasBullOB,
-        hasRecentBearishOB: hasBearOB,
-        hasBullishSweep: hasBullSweep,
-        hasBearishSweep: hasBearSweep,
-        hasBOS,
+        ...structureInputs(stock.activeOrderBlocks, stock.liquidityLevels),
         hasHistoricalCandles: hasCandles
       }, weights);
 
@@ -85,7 +75,7 @@ export function LiquidityBoard({ stocks, onSelectStock }: LiquidityBoardProps) {
         <div>
           <h1 className="text-xl font-bold tracking-tight text-white">Liquidity Board & Strength Ranking</h1>
           <p className="text-xs text-slate-400 mt-0.5">
-            Explainable rule-based scoring model (-100 to +100) combining liquidity sweeps, volume baselines &amp; order block proximity
+            Explainable rule-based scoring model (-100 to +100) using session sweeps, volume and confirmed zones. Opposing sweeps cancel.
           </p>
         </div>
 
@@ -293,7 +283,7 @@ export function LiquidityBoard({ stocks, onSelectStock }: LiquidityBoardProps) {
                 <th className="py-2.5 px-3 text-right">Price (Rs.)</th>
                 <th className="py-2.5 px-3 text-right">Change %</th>
                 <th className="py-2.5 px-3 text-right">RelVol</th>
-                <th className="py-2.5 px-3">Liquidity Sweeps</th>
+                <th className="py-2.5 px-3">Session Sweeps</th>
                 <th className="py-2.5 px-3 text-right">Details</th>
               </tr>
             </thead>
@@ -303,7 +293,7 @@ export function LiquidityBoard({ stocks, onSelectStock }: LiquidityBoardProps) {
                 const hasQuote = stock.dataAvailable !== false && stock.lastPrice > 0;
                 const hasAnalytics = stock.hasAnalytics;
                 const isExpanded = expandedSymbol === stock.symbol;
-                const sweeps = stock.liquidityLevels.filter(l => l.isSwept);
+                const sweeps = stock.liquidityLevels.filter(isSessionSweep);
 
                 return (
                   <Fragment key={stock.symbol}>

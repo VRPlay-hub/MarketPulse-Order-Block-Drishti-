@@ -1455,7 +1455,7 @@ export function StockChartWorkspace({
           </div>
 
           <p className="text-xs text-slate-400">
-            Chart displacement requires at least 1.4× the average candle body in this window.
+            Chart displacement requires at least 1.4× the mean of up to 20 candle bodies ending at the break.
             The daily scanner uses 1.6×.
           </p>
           {activeOBs.length === 0 ? (

@@ -44,7 +44,7 @@ export function OrderBlockScanner({ stocks, onSelectStock }: OrderBlockScannerPr
           <div className="flex items-center gap-2">
             <h1 className="text-xl font-bold tracking-tight text-white">Rule-Based Order Block Scanner</h1>
             <span className="text-[11px] font-mono bg-sky-950 text-sky-400 border border-sky-800 px-2 py-0.5 rounded">
-              Engine v1.2
+              Engine v2.1
             </span>
           </div>
           <p className="text-xs text-slate-400 mt-0.5">
@@ -129,7 +129,7 @@ export function OrderBlockScanner({ stocks, onSelectStock }: OrderBlockScannerPr
         <div className="space-y-1">
           <p className="font-semibold text-slate-200">Algorithmic Methodology Note:</p>
           <p className="text-slate-400">
-            Order blocks are analytical approximations identifying the last contrary candle prior to a displacement candle with a body at least 1.6× the average body size in the daily window. They represent structural areas of interest and possible liquidity imbalances rather than confirmed institutional orders.
+            Daily zones require a structure break and a candle body at least 1.6× the mean of up to 20 bodies ending at that break. Charts use 1.4×. Displacement shows the signed close-to-close change. Provisional zones are excluded from structural scores.
           </p>
         </div>
       </div>

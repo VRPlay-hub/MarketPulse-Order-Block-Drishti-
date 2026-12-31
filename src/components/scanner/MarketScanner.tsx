@@ -19,6 +19,7 @@ import {
   isQuoteEligibleForAnalytics,
   isStockEligibleForDeepAnalytics
 } from '../../utils/marketFormat.js';
+import { isSessionSweep } from '../../utils/calculations.js';
 import { PriceFlash } from '../common/PriceFlash.tsx';
 
 interface MarketScannerProps {
@@ -73,7 +74,7 @@ export function MarketScanner({
       } else if (preset === 'BEAR_SUPPLY') {
         matchPreset = hasValidAnalytics && stock.activeOrderBlocks.some(ob => ob.direction === 'BEARISH_SUPPLY');
       } else if (preset === 'LIQ_SWEPT') {
-        matchPreset = hasValidAnalytics && stock.liquidityLevels.some(l => l.isSwept);
+        matchPreset = hasValidAnalytics && stock.liquidityLevels.some(isSessionSweep);
       }
 
       return matchQuery && matchSector && matchBias && matchRelVol && matchPreset;
@@ -273,7 +274,7 @@ export function MarketScanner({
             { id: 'VOLUME_SURGE', label: 'Volume Surge (≥1.4x)' },
             { id: 'BULL_DEMAND', label: 'Fresh Bull Demand' },
             { id: 'BEAR_SUPPLY', label: 'Supply Zones' },
-            { id: 'LIQ_SWEPT', label: 'Liquidity Swept' },
+            { id: 'LIQ_SWEPT', label: 'Session Sweep' },
           ].map((tab) => (
             <button
               key={tab.id}

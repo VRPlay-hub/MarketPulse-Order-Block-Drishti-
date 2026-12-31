@@ -87,9 +87,9 @@ export function detectOrderBlocks(
     timeframe = '1D'
   } = options;
 
-  // Compute average absolute candle body size for baseline displacement
+  // Use only bodies known at confirmation. Later bars can retest or invalidate
+  // a zone, but cannot retroactively change the displacement qualification.
   const bodySizes = candles.map(c => Math.abs(c.close - c.open));
-  const avgBody = bodySizes.reduce((acc, v) => acc + v, 0) / (bodySizes.length || 1);
 
   const zones: OrderBlockZone[] = [];
 
@@ -98,6 +98,8 @@ export function detectOrderBlocks(
     const prevCandle = candles[i - 1];
     const nextCandle = candles[i + 1];
     const forwardCandle2 = i + 2 < candles.length ? candles[i + 2] : null;
+    const bodiesAtBreak = bodySizes.slice(Math.max(0, i + 2 - 20), i + 2);
+    const avgBody = bodiesAtBreak.reduce((sum, size) => sum + size, 0) / bodiesAtBreak.length;
 
     // 1. Bullish OB Candidate:
     // A bearish candle (close < open) followed by a sharp bullish displacement candle (close > open)
@@ -145,7 +147,7 @@ export function detectOrderBlocks(
             break;
           }
           // Penetration test
-          if (testCandle.low <= high && testCandle.low >= low) {
+          if (testCandle.low <= high && testCandle.high >= low) {
             retestCount++;
             if (testCandle.low <= meanThreshold) {
               status = 'MITIGATED';
@@ -187,7 +189,7 @@ export function detectOrderBlocks(
             zoneBasis: zoneType,
             fairValueGap: fvg,
             volumeSpikeRatio: volSpike,
-            ruleVersion: 'v2.0-fvg-structure',
+            ruleVersion: 'v2.1-body20-structure',
             confirmationStatus: isProvisional ? 'PROVISIONAL_INTRABAR' : 'CONFIRMED',
             explanation: `Bearish candle preceding ${displacementRatio.toFixed(1)}× average body upward displacement with ${brokeStructure ? (isProvisional ? 'provisional ' : 'confirmed ') + structureType : 'momentum expansion'}${fvg ? ' & Fair Value Gap (Rs.' + fvg.size + ')' : ''}${isProvisional ? ' (developing candle — awaiting bar close).' : '.'}`
           });
@@ -238,7 +240,7 @@ export function detectOrderBlocks(
             break;
           }
           // Penetration test
-          if (testCandle.high >= low && testCandle.high <= high) {
+          if (testCandle.high >= low && testCandle.low <= high) {
             retestCount++;
             if (testCandle.high >= meanThreshold) {
               status = 'MITIGATED';
@@ -272,14 +274,14 @@ export function detectOrderBlocks(
             confirmationTime: nextCandle.timestamp,
             status,
             retestCount,
-            displacementPercent: Number(((obCandle.close - nextCandle.close) / obCandle.close * 100).toFixed(2)),
+            displacementPercent: Number(((nextCandle.close - obCandle.close) / obCandle.close * 100).toFixed(2)),
             hasBreakOfStructure: brokeStructure,
             structureType,
             qualityScore: quality,
             zoneBasis: zoneType,
             fairValueGap: fvg,
             volumeSpikeRatio: volSpike,
-            ruleVersion: 'v2.0-fvg-structure',
+            ruleVersion: 'v2.1-body20-structure',
             confirmationStatus: isProvisional ? 'PROVISIONAL_INTRABAR' : 'CONFIRMED',
             explanation: `Bullish candle preceding ${downDisplacementRatio.toFixed(1)}× average body downward displacement with ${brokeStructure ? (isProvisional ? 'provisional ' : 'confirmed ') + structureType : 'momentum drop'}${fvg ? ' & Fair Value Gap (Rs.' + fvg.size + ')' : ''}${isProvisional ? ' (developing candle — awaiting bar close).' : '.'}`
           });
@@ -469,6 +471,8 @@ export function detectLiquidityLevels(
   const includePrevBarAsPD = options?.includePrevBarAsPD ?? true;
   const levels: LiquidityLevel[] = [];
 
+  // Historical sweeps stay on the chart. Only the resolved session contributes to ranking.
+  let scoringCandle: OHLCVCandle | null = null;
   // Previous Day High & Low (only on daily reference series, resolved by IST trading date)
   if (includePrevBarAsPD) {
     const ref = resolveDailyReferenceCandles(candles, {
@@ -478,6 +482,7 @@ export function detectLiquidityLevels(
     });
     const prevDay = ref.prevDayCandle;
     const currentCandle = ref.currentSessionCandle;
+    scoringCandle = ref.canEvaluateSweep ? currentCandle : null;
 
     if (prevDay) {
       const isPdhSwept = Boolean(
@@ -512,6 +517,7 @@ export function detectLiquidityLevels(
         price: prevDay.high,
         timestamp: ref.prevDayDateISO || prevDay.timestamp,
         isSwept: isPdhSwept,
+        isSessionSweep: isPdhSwept,
         sweptTimestamp: isPdhSwept && currentCandle ? (ref.currentSessionDateISO || currentCandle.timestamp) : undefined,
         description: `${prefix} high (PDH${dateTag}) resistance zone at Rs. ${prevDay.high.toFixed(2)}${sessionSuffix}`,
         status: isPdhSwept ? 'SWEPT' : 'ACTIVE'
@@ -524,6 +530,7 @@ export function detectLiquidityLevels(
         price: prevDay.low,
         timestamp: ref.prevDayDateISO || prevDay.timestamp,
         isSwept: isPdlSwept,
+        isSessionSweep: isPdlSwept,
         sweptTimestamp: isPdlSwept && currentCandle ? (ref.currentSessionDateISO || currentCandle.timestamp) : undefined,
         description: `${prefix} low (PDL${dateTag}) buy-side liquidity zone at Rs. ${prevDay.low.toFixed(2)}${sessionSuffix}`,
         status: isPdlSwept ? 'SWEPT' : 'ACTIVE'
@@ -532,7 +539,7 @@ export function detectLiquidityLevels(
   }
 
   // Scan for swing highs and lows (3-candle pivot)
-  for (let i = 2; i < candles.length - 1; i++) {
+  for (let i = 1; i < candles.length - 1; i++) {
     const prev = candles[i - 1];
     const curr = candles[i];
     const next = candles[i + 1];
@@ -558,6 +565,7 @@ export function detectLiquidityLevels(
         timestamp: curr.timestamp,
         isSwept: swept,
         sweptTimestamp: sweptTime,
+        isSessionSweep: swept && !!scoringCandle && sweptTime === scoringCandle.timestamp,
         description: `Swing High at Rs. ${curr.high.toFixed(2)}`,
         status: swept ? 'SWEPT' : 'ACTIVE'
       });
@@ -583,6 +591,7 @@ export function detectLiquidityLevels(
         timestamp: curr.timestamp,
         isSwept: swept,
         sweptTimestamp: sweptTime,
+        isSessionSweep: swept && !!scoringCandle && sweptTime === scoringCandle.timestamp,
         description: `Swing Low at Rs. ${curr.low.toFixed(2)}`,
         status: swept ? 'SWEPT' : 'ACTIVE'
       });
@@ -590,6 +599,26 @@ export function detectLiquidityLevels(
   }
 
   return levels;
+}
+
+export function isSessionSweep(level: LiquidityLevel): boolean {
+  return level.isSwept && level.isSessionSweep === true;
+}
+
+/** Shared structural inputs for default and custom-weight rankings. */
+export function structureInputs(zones: OrderBlockZone[], levels: LiquidityLevel[]) {
+  const confirmed = zones.filter(z => z.status !== 'INVALIDATED' && z.confirmationStatus !== 'PROVISIONAL_INTRABAR');
+  // The detector emits zones in ascending confirmation order.
+  const lastBreak = confirmed.filter(z => z.hasBreakOfStructure).at(-1);
+  const sweeps = levels.filter(isSessionSweep);
+  return {
+    hasRecentBullishOB: confirmed.some(z => z.direction === 'BULLISH_DEMAND'),
+    hasRecentBearishOB: confirmed.some(z => z.direction === 'BEARISH_SUPPLY'),
+    hasBullishSweep: sweeps.some(l => l.levelType.includes('LOW')),
+    hasBearishSweep: sweeps.some(l => l.levelType.includes('HIGH')),
+    hasBOS: !!lastBreak,
+    bosDirection: lastBreak?.direction
+  };
 }
 
 /**
@@ -605,6 +634,7 @@ export function calculateMarketScore(
     hasBullishSweep: boolean;
     hasBearishSweep: boolean;
     hasBOS: boolean;
+    bosDirection?: OrderBlockType;
     hasHistoricalCandles?: boolean;
   },
   weights: ScoringWeights = {
@@ -696,33 +726,35 @@ export function calculateMarketScore(
   }
 
   // 4. BOS (Break of structure)
-  const bosScore = hasCandles && params.hasBOS ? (safeChange >= 0 ? 90 : -90) : 0;
-  if (hasCandles && params.hasBOS) {
-    if (safeChange >= 0) supporting.push('Confirmed rule-based break of structure (BOS)');
-    else conflicting.push('Bearish break of structure context (BOS)');
-  }
+  const bosScore = !hasCandles || !params.hasBOS ? 0
+    : params.bosDirection === 'BULLISH_DEMAND' ? 90
+    : params.bosDirection === 'BEARISH_SUPPLY' ? -90 : 0;
+  if (bosScore > 0) supporting.push('Latest confirmed structure break is bullish');
+  if (bosScore < 0) conflicting.push('Latest confirmed structure break is bearish');
 
   // 5. Order Block component
   let obScore = 0;
   if (hasCandles) {
     if (params.hasRecentBullishOB && !params.hasRecentBearishOB) {
       obScore = 85;
-      supporting.push('Active rule-based demand zone candidate below price');
+      supporting.push('Confirmed demand zone in the analysis window');
     } else if (params.hasRecentBearishOB && !params.hasRecentBullishOB) {
       obScore = -85;
-      conflicting.push('Active rule-based supply zone candidate above price');
+      conflicting.push('Confirmed supply zone in the analysis window');
     }
   }
 
   // 6. Liquidity sweep component
   let liqScore = 0;
   if (hasCandles) {
-    if (params.hasBullishSweep) {
+    if (params.hasBullishSweep && params.hasBearishSweep) {
+      conflicting.push('Both sides swept in the same session (neutral)');
+    } else if (params.hasBullishSweep) {
       liqScore = 75;
-      supporting.push('Bullish swing-low sweep and reclaim');
+      supporting.push('Session low-side sweep and reclaim');
     } else if (params.hasBearishSweep) {
       liqScore = -75;
-      conflicting.push('Bearish swing-high sweep and rejection');
+      conflicting.push('Session high-side sweep and rejection');
     }
   }
 
@@ -879,21 +911,11 @@ export function deriveStockAnalyticsFromCandles(params: {
     istDateISO
   });
 
-  const hasBullOB = activeOrderBlocks.some(o => o.direction === 'BULLISH_DEMAND' && o.status !== 'INVALIDATED');
-  const hasBearOB = activeOrderBlocks.some(o => o.direction === 'BEARISH_SUPPLY' && o.status !== 'INVALIDATED');
-  const hasBullSweep = liquidityLevels.some(l => l.isSwept && l.levelType.includes('LOW'));
-  const hasBearSweep = liquidityLevels.some(l => l.isSwept && l.levelType.includes('HIGH'));
-  const hasBOS = activeOrderBlocks.some(o => o.hasBreakOfStructure);
-
   const score = calculateMarketScore({
     changePercent,
     relativeVolume: strictRelVol,
     trend: trendRaw,
-    hasRecentBullishOB: hasBullOB,
-    hasRecentBearishOB: hasBearOB,
-    hasBullishSweep: hasBullSweep,
-    hasBearishSweep: hasBearSweep,
-    hasBOS,
+    ...structureInputs(activeOrderBlocks, liquidityLevels),
     hasHistoricalCandles: candles.length >= 5
   });
 
