@@ -738,6 +738,8 @@ export function StockChartWorkspace({
       },
       timeScale: {
         borderColor: '#1e293b',
+        // Price-axis width can settle after fitContent, especially on phones.
+        lockVisibleTimeRangeOnResize: true,
         timeVisible: isIntraday,
         secondsVisible: false,
         tickMarkFormatter: (time: Time) => {
@@ -831,9 +833,13 @@ export function StockChartWorkspace({
     if (!chart || !candleSeries || !hasCandles) return;
 
     const plan = computeCandleUpdatePlan(prevSeriesCandlesRef.current, chartSeries.candles);
-    const isNewChartKey = fittedChartKeyRef.current !== chartKey;
+    // The daily fallback can paint one frame before the requested series.
+    // Do not restore the fallback's transient range over the first broker fit.
+    const fitKey = isUpstoxMode && timeframe === '1D' && activeCandles !== liveCandles
+      ? chartKey + '_fallback' : chartKey;
+    const isNewChartKey = fittedChartKeyRef.current !== fitKey;
 
-    if (plan.type === 'UPDATE_LAST' || plan.type === 'APPEND_LAST') {
+    if (!isNewChartKey && (plan.type === 'UPDATE_LAST' || plan.type === 'APPEND_LAST')) {
       const idx = plan.index;
       const bar = chartSeries.candles[idx];
       candleSeries.update({
@@ -864,7 +870,7 @@ export function StockChartWorkspace({
         const lastSma50 = sma50Data[sma50Data.length - 1];
         sma50Series.update({ time: toChartTime(lastSma50.time), value: lastSma50.value });
       }
-    } else if (plan.type === 'SET_DATA') {
+    } else if (isNewChartKey || plan.type === 'SET_DATA') {
       const savedRange = !isNewChartKey ? chart.timeScale().getVisibleLogicalRange() : null;
 
       candleSeries.setData(
@@ -899,7 +905,7 @@ export function StockChartWorkspace({
 
       if (isNewChartKey) {
         chart.timeScale().fitContent();
-        fittedChartKeyRef.current = chartKey;
+        fittedChartKeyRef.current = fitKey;
       } else if (savedRange) {
         // When the 80-bar window rolls, logical indices shift. Follow the
         // newest bar at the live edge, otherwise keep a visible timestamp fixed.
@@ -916,7 +922,7 @@ export function StockChartWorkspace({
     }
 
     prevSeriesCandlesRef.current = chartSeries.candles.map(c => ({ ...c }));
-  }, [chartSeries, chartKey, hasCandles]);
+  }, [chartSeries, chartKey, hasCandles, activeCandles, liveCandles, isUpstoxMode, timeframe]);
 
   // 3. OVERLAY VISIBILITY TOGGLES (no chart recreation, zero viewport shift)
   useEffect(() => {
