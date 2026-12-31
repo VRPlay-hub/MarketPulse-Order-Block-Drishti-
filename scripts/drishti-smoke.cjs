@@ -23,7 +23,7 @@ const fixture = `
     const stock = {symbol:'RELIANCE',companyName:'Fixture',isDemoData:false,lastPrice:179,
       change:1,changePercent:1,relativeVolume:1,candles1D:dailyBars,liquidityLevels:[]};
     return <StockChartWorkspace stocks={[stock]} selectedSymbol="RELIANCE" onSelectSymbol={()=>{}}
-      marketSessionState="MARKET_OPEN" refreshIntervalSec={0} preferences={{timeframe:'15M'}}
+      marketSessionState="MARKET_OPEN" refreshIntervalSec={location.search === '?chart-auto' ? 5 : 0} preferences={{timeframe:'15M'}}
       onChartRateLimit={until=>window.testDeadline=until} />;
   }
   function Panel() {
@@ -33,7 +33,7 @@ const fixture = `
         saveIsolatedDiagnosticMode(next); setActive(next);
       }} onOpenImporter={()=>{}} onResetData={()=>{}} />;
   }
-  createRoot(document.getElementById('root')).render(location.search === '?chart' ? <ChartFixture/> : location.search ? <App/> : <Panel/>);
+  createRoot(document.getElementById('root')).render(location.search.startsWith('?chart') ? <ChartFixture/> : location.search ? <App/> : <Panel/>);
 `;
 
 async function main() {
@@ -109,6 +109,10 @@ async function main() {
             return fixtureBar(t,100+i);
           });
           if (!dailyView && chartStep === 'rollover') data.push(fixtureBar(opening+900,180));
+          if (chartStep === 'sessionOnly' && u.searchParams.has('baselineDate')) {
+            data.splice(0,79);
+            data[0] = fixtureBar(opening,181);
+          }
           return route.fulfill({json:{data,meta:{marketSessionState:'MARKET_OPEN',serverFetchedAtMs:await page.evaluate(()=>Date.now()),isDevelopingLastCandle:chartStep!=='waiting'}}});
         }
         if (u.pathname === '/api/market/auth/verify')
@@ -264,6 +268,21 @@ async function main() {
         assert(await page.evaluate(()=>window.testDeadline>Date.now()));
         assert.equal((await measure()).last,opening+900);
         await shot('preserved-chart');
+        chartStep='opening';
+        await page.clock.setSystemTime(new Date('2026-03-10T09:20:00+05:30'));
+        await page.goto(origin+'/fixture?chart-auto');
+        await waitChart('15M');
+        chartStep='sessionOnly';
+        await page.clock.fastForward(11000);
+        await page.waitForFunction(()=>window.fixtureChart.candleSeries.data().at(-1)?.close===181);
+        const retained = await measure();
+        assert.equal(retained.size,80);
+        assert.equal(retained.unique,80);
+        assert.equal(retained.fast,169.6);
+        assert.equal(retained.slow,154.54);
+        assert(requests.some(r=>r.includes('mode=incremental') && r.includes('baselineDate=2026-03-10')));
+        assert(!requests.some(r=>r.includes('baselineDate=') && (r.includes('mode=full') || r.includes('refresh=1'))));
+        console.log(label+' preserved 80 bars and recalculated both SMAs on session-only refresh');
         console.log(label+' passed chart switches, SMA values, 09:30 rollover and retained bars under 429');
         assert.deepEqual(errors, []);
         console.log(label + ' passed login, isolation, reload and simulated HTTP 429');

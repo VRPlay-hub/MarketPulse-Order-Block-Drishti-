@@ -309,6 +309,7 @@ export function createWorkerHandler(authOptions?: VerifyAuthOptions) {
 
             const result = await provider.getCandlesWithMeta(symbol, timeframe, count, {
               forceRefresh,
+              baselineDate: searchParams.get("baselineDate") ?? undefined,
               mode
             });
             return jsonResponse(request, env, {

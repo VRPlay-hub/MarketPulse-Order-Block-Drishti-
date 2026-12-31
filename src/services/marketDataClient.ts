@@ -430,6 +430,7 @@ export async function fetchMarketCandlesWithMeta(
   options: {
     forceRefresh?: boolean;
     mode?: 'full' | 'incremental';
+    baselineDate?: string;
     signal?: AbortSignal;
   } = {}
 ): Promise<CandlesWithMetaResult> {
@@ -439,6 +440,7 @@ export async function fetchMarketCandlesWithMeta(
     count: String(count)
   });
   if (options.mode) params.set('mode', options.mode);
+  if (options.baselineDate) params.set('baselineDate', options.baselineDate);
   if (options.forceRefresh) params.set('refresh', '1');
 
   const url = `/api/market/candles?${params.toString()}`;

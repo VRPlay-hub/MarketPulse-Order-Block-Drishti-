@@ -772,6 +772,8 @@ export type UpstoxErrorCode =
   | 'UPSTREAM_ERROR';
 
 export interface GetCandlesOptions {
+  /** The caller can merge session-only updates into its full intraday window. */
+  baselineDate?: string;
   forceRefresh?: boolean;
   mode?: 'full' | 'incremental';
 }
@@ -2916,8 +2918,11 @@ export class UpstoxMarketProvider implements IMarketDataProvider {
       let errorCode: CandleResponseMeta['errorCode'] | undefined;
       let retryAfterSeconds: number | undefined;
 
-      // Only download full historical range if missing (cold cache or new IST trading day), never on warm incremental ticks
-      const shouldFetchHistorical = !histFromCache && !(mode === 'incremental' && forceRefresh === false && histFromCache);
+      // Cold Workers need no historical request when the client already holds
+      // the full window for this session. Full loads and new dates still bootstrap.
+      const reuseClientHistory = mode === 'incremental' && isMarketOpen &&
+        !options.forceRefresh && options.baselineDate === istDateISO;
+      const shouldFetchHistorical = !histFromCache && !reuseClientHistory;
       let intraRespPromise: ReturnType<UpstoxMarketProvider['fetchDevelopingIntradayBars']>;
 
       if (shouldFetchHistorical) {
@@ -2988,7 +2993,7 @@ export class UpstoxMarketProvider implements IMarketDataProvider {
       const validation = validateMarketCandles(finalBars);
       const annotated = annotateDevelopingCandles(validation.sanitized, timeframe, now, session.state).slice(-safeCount);
 
-      let cacheTier: CandleResponseMeta['cacheTier'] = histFromCache
+      let cacheTier: CandleResponseMeta['cacheTier'] = histFromCache || reuseClientHistory
         ? intraRes.fromCache
           ? 'cached_developing'
           : 'live_developing'

@@ -238,6 +238,13 @@ export function StockChartWorkspace({
   isUpstoxModeRef.current = isUpstoxMode;
   const fullResetKeyRef = useRef(fullResetKey);
   fullResetKeyRef.current = fullResetKey;
+  // The hint is valid only for this exact series and a complete retained window.
+  // The server compares the last bar's IST date against its own trading date.
+  const baselineRef = useRef<string | undefined>(undefined);
+  baselineRef.current = seriesKey === fullResetKey && liveCandles && liveCandles.length >= 80 &&
+    isIntradayTimeframe(timeframe) && liveCandles.at(-1)!.timeUnix > 0
+      ? formatISTDateISO(liveCandles.at(-1)!.timeUnix * 1000)
+      : undefined;
   const chartKeyRef = useRef(chartKey);
   chartKeyRef.current = chartKey;
   const timeframeRef = useRef(timeframe);
@@ -351,6 +358,7 @@ export function StockChartWorkspace({
     try {
       const result = await fetchMarketCandlesWithMeta(targetSymbol, targetTimeframe, 80, {
         mode: opts.mode,
+        baselineDate: opts.mode === 'incremental' && !opts.forceRefresh ? baselineRef.current : undefined,
         forceRefresh: opts.forceRefresh,
         signal: controller.signal
       });

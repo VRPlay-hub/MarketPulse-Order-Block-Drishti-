@@ -868,12 +868,25 @@ test('Phase 10.2: split cache serves warm incremental 15M updates without re-fet
     assert.equal(histCalls, 1); // historical still cached!
     assert.equal(intraCalls, 3); // developing bar refreshed automatically!
 
+    // A fresh isolate receives a same-day hint from an already populated chart.
+    resetProviderTelemetryForTests();
+    const delta = await provider.getCandlesWithMeta('RELIANCE', '15M', 80, {
+      mode:'incremental', baselineDate:'2026-03-10'
+    });
+    assert.equal(delta.meta.historicalCached, false);
+    assert.equal(delta.meta.cacheTier, 'live_developing');
+    assert.equal(delta.candles.length, 1);
+    assert.equal(intraCalls, 4);
+    assert.equal(histCalls, 1);
+
     // 5. Advance to next IST trading day (Wednesday 2026-03-11 09:20 IST) -> stale session caches invalidated
     mockNowMs = Date.parse('2026-03-11T09:20:00+05:30');
-    const fifth = await provider.getCandlesWithMeta('RELIANCE', '15M', 80, { mode: 'incremental' });
+    const fifth = await provider.getCandlesWithMeta('RELIANCE', '15M', 80, {
+      mode: 'incremental', baselineDate:'2026-03-10'
+    });
     assert.equal(fifth.meta.historicalCached, false);
     assert.equal(histCalls, 2); // new day fetches fresh historical baseline
-    assert.equal(intraCalls, 4);
+    assert.equal(intraCalls, 5);
   } finally {
     Date.now = originalDateNow;
     globalThis.fetch = originalFetch;
