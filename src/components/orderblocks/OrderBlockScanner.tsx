@@ -13,7 +13,7 @@ export function OrderBlockScanner({ stocks, onSelectStock }: OrderBlockScannerPr
   const [statusFilter, setStatusFilter] = useState<string>('ALL');
   const [requireBOS, setRequireBOS] = useState<boolean>(false);
   const [minDisplacement, setMinDisplacement] = useState<number>(0);
-  const [selectedOBDetail, setSelectedOBDetail] = useState<OrderBlockZone | null>(null);
+  const [detailId, setDetailId] = useState<string | null>(null);
 
   // Aggregate all order blocks from the stocks
   const allOrderBlocks = useMemo(() => {
@@ -21,6 +21,8 @@ export function OrderBlockScanner({ stocks, onSelectStock }: OrderBlockScannerPr
       .filter(s => isStockEligibleForDeepAnalytics(s))
       .flatMap(s => s.activeOrderBlocks);
   }, [stocks]);
+
+  const selectedOBDetail = allOrderBlocks.find(ob => ob.id === detailId);
 
   // Filtered order blocks
   const filteredOBs = useMemo(() => {
@@ -228,7 +230,7 @@ export function OrderBlockScanner({ stocks, onSelectStock }: OrderBlockScannerPr
                   return (
                     <tr
                       key={ob.id}
-                      onClick={() => setSelectedOBDetail(ob)}
+                      onClick={() => setDetailId(ob.id)}
                       className="hover:bg-slate-800/40 transition-colors cursor-pointer"
                     >
                       <td className="py-2.5 px-3 font-bold text-white">
@@ -311,7 +313,7 @@ export function OrderBlockScanner({ stocks, onSelectStock }: OrderBlockScannerPr
                 <h3 className="font-bold text-white font-mono">{selectedOBDetail.symbol} {selectedOBDetail.direction}</h3>
               </div>
               <button
-                onClick={() => setSelectedOBDetail(null)}
+                onClick={() => setDetailId(null)}
                 className="text-slate-400 hover:text-white text-xs px-2 py-1 rounded bg-slate-900 border border-slate-800"
               >
                 Close
@@ -358,7 +360,7 @@ export function OrderBlockScanner({ stocks, onSelectStock }: OrderBlockScannerPr
               <button
                 onClick={() => {
                   onSelectStock(selectedOBDetail.symbol);
-                  setSelectedOBDetail(null);
+                  setDetailId(null);
                 }}
                 className="px-4 py-2 bg-sky-600 hover:bg-sky-500 text-white rounded text-xs font-semibold cursor-pointer"
               >

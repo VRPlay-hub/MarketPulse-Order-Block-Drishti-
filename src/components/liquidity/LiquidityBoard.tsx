@@ -93,7 +93,7 @@ export function LiquidityBoard({ stocks, onSelectStock }: LiquidityBoardProps) {
         const isUpstoxMode = stocks.some(s => s.isDemoData === false);
         const allUnavailable = isUpstoxMode && stocks.every(s => s.dataAvailable === false);
         const anyClosed = isUpstoxMode && stocks.some(s => s.feedStatus === 'MARKET_CLOSED');
-        const analyticsReady = stocks.filter(s => s.analyticsAvailable !== false).length;
+        const analyticsReady = stocks.filter(s => isStockEligibleForDeepAnalytics(s)).length;
 
         if (!isUpstoxMode) {
           return (
@@ -293,13 +293,13 @@ export function LiquidityBoard({ stocks, onSelectStock }: LiquidityBoardProps) {
                 const hasQuote = stock.dataAvailable !== false && stock.lastPrice > 0;
                 const hasAnalytics = stock.hasAnalytics;
                 const isExpanded = expandedSymbol === stock.symbol;
-                const sweeps = stock.liquidityLevels.filter(isSessionSweep);
+                const sweeps = hasAnalytics ? stock.liquidityLevels.filter(isSessionSweep) : [];
 
                 return (
                   <Fragment key={stock.symbol}>
                     <tr
                       className="hover:bg-slate-800/40 transition-colors cursor-pointer"
-                      onClick={() => setExpandedSymbol(isExpanded ? null : stock.symbol)}
+                      onClick={() => hasAnalytics && setExpandedSymbol(isExpanded ? null : stock.symbol)}
                     >
                       <td className="py-2.5 px-3 text-slate-400 font-bold">#{idx + 1}</td>
                       <td className="py-2.5 px-3 font-bold text-white">
@@ -363,7 +363,7 @@ export function LiquidityBoard({ stocks, onSelectStock }: LiquidityBoardProps) {
                         {hasAnalytics && stock.relativeVolume > 0 ? `${stock.relativeVolume}x` : <span className="text-slate-500">N/A</span>}
                       </td>
                       <td className="py-2.5 px-3">
-                        {sweeps.length > 0 ? (
+                        {!hasAnalytics ? 'N/A' : sweeps.length > 0 ? (
                           <span className="text-[11px] text-amber-400 font-medium">
                             {sweeps.length} Level{sweeps.length > 1 ? 's' : ''} Swept
                           </span>
@@ -383,7 +383,7 @@ export function LiquidityBoard({ stocks, onSelectStock }: LiquidityBoardProps) {
                           >
                             <Eye className="w-3.5 h-3.5" />
                           </button>
-                          {isExpanded ? (
+                          {!hasAnalytics ? null : isExpanded ? (
                             <ChevronUp className="w-3.5 h-3.5 text-slate-400" />
                           ) : (
                             <ChevronDown className="w-3.5 h-3.5 text-slate-400" />
@@ -393,7 +393,7 @@ export function LiquidityBoard({ stocks, onSelectStock }: LiquidityBoardProps) {
                     </tr>
 
                     {/* Expandable Breakdown Drawer */}
-                    {isExpanded && (
+                    {isExpanded && hasAnalytics && (
                       <tr className="bg-slate-950/90">
                         <td colSpan={9} className="p-4 border-b border-slate-800">
                           <div className="space-y-3 font-sans">

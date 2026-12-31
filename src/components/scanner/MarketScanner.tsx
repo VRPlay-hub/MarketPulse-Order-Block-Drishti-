@@ -44,7 +44,8 @@ export function MarketScanner({
   const [preset, setPreset] = useState<'ALL' | 'VOLUME_SURGE' | 'BULL_DEMAND' | 'BEAR_SUPPLY' | 'LIQ_SWEPT'>('ALL');
   const [sortField, setSortField] = useState<SortField>('changePercent');
   const [sortAsc, setSortAsc] = useState<boolean>(false);
-  const [selectedStockForDetail, setSelectedStockForDetail] = useState<StockQuote | null>(null);
+  const [detailSymbol, setDetailSymbol] = useState<string | null>(null);
+  const selectedStockForDetail = stocks.find(stock => stock.symbol === detailSymbol);
   const [addedToast, setAddedToast] = useState<string | null>(null);
 
   // Unique sectors
@@ -60,9 +61,8 @@ export function MarketScanner({
         stock.companyName.toLowerCase().includes(searchQuery.toLowerCase());
 
       const matchSector = selectedSector === 'ALL' || stock.sector === selectedSector;
-      const matchBias = selectedBias === 'ALL' || stock.bias === selectedBias;
-      const hasValidQuote = isQuoteEligibleForAnalytics(stock);
       const hasValidAnalytics = isStockEligibleForDeepAnalytics(stock);
+      const matchBias = selectedBias === 'ALL' || (hasValidAnalytics && stock.bias === selectedBias);
       const matchRelVol = minRelVol === 0 || (hasValidAnalytics && stock.relativeVolume >= minRelVol);
 
       // Preset filters
@@ -187,7 +187,7 @@ export function MarketScanner({
         const allUnavailable = isUpstoxMode && stocks.every(s => s.dataAvailable === false);
         const anyClosed = isUpstoxMode && stocks.some(s => s.feedStatus === 'MARKET_CLOSED');
         const anyStale = isUpstoxMode && stocks.some(s => s.feedStatus === 'STALE');
-        const analyticsReady = stocks.filter(s => s.analyticsAvailable !== false).length;
+        const analyticsReady = stocks.filter(s => isStockEligibleForDeepAnalytics(s)).length;
 
         if (!isUpstoxMode) {
           return (
@@ -437,7 +437,7 @@ export function MarketScanner({
               ) : (
                 filteredStocks.map((stock) => {
                   const hasQuote = stock.dataAvailable !== false && stock.lastPrice > 0;
-                  const hasAnalytics = hasQuote && stock.analyticsAvailable !== false;
+                  const hasAnalytics = isStockEligibleForDeepAnalytics(stock);
                   return (
                     <tr
                       key={stock.symbol}
@@ -445,7 +445,7 @@ export function MarketScanner({
                     >
                       <td className="py-2 px-3 font-bold text-white">
                         <button
-                          onClick={() => setSelectedStockForDetail(stock)}
+                          onClick={() => setDetailSymbol(stock.symbol)}
                           className="hover:text-sky-400 hover:underline cursor-pointer text-left"
                         >
                           {stock.symbol}
@@ -547,7 +547,7 @@ export function MarketScanner({
                   <p className="text-xs text-slate-400">{selectedStockForDetail.companyName}</p>
                 </div>
                 <button
-                  onClick={() => setSelectedStockForDetail(null)}
+                  onClick={() => setDetailSymbol(null)}
                   className="p-1 text-slate-400 hover:text-white rounded"
                   aria-label="Close drawer"
                 >
@@ -569,19 +569,20 @@ export function MarketScanner({
 
                 <div className="bg-slate-900/80 p-3 rounded border border-slate-800">
                   <span className="text-[11px] text-slate-400 font-mono">Normalized Strength Score</span>
-                  <div className={`text-lg font-bold font-mono tabular-nums ${selectedStockForDetail.analyticsAvailable !== false ? getScoreColorClass(selectedStockForDetail.score.totalScore) : 'text-slate-500'}`}>
-                    {selectedStockForDetail.analyticsAvailable !== false
+                  <div className={`text-lg font-bold font-mono tabular-nums ${isStockEligibleForDeepAnalytics(selectedStockForDetail) ? getScoreColorClass(selectedStockForDetail.score.totalScore) : 'text-slate-500'}`}>
+                    {isStockEligibleForDeepAnalytics(selectedStockForDetail)
                       ? `${selectedStockForDetail.score.totalScore > 0 ? '+' : ''}${selectedStockForDetail.score.totalScore}/100`
                       : 'N/A'}
                   </div>
                   <div className="text-xs text-slate-400 font-mono">
-                    {selectedStockForDetail.analyticsAvailable !== false
+                    {isStockEligibleForDeepAnalytics(selectedStockForDetail)
                       ? `Bias: ${selectedStockForDetail.bias}`
                       : (selectedStockForDetail.analyticsNotice || 'Historical candles unavailable')}
                   </div>
                 </div>
               </div>
 
+              {isStockEligibleForDeepAnalytics(selectedStockForDetail) && <>
               {/* Score Component Breakdown */}
               <div className="mt-5 space-y-2">
                 <h3 className="text-xs font-semibold text-slate-300 uppercase tracking-wide">Score Components</h3>
@@ -651,13 +652,14 @@ export function MarketScanner({
                   )}
                 </div>
               </div>
+              </>}
             </div>
 
             <div className="pt-6 border-t border-slate-800 flex gap-3">
               <button
                 onClick={() => {
                   onSelectStock(selectedStockForDetail.symbol);
-                  setSelectedStockForDetail(null);
+                  setDetailSymbol(null);
                 }}
                 className="flex-1 py-2 bg-sky-600 hover:bg-sky-500 text-white text-xs font-semibold rounded transition-colors cursor-pointer"
               >
