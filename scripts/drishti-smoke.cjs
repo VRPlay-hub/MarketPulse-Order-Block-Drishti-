@@ -224,6 +224,11 @@ async function main() {
         for (const tf of ['1D','15M']) {
           await button(tf).click();
           await waitChart(tf);
+          // Lightweight Charts applies fitContent on its next animation frame.
+          await page.waitForFunction(()=>{
+            const r=window.fixtureChart.chart.timeScale().getVisibleLogicalRange();
+            return r && r.from<2 && r.to>=78 && r.to<82;
+          });
           const m=await measure();
           assert(m.range.from < 2 && m.range.to >= 78 && m.range.to < 82, JSON.stringify(m));
           assert.equal(m.fast,169.5);
