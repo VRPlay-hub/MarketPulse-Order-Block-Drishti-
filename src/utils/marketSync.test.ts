@@ -314,3 +314,103 @@ test('Phase 10.2.1: 5s price + 10s candle resource budget keeps >=25% headroom o
   assert.equal(estOff.totalUpstoxCalls, 0);
 });
 
+test('Phase 11: intraday rollover accepts full revised OHLCV for newly closed 09:45 bar when prior isDeveloping=true', () => {
+  const now1000IST = Date.parse('2026-03-10T10:00:00+05:30');
+  const t0945 = Math.floor(Date.parse('2026-03-10T09:45:00+05:30') / 1000);
+  const t1000 = Math.floor(Date.parse('2026-03-10T10:00:00+05:30') / 1000);
+
+  // Prior cached 09:45 RELIANCE 15M bar still marked isDeveloping=true at rollover
+  const cached0945: OHLCVCandle = {
+    timestamp: '10 Mar 2026, 09:45:00',
+    timeUnix: t0945,
+    open: 1300,
+    high: 1310,
+    low: 1295,
+    close: 1306,
+    volume: 10000,
+    isDeveloping: true,
+    isComplete: false
+  };
+  // Authoritative correction changes ALL five fields (note open=1302 is inside new [1298, 1308])
+  const revised0945: OHLCVCandle = {
+    timestamp: '10 Mar 2026, 09:45:00',
+    timeUnix: t0945,
+    open: 1302,
+    high: 1308,
+    low: 1298,
+    close: 1304,
+    volume: 12500
+  };
+  const bar1000: OHLCVCandle = {
+    timestamp: '10 Mar 2026, 10:00:00',
+    timeUnix: t1000,
+    open: 1304,
+    high: 1307,
+    low: 1303,
+    close: 1305.5,
+    volume: 800
+  };
+
+  // Case 1: allowCompletedCorrection=true, WITH 10:00 bar present
+  const withNext = mergeCandlesPreserveCompleted(
+    [cached0945],
+    [revised0945, bar1000],
+    '15M',
+    { nowMs: now1000IST, sessionState: 'MARKET_OPEN', preserveDevelopingOpen: true, allowCompletedCorrection: true }
+  );
+  assert.equal(withNext.length, 2);
+  assert.equal(withNext[0].open, 1302);
+  assert.equal(withNext[0].high, 1308);
+  assert.equal(withNext[0].low, 1298);
+  assert.equal(withNext[0].close, 1304);
+  assert.equal(withNext[0].volume, 12500);
+  assert.equal(withNext[0].isDeveloping, false);
+  assert.equal(withNext[0].isComplete, true);
+  assert.equal(withNext[1].timeUnix, t1000);
+  assert.equal(withNext[1].open, 1304);
+  assert.equal(withNext[1].isDeveloping, true);
+
+  // Case 2: allowCompletedCorrection=true, WITHOUT 10:00 bar yet
+  const withoutNext = mergeCandlesPreserveCompleted(
+    [cached0945],
+    [revised0945],
+    '15M',
+    { nowMs: now1000IST, sessionState: 'MARKET_OPEN', preserveDevelopingOpen: true, allowCompletedCorrection: true }
+  );
+  assert.equal(withoutNext.length, 1);
+  assert.equal(withoutNext[0].open, 1302);
+  assert.equal(withoutNext[0].high, 1308);
+  assert.equal(withoutNext[0].low, 1298);
+  assert.equal(withoutNext[0].close, 1304);
+  assert.equal(withoutNext[0].volume, 12500);
+  assert.equal(withoutNext[0].isDeveloping, false);
+  assert.equal(withoutNext[0].isComplete, true);
+
+  // Case 3: still-developing bar (10:00 bar at 10:00 IST) preserves original open
+  const updated1000 = mergeCandlesPreserveCompleted(
+    withNext,
+    [{ ...bar1000, open: 1304.5, high: 1309, low: 1302, close: 1308, volume: 1500 }],
+    '15M',
+    { nowMs: now1000IST, sessionState: 'MARKET_OPEN', preserveDevelopingOpen: true, allowCompletedCorrection: true }
+  );
+  assert.equal(updated1000[1].open, 1304);
+  assert.equal(updated1000[1].high, 1309);
+  assert.equal(updated1000[1].low, 1302);
+  assert.equal(updated1000[1].close, 1308);
+  assert.equal(updated1000[1].volume, 1500);
+  assert.equal(updated1000[1].isDeveloping, true);
+
+  // Case 4: allowCompletedCorrection=false preserves existing sticky-developing semantics
+  const disabled = mergeCandlesPreserveCompleted(
+    [cached0945],
+    [revised0945],
+    '15M',
+    { nowMs: now1000IST, sessionState: 'MARKET_OPEN', preserveDevelopingOpen: true, allowCompletedCorrection: false }
+  );
+  assert.equal(disabled[0].open, 1300);
+  assert.equal(disabled[0].high, 1308);
+  assert.equal(disabled[0].low, 1298);
+  assert.equal(disabled[0].close, 1304);
+  assert.equal(disabled[0].volume, 12500);
+  assert.equal(disabled[0].isDeveloping, false);
+});
