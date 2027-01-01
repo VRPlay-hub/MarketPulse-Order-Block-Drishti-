@@ -364,7 +364,10 @@ export function mergeCandlesPreserveCompleted(
       continue;
     }
 
-    const developing = prev.isDeveloping === true || isCandleDeveloping(raw, timeframe, nowMs, sessionState);
+    const rawDeveloping = isCandleDeveloping(raw, timeframe, nowMs, sessionState);
+    const developing = isIntradayTimeframe(timeframe) && allowCompletedCorrection
+      ? rawDeveloping
+      : prev.isDeveloping === true || rawDeveloping;
     if (developing) {
       const open = preserveDevelopingOpen ? prev.open : raw.open;
       // Incoming broker candle is authoritative for high/low/close/volume; ensure invariant high/low still encloses open/close

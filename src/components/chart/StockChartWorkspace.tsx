@@ -24,9 +24,9 @@ import {
 import type { StockQuote, TimeFrame, OHLCVCandle } from '../../types/market.js';
 import {
   aggregateCandlesToTimeframe,
-  detectLiquidityLevels,
-  detectOrderBlocks
+  detectLiquidityLevels
 } from '../../utils/calculations.js';
+import { detectChartOrderBlocks } from './chartOrderBlocks.ts';
 import { resolveCanonicalSymbol } from '../../data/trackedUniverse.ts';
 import type { UserChartPreferences } from '../../services/persistenceService.ts';
 import {
@@ -635,17 +635,30 @@ export function StockChartWorkspace({
     return buildLightweightChartSeries(activeCandles, timeframe, [20, 50]);
   }, [activeCandles, timeframe]);
 
+  const latestCandle = activeCandles.length > 0 ? activeCandles[activeCandles.length - 1] : null;
+  const isStale = Boolean(
+    candleFetchError ||
+    cooldownRemainingSec > 0 ||
+    candleMeta?.developingBarStatus === 'UNAVAILABLE' ||
+    candleMeta?.cacheTier === 'stale_preserved' ||
+    currentStock?.feedStatus === 'STALE' ||
+    authExpiredActive
+  );
+  const awaitingSlot = !isStale && isUpstoxMode && isMarketOpen && latestCandle && candleMeta
+    ? awaitingIntradaySlot(timeframe, latestCandle.timeUnix, candleMeta.serverFetchedAtMs, candleMeta.marketSessionState)
+    : null;
+
   // Dynamically compute Order Blocks strictly on the active timeframe (tagging provisional vs confirmed)
   const activeOBs = useMemo(() => {
     if (!currentStock || activeCandles.length === 0) return [];
-    return detectOrderBlocks(activeCandles, {
+    return detectChartOrderBlocks(activeCandles, {
       symbol: currentStock.symbol,
       timeframe,
       zoneType: zoneBasis,
       displacementMultiplier: 1.4,
       requireBreakOfStructure: true
-    });
-  }, [activeCandles, currentStock, timeframe, zoneBasis]);
+    }, awaitingSlot);
+  }, [activeCandles, currentStock, timeframe, zoneBasis, awaitingSlot]);
 
   // Separate daily reference PDH/PDL levels from timeframe-specific intraday analytical swings
   const dailyReferenceLevels = useMemo(() => {
@@ -1075,22 +1088,10 @@ export function StockChartWorkspace({
 
   const hasQuote = currentStock.dataAvailable !== false && currentStock.lastPrice > 0;
   const hasAnalytics = hasQuote && currentStock.analyticsAvailable !== false;
-  const latestCandle = activeCandles.length > 0 ? activeCandles[activeCandles.length - 1] : null;
   const hasLtpCandleDiff = Boolean(
     hasQuote && latestCandle && Math.abs(currentStock.lastPrice - latestCandle.close) >= 0.01
   );
   const isDevelopingLast = Boolean(candleMeta?.isDevelopingLastCandle ?? latestCandle?.isDeveloping);
-  const isStale = Boolean(
-    candleFetchError ||
-    cooldownRemainingSec > 0 ||
-    candleMeta?.developingBarStatus === 'UNAVAILABLE' ||
-    candleMeta?.cacheTier === 'stale_preserved' ||
-    currentStock.feedStatus === 'STALE' ||
-    authExpiredActive
-  );
-  const awaitingSlot = !isStale && isUpstoxMode && isMarketOpen && latestCandle && candleMeta
-    ? awaitingIntradaySlot(timeframe, latestCandle.timeUnix, candleMeta.serverFetchedAtMs, candleMeta.marketSessionState)
-    : null;
   const refreshLabel =
     refreshIntervalSec > 0
       ? `Prices ${refreshIntervalSec}s • Candles ${effectiveCandleRefreshSec}s`
