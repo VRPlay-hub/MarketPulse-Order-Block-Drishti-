@@ -59,9 +59,9 @@ export function MarketScanner({
         stock.companyName.toLowerCase().includes(searchQuery.toLowerCase());
 
       const matchSector = selectedSector === 'ALL' || stock.sector === selectedSector;
-      const matchBias = selectedBias === 'ALL' || stock.bias === selectedBias;
       const hasValidQuote = isQuoteEligibleForAnalytics(stock);
       const hasValidAnalytics = isStockEligibleForDeepAnalytics(stock);
+      const matchBias = selectedBias === 'ALL' || (hasValidAnalytics && stock.bias === selectedBias);
       const matchRelVol = minRelVol === 0 || (hasValidAnalytics && stock.relativeVolume >= minRelVol);
 
       // Preset filters

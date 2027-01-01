@@ -1,0 +1,244 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import type { OHLCVCandle, StockQuote } from '../types/market.ts';
+import {
+  aggregateCandlesToTimeframe,
+  calculateMarketScore,
+  calculateStrictRelativeVolume,
+  deriveStockAnalyticsFromCandles,
+  detectLiquidityLevels,
+  detectOrderBlocks,
+  resolveDailyReferenceCandles
+} from './calculations.ts';
+import { calculateATR } from './backtestEngine.ts';
+import {
+  buildLightweightChartSeries,
+  isQuoteEligibleForAnalytics,
+  isStockEligibleForDeepAnalytics
+} from './marketFormat.ts';
+import { detectChartOrderBlocks } from '../components/chart/chartOrderBlocks.ts';
+import { awaitingIntradaySlot } from './marketSync.ts';
+
+function dayCandle(dateISO: string, open: number, high: number, low: number, close: number, volume = 1000): OHLCVCandle {
+  return {
+    timestamp: dateISO,
+    timeUnix: Math.floor(Date.parse(`${dateISO}T00:00:00+05:30`) / 1000),
+    open,
+    high,
+    low,
+    close,
+    volume
+  };
+}
+
+function intraCandle(iso: string, open: number, high: number, low: number, close: number, volume = 1000, developing = false): OHLCVCandle {
+  return {
+    timestamp: iso.replace('T', ' '),
+    timeUnix: Math.floor(Date.parse(`${iso}+05:30`) / 1000),
+    open,
+    high,
+    low,
+    close,
+    volume,
+    isDeveloping: developing,
+    isComplete: !developing
+  };
+}
+
+test('SMA20 and SMA50 match independent hand-calculated closing means', () => {
+  const baseMs = Date.parse('2026-01-01T00:00:00+05:30');
+  const bars: OHLCVCandle[] = Array.from({ length: 55 }, (_, i) => {
+    const close = 100 + i;
+    const d = new Date(baseMs + i * 86400 * 1000).toISOString().slice(0, 10);
+    return dayCandle(d, close, close + 1, close - 1, close, 1000);
+  });
+
+  const series = buildLightweightChartSeries(bars, '1D', [20, 50]);
+  assert.equal(series.smas[20].length, 36);
+  assert.equal(series.smas[20][0].value, 109.5); // mean(100..119)
+  assert.equal(series.smas[20].at(-1)?.value, 144.5); // mean(135..154)
+  assert.equal(series.smas[50].length, 6);
+  assert.equal(series.smas[50][0].value, 124.5); // mean(100..149)
+  assert.equal(series.smas[50].at(-1)?.value, 129.5); // mean(105..154)
+});
+
+test('ATR(3) matches hand-calculated TR and Wilder smoothing', () => {
+  const bars = [
+    dayCandle('2026-03-01', 101, 105, 100, 102), // TR = 5 -> avg 5.00
+    dayCandle('2026-03-02', 109, 112, 108, 110), // TR = max(4, |112-102|=10, |108-102|=6) = 10 -> avg 7.50
+    dayCandle('2026-03-03', 105, 107, 101, 104), // TR = max(6, |107-110|=3, |101-110|=9) = 9 -> SMA3 8.00
+    dayCandle('2026-03-04', 104, 108, 102, 106)  // TR = max(6, |108-104|=4, |102-104|=2) = 6 -> (8*2+6)/3 = 7.33
+  ];
+  assert.deepEqual(calculateATR(bars, 3), [5, 7.5, 8, 7.33]);
+});
+
+test('strict relative volume handles valid, zero, and missing baselines', () => {
+  assert.equal(calculateStrictRelativeVolume(1500, 1000), 1.5);
+  assert.equal(calculateStrictRelativeVolume(0, 1000), 0);
+  assert.equal(calculateStrictRelativeVolume(1000, 0), null);
+  assert.equal(calculateStrictRelativeVolume(null, 1000), null);
+  assert.equal(calculateStrictRelativeVolume(1000, undefined), null);
+});
+
+test('Order block wick-through reclaiming inside zone marks MITIGATED (not FRESH) for bull and bear', () => {
+  // Bullish OB at index 2: open=102, close=100, high=103, low=100, MT=101.5
+  const bullBase = [
+    dayCandle('2026-03-01', 100, 101, 99.5, 100.5, 1000),
+    dayCandle('2026-03-02', 100.5, 102, 100, 101.5, 1000),
+    dayCandle('2026-03-03', 102, 103, 100, 100.2, 1000), // bearish OB [100, 103], MT=101.5
+    dayCandle('2026-03-04', 100.2, 111, 100.1, 110.2, 2000), // +10 body displacement, BOS > 103
+    dayCandle('2026-03-05', 110, 112, 108, 111, 1000) // FVG [103, 108] size 5
+  ];
+
+  // Wick pierces below low=100 to 98, reclaims and closes at 101.5 (>= low, not invalidated)
+  const bullWickThrough = [
+    ...bullBase,
+    dayCandle('2026-03-06', 104, 104.5, 98, 101.5, 1200)
+  ];
+  const [bullZone] = detectOrderBlocks(bullWickThrough, { symbol: 'TEST', timeframe: '1D', displacementMultiplier: 1.4 });
+  assert.equal(bullZone.direction, 'BULLISH_DEMAND');
+  assert.deepEqual(bullZone.fairValueGap, { low: 103, high: 108, size: 5 });
+  assert.equal(bullZone.retestCount, 1);
+  assert.equal(bullZone.status, 'MITIGATED');
+
+  // Bearish OB mirror: high=102, low=99, MT=100.5; later wick spikes above 102 to 104 and closes inside at 100.5
+  const bearWickThrough = bullWickThrough.map(c => ({
+    ...c,
+    open: 202 - c.open,
+    close: 202 - c.close,
+    high: 202 - c.low,
+    low: 202 - c.high
+  }));
+  const [bearZone] = detectOrderBlocks(bearWickThrough, { symbol: 'TEST', timeframe: '1D', displacementMultiplier: 1.4 });
+  assert.equal(bearZone.direction, 'BEARISH_SUPPLY');
+  assert.deepEqual(bearZone.fairValueGap, { low: 94, high: 99, size: 5 });
+  assert.equal(bearZone.retestCount, 1);
+  assert.equal(bearZone.status, 'MITIGATED');
+
+  // Close strictly below Bull OB low -> INVALIDATED (omitted)
+  const bullInvalidated = [...bullBase, dayCandle('2026-03-06', 102, 102.5, 98, 99, 1200)];
+  assert.equal(detectOrderBlocks(bullInvalidated, { symbol: 'TEST', timeframe: '1D', displacementMultiplier: 1.4 }).length, 0);
+});
+
+test('Order block chart wrapper preserves PROV on missing next slot and keeps confirmed older bar intact', () => {
+  const series = [
+    intraCandle('2026-03-10T09:15:00', 100, 101, 99.5, 100.5),
+    intraCandle('2026-03-10T09:30:00', 100.5, 101.5, 100, 101),
+    intraCandle('2026-03-10T09:45:00', 101, 101.5, 99.5, 100),
+    intraCandle('2026-03-10T10:00:00', 100, 109, 99.8, 108.5),
+    intraCandle('2026-03-10T10:15:00', 108.5, 109.5, 107.5, 109)
+  ];
+  const checkedMs = Date.parse('2026-03-10T10:30:10+05:30');
+  const awaiting = awaitingIntradaySlot('15M', series.at(-1)!.timeUnix, checkedMs, 'MARKET_OPEN');
+  assert.equal(awaiting, '10:30');
+  const [zone] = detectChartOrderBlocks(series, { symbol: 'REL', timeframe: '15M', displacementMultiplier: 1.4 }, awaiting);
+  // Zone relies on 09:45/10:00, not last bar 10:15 -> remains CONFIRMED
+  assert.equal(zone.confirmationStatus, 'CONFIRMED');
+});
+
+test('Liquidity distinguishes sweep vs touch and handles weekend/holiday PDH/PDL IST dates', () => {
+  // Swing high at index 2 (110): exact touch at 110 is NOT swept; break/close above is NOT swept; wick above + close below IS swept
+  const swingTouch = [
+    dayCandle('2026-03-01', 100, 104, 99, 103),
+    dayCandle('2026-03-02', 103, 107, 102, 106),
+    dayCandle('2026-03-03', 106, 110, 105, 108), // SH=110
+    dayCandle('2026-03-04', 108, 109, 104, 105),
+    dayCandle('2026-03-05', 105, 110, 104, 107)  // exact touch at 110
+  ];
+  const shTouch = detectLiquidityLevels(swingTouch, 'T', 0.15, { includePrevBarAsPD: false }).find(l => l.levelType === 'SWING_HIGH');
+  assert.equal(shTouch?.isSwept, false);
+
+  const swingBreak = [...swingTouch.slice(0, 4), dayCandle('2026-03-05', 105, 112, 104, 111)];
+  const shBreak = detectLiquidityLevels(swingBreak, 'T', 0.15, { includePrevBarAsPD: false }).find(l => l.levelType === 'SWING_HIGH');
+  assert.equal(shBreak?.isSwept, false);
+
+  const swingSweep = [...swingTouch.slice(0, 4), dayCandle('2026-03-05', 105, 112, 104, 109)];
+  const shSweep = detectLiquidityLevels(swingSweep, 'T', 0.15, { includePrevBarAsPD: false }).find(l => l.levelType === 'SWING_HIGH');
+  assert.equal(shSweep?.isSwept, true);
+
+  // Weekend + holiday gap: Fri 2026-03-06 -> Mon 2026-03-09 (open, no Monday bar yet)
+  const dailyFri = [
+    dayCandle('2026-03-04', 100, 103, 99, 102),
+    dayCandle('2026-03-05', 102, 105, 101, 104),
+    dayCandle('2026-03-06', 104, 108, 103, 107)
+  ];
+  const refOpenNoBar = resolveDailyReferenceCandles(dailyFri, {
+    sessionState: 'MARKET_OPEN',
+    istDateISO: '2026-03-09'
+  });
+  assert.equal(refOpenNoBar.prevDayDateISO, '2026-03-06');
+  assert.equal(refOpenNoBar.canEvaluateSweep, false);
+
+  // Holiday gap: Wed 2026-03-11 -> Fri 2026-03-13 (Thu 2026-03-12 closed)
+  const dailyHoliday = [
+    dayCandle('2026-03-10', 100, 102, 99, 101),
+    dayCandle('2026-03-11', 101, 109, 100, 108),
+    dayCandle('2026-03-13', 108, 110, 106, 107) // sweeps Wed high 109
+  ];
+  const pd = detectLiquidityLevels(dailyHoliday, 'T', 0.15, {
+    includePrevBarAsPD: true,
+    sessionState: 'MARKET_OPEN',
+    istDateISO: '2026-03-13'
+  });
+  const pdh = pd.find(l => l.levelType === 'PREV_DAY_HIGH');
+  assert.equal(pdh?.price, 109);
+  assert.equal(pdh?.timestamp, '2026-03-11');
+  assert.equal(pdh?.isSwept, true);
+});
+
+test('Score components, clamping, completeness, eligibility, and timeframe separation match hand calculations', () => {
+  const full = calculateMarketScore({
+    changePercent: 2.5,
+    relativeVolume: 1.5,
+    trend: 'STRONG_UP',
+    hasRecentBullishOB: true,
+    hasRecentBearishOB: false,
+    hasBullishSweep: true,
+    hasBearishSweep: false,
+    hasBOS: true,
+    hasHistoricalCandles: true
+  });
+  // 50*0.25 + 80*0.20 + 100*0.20 + 90*0.15 + 85*0.10 + 75*0.10 = 78
+  assert.equal(full.totalScore, 78);
+  assert.equal(full.direction, 'BULLISH');
+  assert.equal(full.dataCompleteness, 100);
+
+  // Partial score currently divides by totalWeight (1.0), not availableWeight (0.25)
+  const partial = calculateMarketScore({
+    changePercent: 12, // clamped to +5 -> momentum=100
+    relativeVolume: null,
+    trend: null,
+    hasRecentBullishOB: false,
+    hasRecentBearishOB: false,
+    hasBullishSweep: false,
+    hasBearishSweep: false,
+    hasBOS: false,
+    hasHistoricalCandles: false
+  });
+  assert.equal(partial.momentumComponent, 100);
+  assert.equal(partial.totalScore, 25);
+  assert.equal(partial.dataCompleteness, 25);
+
+  // Eligibility rejects stale and unavailable stocks
+  const baseStock = {
+    symbol: 'RELIANCE',
+    lastPrice: 1200,
+    dataAvailable: true,
+    analyticsAvailable: true,
+    feedStatus: 'LIVE',
+    isDemoData: false
+  } as StockQuote;
+  assert.equal(isQuoteEligibleForAnalytics(baseStock), true);
+  assert.equal(isStockEligibleForDeepAnalytics(baseStock), true);
+  assert.equal(isStockEligibleForDeepAnalytics({ ...baseStock, feedStatus: 'STALE' }), false);
+  assert.equal(isStockEligibleForDeepAnalytics({ ...baseStock, dataAvailable: false }), false);
+  assert.equal(isStockEligibleForDeepAnalytics({ ...baseStock, analyticsAvailable: false }), false);
+
+  // Timeframe separation: daily scanner produces 1D OBs; daily->intraday aggregation returns []
+  const dailyBars = Array.from({ length: 6 }, (_, i) => dayCandle(`2026-03-0${i + 1}`, 100 + i, 102 + i, 99 + i, 101 + i));
+  const derived = deriveStockAnalyticsFromCandles({ symbol: 'REL', currentVolume: 1000, changePercent: 1, candles: dailyBars });
+  assert.ok(derived.activeOrderBlocks.every(ob => ob.timeframe === '1D'));
+  assert.deepEqual(aggregateCandlesToTimeframe(dailyBars, '15M'), []);
+  assert.deepEqual(aggregateCandlesToTimeframe(dailyBars, '1H'), []);
+  assert.deepEqual(aggregateCandlesToTimeframe(dailyBars, '4H'), []);
+});
