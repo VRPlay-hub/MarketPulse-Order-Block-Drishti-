@@ -27,6 +27,7 @@ import {
   detectLiquidityLevels
 } from '../../utils/calculations.js';
 import { detectChartOrderBlocks } from './chartOrderBlocks.ts';
+import { buildChartFreshnessSummary } from './candleFreshness.ts';
 import { resolveCanonicalSymbol } from '../../data/trackedUniverse.ts';
 import type { UserChartPreferences } from '../../services/persistenceService.ts';
 import {
@@ -647,6 +648,10 @@ export function StockChartWorkspace({
   const awaitingSlot = !isStale && isUpstoxMode && isMarketOpen && latestCandle && candleMeta
     ? awaitingIntradaySlot(timeframe, latestCandle.timeUnix, candleMeta.serverFetchedAtMs, candleMeta.marketSessionState)
     : null;
+  const freshness = useMemo(
+    () => buildChartFreshnessSummary({ meta: candleMeta, awaitingSlot, isStale }),
+    [candleMeta, awaitingSlot, isStale]
+  );
 
   // Dynamically compute Order Blocks strictly on the active timeframe (tagging provisional vs confirmed)
   const activeOBs = useMemo(() => {
@@ -1386,6 +1391,13 @@ export function StockChartWorkspace({
               {awaitingSlot && <span className="text-amber-300">The last bar may still change. </span>}
               {chartSeries.candles.length} {timeframe} bars
               {latestCandle?.timestamp ? ` • Broker bar: ${latestCandle.timestamp}${isIntraday ? ' IST' : ''}` : ''}
+              {isUpstoxMode && (
+                <span className="text-slate-400" title={freshness.brokerDelayNote}>
+                  {` • Source: ${freshness.sourceLabel} (fetched ${freshness.upstreamTimeLabel})`}
+                  {freshness.probeLabel ? ` • ${freshness.probeLabel}` : ''}
+                  {awaitingSlot && freshness.awaitingElapsedLabel ? ` • +${freshness.awaitingElapsedLabel} awaiting ${awaitingSlot} IST` : ''}
+                </span>
+              )}
               {lastChartRefreshIST ? ` • Checked: ${lastChartRefreshIST}` : ''}
             </span>
           </div>

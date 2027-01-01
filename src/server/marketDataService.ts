@@ -39,6 +39,7 @@ export const DEMO_DATA_NOTICE = 'DEMO DATA — NOT LIVE MARKET DATA';
 export interface CacheEntry<T> {
   value: T;
   expiresAt: number;
+  storedAtMs?: number;
 }
 
 export interface CacheStats {
@@ -52,7 +53,7 @@ export class MarketCacheManager {
   private hits: number = 0;
   private misses: number = 0;
 
-  get<T>(key: string): T | null {
+  getEntry<T>(key: string): CacheEntry<T> | null {
     const entry = this.cache.get(key);
     if (!entry) {
       this.misses++;
@@ -66,21 +67,33 @@ export class MarketCacheManager {
     }
 
     this.hits++;
-    return entry.value as T;
+    return entry as CacheEntry<T>;
   }
 
-  peek<T>(key: string): T | null {
+  get<T>(key: string): T | null {
+    const entry = this.getEntry<T>(key);
+    return entry ? entry.value : null;
+  }
+
+  peekEntry<T>(key: string): CacheEntry<T> | null {
     const entry = this.cache.get(key);
     if (!entry || Date.now() > entry.expiresAt) {
       return null;
     }
-    return entry.value as T;
+    return entry as CacheEntry<T>;
+  }
+
+  peek<T>(key: string): T | null {
+    const entry = this.peekEntry<T>(key);
+    return entry ? entry.value : null;
   }
 
   set<T>(key: string, value: T, ttlSeconds: number): void {
+    const nowMs = Date.now();
     this.cache.set(key, {
       value,
-      expiresAt: Date.now() + ttlSeconds * 1000
+      expiresAt: nowMs + ttlSeconds * 1000,
+      storedAtMs: nowMs
     });
   }
 
@@ -790,6 +803,13 @@ export interface CandleResponseMeta {
   latestCandleTimestampIST: string | null;
   serverFetchedAtIST: string;
   serverFetchedAtMs: number;
+  /** Actual time displayed candle data was fetched from upstream (retained across cache hits/stale fallbacks; null if unknown). */
+  upstreamFetchedAtIST?: string | null;
+  upstreamFetchedAtMs?: number | null;
+  /** Result and timestamp of the last developing intraday probe (distinguishes empty/error probes from displayed bars). */
+  intradayProbeStatus?: 'DATA' | 'EMPTY' | 'CACHE' | 'STALE' | 'ERROR' | 'SKIPPED' | null;
+  intradayProbeAtIST?: string | null;
+  intradayProbeAtMs?: number | null;
   cacheTier: 'live_developing' | 'cached_developing' | 'cached_historical' | 'full_fetch' | 'stale_preserved' | 'demo' | 'unavailable';
   historicalCached: boolean;
   staleWarning?: string;
@@ -1287,6 +1307,8 @@ export class DemonstrationMarketProvider implements IMarketDataProvider {
         latestCandleTimestampIST: last?.timestamp ?? null,
         serverFetchedAtIST: formatISTTimestamp(now),
         serverFetchedAtMs: now,
+        upstreamFetchedAtIST: null,
+        upstreamFetchedAtMs: null,
         cacheTier: 'demo',
         historicalCached: true
       }
@@ -2307,14 +2329,19 @@ export class UpstoxMarketProvider implements IMarketDataProvider {
   private async fetchHistoricalDailyCandles(symbol: string, count = 80): Promise<{
     candles: OHLCVCandle[];
     fromCache: boolean;
+    upstreamFetchedAtMs: number | null;
     error?: { code: UpstoxErrorCode; message: string; retryAfterSeconds?: number | null };
   }> {
     const canonical = resolveCanonicalSymbol(symbol);
     const session = getMarketSessionInfo();
     const cacheKey = getDailyCandleCacheKey(canonical, session.istDateISO);
-    const cached = globalMarketCache.get<OHLCVCandle[]>(cacheKey);
-    if (cached && cached.length > 0) {
-      return { candles: cached, fromCache: true };
+    const cachedEntry = globalMarketCache.getEntry<OHLCVCandle[]>(cacheKey);
+    if (cachedEntry && cachedEntry.value.length > 0) {
+      return {
+        candles: cachedEntry.value,
+        fromCache: true,
+        upstreamFetchedAtMs: cachedEntry.storedAtMs ?? null
+      };
     }
 
     const ttlSeconds = session.isOpen
@@ -2332,10 +2359,12 @@ export class UpstoxMarketProvider implements IMarketDataProvider {
         return {
           candles: [],
           fromCache: false,
+          upstreamFetchedAtMs: null,
           error: { code: resp.code, message: resp.error, retryAfterSeconds: resp.retryAfterSeconds }
         };
       }
 
+      const fetchedAtMs = Date.now();
       const rawCandles: [string, number, number, number, number, number][] = resp.json?.data?.candles || [];
       const parsed = rawCandles
         .map(row => parseUpstoxCandleRow(row, false))
@@ -2347,17 +2376,18 @@ export class UpstoxMarketProvider implements IMarketDataProvider {
         globalMarketCache.set(cacheKey, validation.sanitized, ttlSeconds);
         // Keep legacy cache key synced for compatibility with diagnostics/tests checking peeks
         globalMarketCache.set(`upstox_v3_daily_candles_${canonical}`, validation.sanitized, ttlSeconds);
-        return { candles: validation.sanitized, fromCache: false };
+        return { candles: validation.sanitized, fromCache: false, upstreamFetchedAtMs: fetchedAtMs };
       }
       return {
         candles: [],
         fromCache: false,
+        upstreamFetchedAtMs: fetchedAtMs,
         error: { code: 'EMPTY_RESPONSE', message: 'No valid historical daily candles returned by Upstox v3.' }
       };
     } catch (err) {
       const msg = err instanceof Error ? redactSecret(err.message, this.accessToken) : String(err);
       console.warn(`Upstox v3 daily candle fetch failed for ${canonical}:`, msg);
-      return { candles: [], fromCache: false, error: { code: 'UPSTREAM_ERROR', message: msg } };
+      return { candles: [], fromCache: false, upstreamFetchedAtMs: null, error: { code: 'UPSTREAM_ERROR', message: msg } };
     }
   }
 
@@ -2381,6 +2411,7 @@ export class UpstoxMarketProvider implements IMarketDataProvider {
   ): Promise<{
     candles: OHLCVCandle[];
     fromCache: boolean;
+    upstreamFetchedAtMs: number | null;
     error?: { code: UpstoxErrorCode; message: string; retryAfterSeconds?: number | null };
   }> {
     const unitKey = unitPath.replace('/', '_');
@@ -2389,9 +2420,13 @@ export class UpstoxMarketProvider implements IMarketDataProvider {
     const cacheKey = `upstox_v3_intra_${canonical}_${unitKey}_${istDateISO}_${bucket}`;
 
     if (!forceRefresh) {
-      const cached = globalMarketCache.get<OHLCVCandle[]>(cacheKey);
-      if (cached) {
-        return { candles: cached, fromCache: true };
+      const cachedEntry = globalMarketCache.getEntry<OHLCVCandle[]>(cacheKey);
+      if (cachedEntry) {
+        return {
+          candles: cachedEntry.value,
+          fromCache: true,
+          upstreamFetchedAtMs: cachedEntry.storedAtMs ?? null
+        };
       }
     }
 
@@ -2400,14 +2435,16 @@ export class UpstoxMarketProvider implements IMarketDataProvider {
     const resp = await this.fetchJsonWithHandling(intradayUrl);
 
     if (!resp.ok) {
-      const stale = globalMarketCache.peek<OHLCVCandle[]>(cacheKey);
+      const staleEntry = globalMarketCache.peekEntry<OHLCVCandle[]>(cacheKey);
       return {
-        candles: stale || [],
-        fromCache: Boolean(stale),
+        candles: staleEntry ? staleEntry.value : [],
+        fromCache: Boolean(staleEntry),
+        upstreamFetchedAtMs: staleEntry?.storedAtMs ?? null,
         error: { code: resp.code, message: resp.error, retryAfterSeconds: resp.retryAfterSeconds }
       };
     }
 
+    const fetchedAtMs = Date.now();
     const rows: [string, number, number, number, number, number][] = resp.json?.data?.candles || [];
     const parsed = rows
       .map(row => parseUpstoxCandleRow(row, true))
@@ -2420,7 +2457,7 @@ export class UpstoxMarketProvider implements IMarketDataProvider {
       if (!isMarketOpen) {
         globalMarketCache.set(cacheKey, parsed, 5);
       }
-      return { candles: [], fromCache: false };
+      return { candles: [], fromCache: false, upstreamFetchedAtMs: fetchedAtMs };
     }
 
     const ttl = isMarketOpen
@@ -2429,7 +2466,7 @@ export class UpstoxMarketProvider implements IMarketDataProvider {
       ? 5
       : CACHE_TTL_SECONDS.DEVELOPING_CLOSED;
     globalMarketCache.set(cacheKey, parsed, ttl);
-    return { candles: parsed, fromCache: false };
+    return { candles: parsed, fromCache: false, upstreamFetchedAtMs: fetchedAtMs };
   }
 
   private isManualRefreshRateLimited(symbol: string, timeframe: TimeFrame): number | null {
@@ -2686,6 +2723,8 @@ export class UpstoxMarketProvider implements IMarketDataProvider {
             latestCandleTimestampIST: null,
             serverFetchedAtIST: formatISTTimestamp(now),
             serverFetchedAtMs: now,
+            upstreamFetchedAtIST: null,
+            upstreamFetchedAtMs: null,
             cacheTier: 'unavailable',
             historicalCached: false,
             staleWarning: 'UPSTOX_ACCESS_TOKEN is not configured on the server (MARKET_DATA_PROVIDER=upstox).',
@@ -2712,11 +2751,30 @@ export class UpstoxMarketProvider implements IMarketDataProvider {
       }
     }
 
+    const classifyIntradayProbe = (intraRes: {
+      candles: OHLCVCandle[];
+      fromCache: boolean;
+      upstreamFetchedAtMs: number | null;
+      error?: { code: UpstoxErrorCode; message: string; retryAfterSeconds?: number | null };
+    }): { status: NonNullable<CandleResponseMeta['intradayProbeStatus']>; atMs: number | null } => {
+      if (intraRes.error) {
+        return intraRes.candles.length > 0
+          ? { status: 'STALE', atMs: intraRes.upstreamFetchedAtMs }
+          : { status: 'ERROR', atMs: null };
+      }
+      if (intraRes.fromCache) return { status: 'CACHE', atMs: intraRes.upstreamFetchedAtMs };
+      if (intraRes.candles.length > 0) return { status: 'DATA', atMs: intraRes.upstreamFetchedAtMs };
+      return { status: 'EMPTY', atMs: intraRes.upstreamFetchedAtMs };
+    };
+
     const buildMeta = (
       candles: OHLCVCandle[],
       params: {
         cacheTier: CandleResponseMeta['cacheTier'];
         historicalCached: boolean;
+        upstreamFetchedAtMs?: number | null;
+        intradayProbeStatus?: CandleResponseMeta['intradayProbeStatus'];
+        intradayProbeAtMs?: number | null;
         staleWarning?: string;
         errorCode?: CandleResponseMeta['errorCode'];
         retryAfterSeconds?: number;
@@ -2724,6 +2782,15 @@ export class UpstoxMarketProvider implements IMarketDataProvider {
     ): CandleResponseMeta => {
       const last = candles[candles.length - 1];
       const developing = Boolean(last?.isDeveloping);
+      const checkedAtMs = Date.now();
+      const upstreamMs =
+        typeof params.upstreamFetchedAtMs === 'number' && Number.isFinite(params.upstreamFetchedAtMs)
+          ? params.upstreamFetchedAtMs
+          : null;
+      const probeMs =
+        typeof params.intradayProbeAtMs === 'number' && Number.isFinite(params.intradayProbeAtMs)
+          ? params.intradayProbeAtMs
+          : null;
       return {
         symbol: canonical,
         timeframe,
@@ -2734,8 +2801,13 @@ export class UpstoxMarketProvider implements IMarketDataProvider {
         developingBarStatus: !last ? 'UNAVAILABLE' : developing ? 'DEVELOPING' : 'CONFIRMED',
         latestCandleTimeUnix: last?.timeUnix ?? null,
         latestCandleTimestampIST: last?.timestamp ?? null,
-        serverFetchedAtIST: formatISTTimestamp(Date.now()),
-        serverFetchedAtMs: Date.now(),
+        serverFetchedAtIST: formatISTTimestamp(checkedAtMs),
+        serverFetchedAtMs: checkedAtMs,
+        upstreamFetchedAtIST: upstreamMs !== null ? formatISTTimestamp(upstreamMs) : null,
+        upstreamFetchedAtMs: upstreamMs,
+        intradayProbeStatus: params.intradayProbeStatus ?? null,
+        intradayProbeAtIST: probeMs !== null ? formatISTTimestamp(probeMs) : null,
+        intradayProbeAtMs: probeMs,
         cacheTier: params.cacheTier,
         historicalCached: params.historicalCached,
         staleWarning: params.staleWarning,
@@ -2753,10 +2825,15 @@ export class UpstoxMarketProvider implements IMarketDataProvider {
         const histRes = await this.fetchHistoricalDailyCandles(canonical, Math.max(safeCount, 80));
         let baseBars = histRes.candles;
         let cacheTier: CandleResponseMeta['cacheTier'] = histRes.fromCache ? 'cached_historical' : 'full_fetch';
+        let upstreamFetchedAtMs: number | null = histRes.upstreamFetchedAtMs;
         let staleWarning: string | undefined;
         let errorCode: CandleResponseMeta['errorCode'] | undefined = histRes.error?.code;
         let retryAfterSeconds: number | undefined = histRes.error?.retryAfterSeconds ?? undefined;
 
+        let intradayProbe: { status: NonNullable<CandleResponseMeta['intradayProbeStatus']>; atMs: number | null } = {
+          status: 'SKIPPED',
+          atMs: null
+        };
         if (isMarketOpen || forceRefresh) {
           const intraRes = await this.fetchDevelopingIntradayBars(
             canonical,
@@ -2765,6 +2842,7 @@ export class UpstoxMarketProvider implements IMarketDataProvider {
             session.state,
             forceRefresh
           );
+          intradayProbe = classifyIntradayProbe(intraRes);
           if (intraRes.candles.length > 0) {
             const devDaily = deriveDevelopingDailyCandleFromIntraday(
               intraRes.candles,
@@ -2779,13 +2857,19 @@ export class UpstoxMarketProvider implements IMarketDataProvider {
                 preserveDevelopingOpen: true
               });
               cacheTier = intraRes.fromCache ? 'cached_developing' : 'live_developing';
+              upstreamFetchedAtMs = intraRes.upstreamFetchedAtMs;
             }
           }
           if (intraRes.error) {
             staleWarning = intraRes.error.message;
             errorCode = intraRes.error.code;
             retryAfterSeconds = intraRes.error.retryAfterSeconds ?? undefined;
-            if (baseBars.length > 0) cacheTier = 'stale_preserved';
+            if (baseBars.length > 0) {
+              cacheTier = 'stale_preserved';
+              upstreamFetchedAtMs = intraRes.candles.length > 0
+                ? intraRes.upstreamFetchedAtMs
+                : histRes.upstreamFetchedAtMs;
+            }
           }
         }
 
@@ -2801,6 +2885,9 @@ export class UpstoxMarketProvider implements IMarketDataProvider {
           meta: buildMeta(annotated, {
             cacheTier: annotated.length === 0 ? 'unavailable' : cacheTier,
             historicalCached: histRes.fromCache,
+            upstreamFetchedAtMs: annotated.length === 0 ? null : upstreamFetchedAtMs,
+            intradayProbeStatus: intradayProbe.status,
+            intradayProbeAtMs: intradayProbe.atMs,
             staleWarning: annotated.length === 0 ? (staleWarning || histRes.error?.message) : staleWarning,
             errorCode,
             retryAfterSeconds
@@ -2811,8 +2898,10 @@ export class UpstoxMarketProvider implements IMarketDataProvider {
       // ---- WEEKLY (1W): long-cached completed weeks + developing current-week candle without double counting ----
       if (timeframe === '1W') {
         const weekHistKey = `upstox_v3_hist_${canonical}_1W_${istDateISO}`;
-        let weeklyBars = globalMarketCache.get<OHLCVCandle[]>(weekHistKey) || [];
+        const weekHistEntry = globalMarketCache.getEntry<OHLCVCandle[]>(weekHistKey);
+        let weeklyBars = weekHistEntry?.value || [];
         let histFromCache = weeklyBars.length > 0;
+        let upstreamFetchedAtMs: number | null = histFromCache ? (weekHistEntry?.storedAtMs ?? null) : null;
         let staleWarning: string | undefined;
         let errorCode: CandleResponseMeta['errorCode'] | undefined;
         let retryAfterSeconds: number | undefined;
@@ -2823,6 +2912,7 @@ export class UpstoxMarketProvider implements IMarketDataProvider {
           const url = `https://api.upstox.com/v3/historical-candle/${encodeURIComponent(instrumentKey)}/weeks/1/${toDate}/${fromDate}`;
           const resp = await this.fetchJsonWithHandling(url);
           if (resp.ok) {
+            const fetchedAtMs = Date.now();
             const raw: [string, number, number, number, number, number][] = resp.json?.data?.candles || [];
             const parsed = raw
               .map(row => parseUpstoxCandleRow(row, false))
@@ -2831,6 +2921,7 @@ export class UpstoxMarketProvider implements IMarketDataProvider {
             const validation = validateMarketCandles(parsed);
             if (validation.sanitized.length > 0) {
               weeklyBars = validation.sanitized;
+              upstreamFetchedAtMs = fetchedAtMs;
               const ttl = isMarketOpen ? CACHE_TTL_SECONDS.HISTORICAL_OPEN : CACHE_TTL_SECONDS.HISTORICAL_CLOSED;
               globalMarketCache.set(weekHistKey, weeklyBars, ttl);
             }
@@ -2845,6 +2936,10 @@ export class UpstoxMarketProvider implements IMarketDataProvider {
           `upstox_market_holidays_${istDateISO.slice(0, 4)}`
         );
 
+        let intradayProbe: { status: NonNullable<CandleResponseMeta['intradayProbeStatus']>; atMs: number | null } = {
+          status: 'SKIPPED',
+          atMs: null
+        };
         if (isMarketOpen || forceRefresh) {
           const intraRes = await this.fetchDevelopingIntradayBars(
             canonical,
@@ -2853,6 +2948,7 @@ export class UpstoxMarketProvider implements IMarketDataProvider {
             session.state,
             forceRefresh
           );
+          intradayProbe = classifyIntradayProbe(intraRes);
           if (intraRes.candles.length > 0) {
             const devDaily = deriveDevelopingDailyCandleFromIntraday(
               intraRes.candles,
@@ -2878,13 +2974,19 @@ export class UpstoxMarketProvider implements IMarketDataProvider {
                 holidays: cachedHolidayMap || undefined
               });
               cacheTier = intraRes.fromCache ? 'cached_developing' : 'live_developing';
+              upstreamFetchedAtMs = intraRes.upstreamFetchedAtMs;
             }
           }
           if (intraRes.error) {
             staleWarning = intraRes.error.message;
             errorCode = intraRes.error.code;
             retryAfterSeconds = intraRes.error.retryAfterSeconds ?? undefined;
-            if (weeklyBars.length > 0) cacheTier = 'stale_preserved';
+            if (weeklyBars.length > 0) {
+              cacheTier = 'stale_preserved';
+              upstreamFetchedAtMs = intraRes.candles.length > 0
+                ? intraRes.upstreamFetchedAtMs
+                : upstreamFetchedAtMs;
+            }
           }
         }
 
@@ -2902,6 +3004,9 @@ export class UpstoxMarketProvider implements IMarketDataProvider {
           meta: buildMeta(annotated, {
             cacheTier: annotated.length === 0 ? 'unavailable' : cacheTier,
             historicalCached: histFromCache,
+            upstreamFetchedAtMs: annotated.length === 0 ? null : upstreamFetchedAtMs,
+            intradayProbeStatus: intradayProbe.status,
+            intradayProbeAtMs: intradayProbe.atMs,
             staleWarning,
             errorCode,
             retryAfterSeconds
@@ -2912,8 +3017,10 @@ export class UpstoxMarketProvider implements IMarketDataProvider {
       // ---- INTRADAY (15M, 1H, 4H): split completed historical cache (6h/24h) + developing session cache (12s/6h) ----
       const unitPath: 'minutes/15' | 'hours/1' = timeframe === '15M' ? 'minutes/15' : 'hours/1';
       const histCacheKey = `upstox_v3_hist_${canonical}_${unitPath.replace('/', '_')}_${istDateISO}`;
-      let historicalBars = globalMarketCache.get<OHLCVCandle[]>(histCacheKey) || [];
+      const histEntry = globalMarketCache.getEntry<OHLCVCandle[]>(histCacheKey);
+      let historicalBars = histEntry?.value || [];
       let histFromCache = historicalBars.length > 0;
+      let histUpstreamFetchedAtMs: number | null = histFromCache ? (histEntry?.storedAtMs ?? null) : null;
       let staleWarning: string | undefined;
       let errorCode: CandleResponseMeta['errorCode'] | undefined;
       let retryAfterSeconds: number | undefined;
@@ -2932,6 +3039,7 @@ export class UpstoxMarketProvider implements IMarketDataProvider {
         const histResp = await this.fetchJsonWithHandling(histUrl);
 
         if (histResp.ok) {
+          const fetchedAtMs = Date.now();
           const rows: [string, number, number, number, number, number][] = histResp.json?.data?.candles || [];
           const parsed = rows
             .map(row => parseUpstoxCandleRow(row, true))
@@ -2940,6 +3048,7 @@ export class UpstoxMarketProvider implements IMarketDataProvider {
           const validatedHist = validateMarketCandles(parsed).sanitized;
           if (validatedHist.length > 0) {
             historicalBars = validatedHist;
+            histUpstreamFetchedAtMs = fetchedAtMs;
             const histTtl = isMarketOpen
               ? CACHE_TTL_SECONDS.HISTORICAL_OPEN
               : CACHE_TTL_SECONDS.HISTORICAL_CLOSED;
@@ -2955,6 +3064,7 @@ export class UpstoxMarketProvider implements IMarketDataProvider {
       }
 
       const intraRes = await intraRespPromise;
+      const intradayProbe = classifyIntradayProbe(intraRes);
       if (intraRes.error) {
         staleWarning = intraRes.error.message;
         errorCode = intraRes.error.code;
@@ -2980,6 +3090,9 @@ export class UpstoxMarketProvider implements IMarketDataProvider {
           meta: buildMeta([], {
             cacheTier: 'unavailable',
             historicalCached: histFromCache,
+            upstreamFetchedAtMs: null,
+            intradayProbeStatus: intradayProbe.status,
+            intradayProbeAtMs: intradayProbe.atMs,
             staleWarning: staleWarning || 'No valid intraday candles returned by Upstox v3.',
             errorCode,
             retryAfterSeconds
@@ -2993,11 +3106,16 @@ export class UpstoxMarketProvider implements IMarketDataProvider {
       const validation = validateMarketCandles(finalBars);
       const annotated = annotateDevelopingCandles(validation.sanitized, timeframe, now, session.state).slice(-safeCount);
 
-      let cacheTier: CandleResponseMeta['cacheTier'] = histFromCache || reuseClientHistory
-        ? intraRes.fromCache
-          ? 'cached_developing'
-          : 'live_developing'
-        : 'full_fetch';
+      let cacheTier: CandleResponseMeta['cacheTier'] =
+        intraRes.candles.length === 0
+          ? histFromCache
+            ? 'cached_historical'
+            : 'full_fetch'
+          : histFromCache || reuseClientHistory
+          ? intraRes.fromCache
+            ? 'cached_developing'
+            : 'live_developing'
+          : 'full_fetch';
       if (intraRes.error && annotated.length > 0) {
         cacheTier = 'stale_preserved';
       }
@@ -3007,11 +3125,18 @@ export class UpstoxMarketProvider implements IMarketDataProvider {
         retryAfterSeconds = rateLimitedCooldownSec;
       }
 
+      const upstreamFetchedAtMs = intraRes.candles.length > 0
+        ? intraRes.upstreamFetchedAtMs
+        : histUpstreamFetchedAtMs;
+
       return {
         candles: annotated,
         meta: buildMeta(annotated, {
           cacheTier,
           historicalCached: histFromCache,
+          upstreamFetchedAtMs,
+          intradayProbeStatus: intradayProbe.status,
+          intradayProbeAtMs: intradayProbe.atMs,
           staleWarning,
           errorCode,
           retryAfterSeconds
@@ -3025,6 +3150,7 @@ export class UpstoxMarketProvider implements IMarketDataProvider {
         meta: buildMeta([], {
           cacheTier: 'unavailable',
           historicalCached: false,
+          upstreamFetchedAtMs: null,
           staleWarning: msg,
           errorCode: 'UPSTREAM_ERROR'
         })

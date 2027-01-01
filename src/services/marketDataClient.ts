@@ -279,6 +279,11 @@ export interface CandleResponseMeta {
   latestCandleTimestampIST: string | null;
   serverFetchedAtIST: string;
   serverFetchedAtMs: number;
+  upstreamFetchedAtIST?: string | null;
+  upstreamFetchedAtMs?: number | null;
+  intradayProbeStatus?: 'DATA' | 'EMPTY' | 'CACHE' | 'STALE' | 'ERROR' | 'SKIPPED' | null;
+  intradayProbeAtIST?: string | null;
+  intradayProbeAtMs?: number | null;
   cacheTier: 'live_developing' | 'cached_developing' | 'cached_historical' | 'full_fetch' | 'stale_preserved' | 'demo' | 'unavailable';
   historicalCached: boolean;
   staleWarning?: string;
