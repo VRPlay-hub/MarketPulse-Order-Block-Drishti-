@@ -2636,7 +2636,8 @@ export class UpstoxMarketProvider implements IMarketDataProvider {
         candles: cachedCandles,
         nowMs: nowDate.getTime(),
         sessionState: session.sessionState,
-        istDateISO: session.istDateISO
+        istDateISO: session.istDateISO,
+        quoteTimestampMs: upstreamMs
       });
       const isStaleQuote = feedStatus === 'STALE';
 
@@ -3582,7 +3583,8 @@ export class UpstoxMarketProvider implements IMarketDataProvider {
         candles: cachedCandles,
         nowMs: nowDate.getTime(),
         sessionState: cachedSessionStatus?.state || sessionInfo.sessionState,
-        istDateISO: sessionInfo.istDateISO
+        istDateISO: sessionInfo.istDateISO,
+        quoteTimestampMs: upstreamMs
       });
       const isStaleQuote = feedStatus === 'STALE';
 

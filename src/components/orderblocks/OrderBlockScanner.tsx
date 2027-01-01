@@ -1,7 +1,11 @@
 import { useState, useMemo } from 'react';
 import { Box, Filter, Eye, ArrowUpDown, Info, ShieldAlert } from 'lucide-react';
 import type { StockQuote, OrderBlockZone, OrderBlockType } from '../../types/market.js';
-import { formatSignedPercent, isStockEligibleForDeepAnalytics } from '../../utils/marketFormat.js';
+import {
+  formatSignedPercent,
+  isStockEligibleForDeepAnalytics,
+  summarizeScannerEligibility
+} from '../../utils/marketFormat.js';
 
 interface OrderBlockScannerProps {
   stocks: StockQuote[];
@@ -65,9 +69,17 @@ export function OrderBlockScanner({ stocks, onSelectStock }: OrderBlockScannerPr
       {/* Accurate Feed State Banner */}
       {(() => {
         const isUpstoxMode = stocks.some(s => s.isDemoData === false);
-        const candlesLoaded = stocks.filter(s => s.candlesAvailable && s.candles1D.length > 0).length;
+        const eligibility = summarizeScannerEligibility(stocks);
         const anyClosed = isUpstoxMode && stocks.some(s => s.feedStatus === 'MARKET_CLOSED');
         const allUnavailable = isUpstoxMode && stocks.every(s => s.dataAvailable === false);
+        const excludedParts: string[] = [];
+        if (eligibility.excludedStale > 0) excludedParts.push(`${eligibility.excludedStale} stale`);
+        if (eligibility.excludedUnavailable > 0) excludedParts.push(`${eligibility.excludedUnavailable} unavailable`);
+        if (eligibility.excludedInsufficientCandles > 0) {
+          excludedParts.push(`${eligibility.excludedInsufficientCandles} insufficient history`);
+        }
+        const excludedSuffix = excludedParts.length > 0 ? ` (${excludedParts.join(', ')} excluded)` : '';
+
         if (!isUpstoxMode) {
           return (
             <div className="flex items-center justify-between px-3.5 py-2 rounded bg-amber-950/40 border border-amber-600/40 text-xs text-amber-200">
@@ -83,17 +95,17 @@ export function OrderBlockScanner({ stocks, onSelectStock }: OrderBlockScannerPr
             </div>
           );
         }
-        if (allUnavailable || candlesLoaded === 0) {
+        if (allUnavailable || eligibility.eligible === 0) {
           return (
             <div className="flex items-center justify-between px-3.5 py-2 rounded bg-rose-950/40 border border-rose-600/40 text-xs text-rose-200">
               <div className="flex items-center gap-2">
                 <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-rose-500 text-white uppercase shrink-0">
-                  {allUnavailable ? 'DATA UNAVAILABLE' : 'CANDLES UNAVAILABLE'}
+                  {allUnavailable ? 'DATA UNAVAILABLE' : 'NO ELIGIBLE ANALYTICS'}
                 </span>
                 <span className="text-slate-300">
                   {allUnavailable
                     ? 'Upstox market data could not be retrieved. Synthetic order blocks are never substituted in production mode.'
-                    : 'Genuine daily historical OHLCV candles are still loading or unavailable for tracked securities (0 loaded).'}
+                    : `0/${eligibility.total} symbols currently eligible for active order block zones${excludedSuffix}.`}
                 </span>
               </div>
               <span className="font-mono text-rose-400 text-[10px] hidden sm:inline">NO SYNTHETIC FALLBACK</span>
@@ -113,7 +125,7 @@ export function OrderBlockScanner({ stocks, onSelectStock }: OrderBlockScannerPr
                 {anyClosed ? 'MARKET CLOSED — UPSTOX CANDLES' : 'UPSTOX HISTORICAL CANDLES'}
               </span>
               <span className="text-slate-300">
-                Order block zones calculated from genuine Upstox daily OHLCV candles ({candlesLoaded}/{stocks.length} symbols loaded).
+                Order block zones calculated from genuine Upstox daily OHLCV candles ({eligibility.eligible}/{eligibility.total} symbols eligible{excludedSuffix}).
               </span>
             </div>
             <span className={`font-mono text-[10px] hidden sm:inline ${anyClosed ? 'text-sky-400' : 'text-emerald-400'}`}>
@@ -217,8 +229,8 @@ export function OrderBlockScanner({ stocks, onSelectStock }: OrderBlockScannerPr
               {filteredOBs.length === 0 ? (
                 <tr>
                   <td colSpan={11} className="py-8 text-center text-slate-500 font-sans">
-                    {stocks.some(s => s.isDemoData === false) && !stocks.some(s => s.candlesAvailable && s.candles1D.length > 0)
-                      ? 'No genuine Upstox historical candles are available yet for order block detection. Refresh quotes or verify Upstox connectivity.'
+                    {stocks.some(s => s.isDemoData === false) && summarizeScannerEligibility(stocks).eligible === 0
+                      ? 'No eligible Upstox symbols currently have fresh historical candles for order block detection. Refresh quotes or verify Upstox connectivity.'
                       : 'No order block candidates found matching current criteria.'}
                   </td>
                 </tr>

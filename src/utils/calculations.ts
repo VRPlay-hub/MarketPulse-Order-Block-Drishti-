@@ -87,9 +87,25 @@ export function detectOrderBlocks(
     timeframe = '1D'
   } = options;
 
-  // Compute average absolute candle body size for baseline displacement
+  // Causal baseline policy: at confirmation bar (i + 1), average absolute body sizes
+  // ONLY over candles[0 .. i + 1] (or trailing `options.lookback` candles ending at i + 1
+  // when explicitly provided). Candles after confirmation bar i + 1 are never inspected
+  // for formation, displacement ratio, or BOS decisions.
   const bodySizes = candles.map(c => Math.abs(c.close - c.open));
-  const avgBody = bodySizes.reduce((acc, v) => acc + v, 0) / (bodySizes.length || 1);
+  const prefixBodySums = new Array<number>(bodySizes.length + 1).fill(0);
+  for (let k = 0; k < bodySizes.length; k++) {
+    prefixBodySums[k + 1] = prefixBodySums[k] + bodySizes[k];
+  }
+  const hasExplicitLookback =
+    typeof options.lookback === 'number' && Number.isFinite(options.lookback) && options.lookback >= 1;
+  const lookbackCount = hasExplicitLookback ? Math.floor(options.lookback!) : 0;
+
+  const getCausalAvgBody = (confirmIdx: number): number => {
+    const endExclusive = confirmIdx + 1;
+    const startIdx = hasExplicitLookback ? Math.max(0, endExclusive - lookbackCount) : 0;
+    const count = endExclusive - startIdx;
+    return count > 0 ? (prefixBodySums[endExclusive] - prefixBodySums[startIdx]) / count : 0;
+  };
 
   const zones: OrderBlockZone[] = [];
 
@@ -98,6 +114,7 @@ export function detectOrderBlocks(
     const prevCandle = candles[i - 1];
     const nextCandle = candles[i + 1];
     const forwardCandle2 = i + 2 < candles.length ? candles[i + 2] : null;
+    const avgBody = getCausalAvgBody(i + 1);
 
     // 1. Bullish OB Candidate:
     // A bearish candle (close < open) followed by a sharp bullish displacement candle (close > open)
@@ -818,6 +835,110 @@ export interface DerivedCandleAnalytics {
   analyticsNotice?: string;
 }
 
+export interface RelativeVolumeBaselineResult {
+  avgVolume20D: number;
+  sessionCount: number;
+  measuredDateISO: string | null;
+  excludedMeasuredSession: boolean;
+  excludedInvalidCount: number;
+}
+
+/**
+ * Resolves the trailing up-to-20 completed trading-session volume baseline using IST trading dates.
+ * - Deduplicates daily candles by IST date (latest entry wins).
+ * - Excludes the measured session itself (from quoteTimestampMs in IST, active session date, or latest bar).
+ * - Excludes developing bars and invalid/non-finite/non-positive volumes without manufacturing zeros.
+ */
+export function resolveRelativeVolumeBaseline(
+  candles: OHLCVCandle[],
+  options?: {
+    nowMs?: number;
+    sessionState?: string | null;
+    istDateISO?: string;
+    quoteTimestampMs?: number | null;
+  }
+): RelativeVolumeBaselineResult {
+  if (!candles || candles.length === 0) {
+    return {
+      avgVolume20D: 0,
+      sessionCount: 0,
+      measuredDateISO: null,
+      excludedMeasuredSession: false,
+      excludedInvalidCount: 0
+    };
+  }
+
+  const normalizedState = options?.sessionState ? normalizeSessionLifecycleState(options.sessionState) : null;
+  const todayIST =
+    options?.istDateISO && /^\d{4}-\d{2}-\d{2}$/.test(options.istDateISO)
+      ? options.istDateISO
+      : options?.nowMs !== undefined && Number.isFinite(options.nowMs) && options.nowMs > 0
+      ? formatISTDateISO(options.nowMs)
+      : null;
+
+  const quoteDateISO =
+    typeof options?.quoteTimestampMs === 'number' &&
+    Number.isFinite(options.quoteTimestampMs) &&
+    options.quoteTimestampMs > 0
+      ? (() => {
+          const iso = formatISTDateISO(options.quoteTimestampMs);
+          return /^\d{4}-\d{2}-\d{2}$/.test(iso) ? iso : null;
+        })()
+      : null;
+
+  const dated = candles
+    .map(candle => ({ candle, dateISO: extractCandleISTDateISO(candle) }))
+    .filter((entry): entry is { candle: OHLCVCandle; dateISO: string } => entry.dateISO !== null)
+    .sort((a, b) => a.dateISO.localeCompare(b.dateISO));
+
+  let candidateCandles: OHLCVCandle[];
+  let measuredDateISO: string | null = quoteDateISO || todayIST;
+  let excludedMeasuredSession = false;
+
+  if (dated.length > 0) {
+    const byDate = new Map<string, OHLCVCandle>();
+    for (const entry of dated) {
+      byDate.set(entry.dateISO, entry.candle);
+    }
+    const uniqueDates = Array.from(byDate.keys()).sort();
+    const latestDate = uniqueDates[uniqueDates.length - 1];
+
+    measuredDateISO =
+      quoteDateISO ||
+      ((normalizedState === 'MARKET_OPEN' || normalizedState === 'PRE_OPEN') && todayIST
+        ? todayIST
+        : latestDate);
+
+    const priorDates = uniqueDates.filter(d => d < measuredDateISO!);
+    excludedMeasuredSession = uniqueDates.some(d => d >= measuredDateISO!);
+    candidateCandles = priorDates.map(d => byDate.get(d)!).filter(c => c.isDeveloping !== true);
+  } else {
+    candidateCandles = candles.filter(c => c.isDeveloping !== true);
+  }
+
+  let excludedInvalidCount = 0;
+  const validCompletedVolumes: number[] = [];
+  for (const c of candidateCandles) {
+    if (typeof c.volume === 'number' && Number.isFinite(c.volume) && c.volume > 0) {
+      validCompletedVolumes.push(c.volume);
+    } else {
+      excludedInvalidCount++;
+    }
+  }
+
+  const volSlice = validCompletedVolumes.slice(-20);
+  const avgVolRaw =
+    volSlice.length > 0 ? volSlice.reduce((acc, v) => acc + v, 0) / volSlice.length : 0;
+
+  return {
+    avgVolume20D: Math.round(avgVolRaw),
+    sessionCount: volSlice.length,
+    measuredDateISO,
+    excludedMeasuredSession,
+    excludedInvalidCount
+  };
+}
+
 /**
  * Shared pure analytical engine used identically for historical analysis, CSV imports, and live production quotes.
  * Never fabricates mock metrics when candles are missing or insufficient.
@@ -830,8 +951,9 @@ export function deriveStockAnalyticsFromCandles(params: {
   nowMs?: number;
   sessionState?: string | null;
   istDateISO?: string;
+  quoteTimestampMs?: number | null;
 }): DerivedCandleAnalytics {
-  const { symbol, currentVolume, changePercent, candles, nowMs, sessionState, istDateISO } = params;
+  const { symbol, currentVolume, changePercent, candles, nowMs, sessionState, istDateISO, quoteTimestampMs } = params;
 
   if (!candles || candles.length === 0) {
     return {
@@ -862,11 +984,13 @@ export function deriveStockAnalyticsFromCandles(params: {
     };
   }
 
-  const volSlice = candles.slice(-20);
-  const avgVolRaw = volSlice.length > 0
-    ? volSlice.reduce((acc, c) => acc + (Number.isFinite(c.volume) ? c.volume : 0), 0) / volSlice.length
-    : 0;
-  const avgVolume20D = Math.round(avgVolRaw);
+  const volumeBaseline = resolveRelativeVolumeBaseline(candles, {
+    nowMs,
+    sessionState,
+    istDateISO,
+    quoteTimestampMs
+  });
+  const avgVolume20D = volumeBaseline.avgVolume20D;
   const strictRelVol = calculateStrictRelativeVolume(currentVolume, avgVolume20D);
   const volatilityPercent = calculateHistoricalVolatilityPercent(candles, 14);
   const trendRaw = deriveTrendFromCandles(candles);
