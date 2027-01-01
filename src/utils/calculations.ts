@@ -144,8 +144,8 @@ export function detectOrderBlocks(
             status = 'INVALIDATED';
             break;
           }
-          // Penetration test
-          if (testCandle.low <= high && testCandle.low >= low) {
+          // Penetration test (includes full-zone wick-through that reclaims at/above low)
+          if (testCandle.low <= high && testCandle.high >= low) {
             retestCount++;
             if (testCandle.low <= meanThreshold) {
               status = 'MITIGATED';
@@ -237,8 +237,8 @@ export function detectOrderBlocks(
             status = 'INVALIDATED';
             break;
           }
-          // Penetration test
-          if (testCandle.high >= low && testCandle.high <= high) {
+          // Penetration test (includes full-zone wick-through that reclaims at/below high)
+          if (testCandle.high >= low && testCandle.low <= high) {
             retestCount++;
             if (testCandle.high >= meanThreshold) {
               status = 'MITIGATED';
