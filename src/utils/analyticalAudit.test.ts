@@ -8,13 +8,16 @@ import {
   deriveStockAnalyticsFromCandles,
   detectLiquidityLevels,
   detectOrderBlocks,
-  resolveDailyReferenceCandles
+  resolveDailyReferenceCandles,
+  resolveRelativeVolumeBaseline
 } from './calculations.ts';
-import { calculateATR } from './backtestEngine.ts';
+import { calculateATR, runAdvancedBacktest } from './backtestEngine.ts';
 import {
   buildLightweightChartSeries,
   isQuoteEligibleForAnalytics,
-  isStockEligibleForDeepAnalytics
+  isStockEligibleForDeepAnalytics,
+  mergeStockQuotesPreservingCandles,
+  summarizeScannerEligibility
 } from './marketFormat.ts';
 import { detectChartOrderBlocks } from '../components/chart/chartOrderBlocks.ts';
 import { awaitingIntradaySlot } from './marketSync.ts';
@@ -241,4 +244,267 @@ test('Score components, clamping, completeness, eligibility, and timeframe separ
   assert.deepEqual(aggregateCandlesToTimeframe(dailyBars, '15M'), []);
   assert.deepEqual(aggregateCandlesToTimeframe(dailyBars, '1H'), []);
   assert.deepEqual(aggregateCandlesToTimeframe(dailyBars, '4H'), []);
+});
+
+test('Order block causality: formation, ratio, and backtest entries are invariant to future appends', () => {
+  // Qualifying Bull OB: bodies [1, 1, 1, 5] -> prefix avg = 2.0, displacement ratio = 2.5x >= 1.6x
+  const baseQualifying = [
+    dayCandle('2026-03-01', 100, 101.5, 99.5, 101),
+    dayCandle('2026-03-02', 101, 102.5, 100.5, 102),
+    dayCandle('2026-03-03', 102, 102.5, 100.5, 101), // OB [100.5, 102.5]
+    dayCandle('2026-03-04', 101, 106.5, 100.8, 106), // +5 body, BOS > 102.5
+    dayCandle('2026-03-05', 106, 108, 105.5, 107)
+  ];
+  const [zoneBefore] = detectOrderBlocks(baseQualifying, { symbol: 'REL', timeframe: '1D', displacementMultiplier: 1.6 });
+  assert.ok(zoneBefore);
+  assert.ok(zoneBefore.explanation.includes('2.5× average body'));
+
+  // Append huge unrelated future bars staying well above OB (no retest/invalidation)
+  const withHugeFuture = [
+    ...baseQualifying,
+    dayCandle('2026-03-06', 110, 141, 109, 140),
+    dayCandle('2026-03-07', 140, 171, 139, 170),
+    dayCandle('2026-03-08', 170, 201, 169, 200)
+  ];
+  const [zoneAfterHuge] = detectOrderBlocks(withHugeFuture, { symbol: 'REL', timeframe: '1D', displacementMultiplier: 1.6 });
+  assert.ok(zoneAfterHuge);
+  assert.equal(zoneAfterHuge.high, zoneBefore.high);
+  assert.equal(zoneAfterHuge.low, zoneBefore.low);
+  assert.equal(zoneAfterHuge.qualityScore, zoneBefore.qualityScore);
+  assert.equal(zoneAfterHuge.explanation, zoneBefore.explanation);
+
+  // Borderline non-qualifying OB: bodies [2, 2, 2, 3.8] -> prefix avg = 2.45, ratio = 1.55 < 1.6
+  const baseNonQualifying = [
+    dayCandle('2026-03-01', 100, 102.5, 99.5, 102),
+    dayCandle('2026-03-02', 102, 104.5, 101.5, 104),
+    dayCandle('2026-03-03', 104, 104.5, 101.5, 102),
+    dayCandle('2026-03-04', 102, 106.2, 101.8, 105.8),
+    dayCandle('2026-03-05', 105.8, 107.8, 105.2, 107.8)
+  ];
+  assert.equal(detectOrderBlocks(baseNonQualifying, { symbol: 'REL', displacementMultiplier: 1.6 }).length, 0);
+
+  // Append tiny future bars — must NOT retroactively create the zone
+  const withTinyFuture = [
+    ...baseNonQualifying,
+    dayCandle('2026-03-06', 107.8, 108.0, 107.6, 107.9),
+    dayCandle('2026-03-07', 107.9, 108.1, 107.7, 108.0),
+    dayCandle('2026-03-08', 108.0, 108.2, 107.8, 108.1),
+    dayCandle('2026-03-09', 108.1, 108.3, 107.9, 108.2),
+    dayCandle('2026-03-10', 108.2, 108.4, 108.0, 108.3)
+  ];
+  assert.equal(detectOrderBlocks(withTinyFuture, { symbol: 'REL', displacementMultiplier: 1.6 }).length, 0);
+
+  // Explicit lookback uses trailing window ending at confirmation bar i+1
+  const [zoneLookback] = detectOrderBlocks(baseNonQualifying, {
+    symbol: 'REL',
+    displacementMultiplier: 1.6,
+    lookback: 4
+  });
+  assert.equal(zoneLookback, undefined);
+
+  // Backtest prefix invariance: earlier completed trade is unaffected by appending future bars
+  const baseMs = Date.parse('2026-02-01T00:00:00+05:30');
+  const btSeries: OHLCVCandle[] = Array.from({ length: 16 }, (_, idx) => {
+    const d = new Date(baseMs + idx * 86400 * 1000).toISOString().slice(0, 10);
+    if (idx === 8) return dayCandle(d, 103, 103.5, 100.5, 101, 1000);
+    if (idx === 9) return dayCandle(d, 101, 109.5, 100.8, 109, 2500);
+    if (idx === 10) return dayCandle(d, 109, 110, 108, 109.5, 1200);
+    if (idx === 11) return dayCandle(d, 106, 107, 102, 106.5, 1500); // retest entry
+    if (idx >= 12) return dayCandle(d, 106.5 + (idx - 12) * 3, 110 + (idx - 12) * 3, 106 + (idx - 12) * 3, 109.5 + (idx - 12) * 3, 1200);
+    return dayCandle(d, 100 + idx * 0.2, 101 + idx * 0.2, 99.5 + idx * 0.2, 100.5 + idx * 0.2, 1000);
+  });
+  const btExtended = [
+    ...btSeries,
+    ...Array.from({ length: 6 }, (_, k) => {
+      const d = new Date(baseMs + (16 + k) * 86400 * 1000).toISOString().slice(0, 10);
+      return dayCandle(d, 130 + k * 40, 175 + k * 40, 129 + k * 40, 170 + k * 40, 5000);
+    })
+  ];
+  const btParams = {
+    symbol: 'REL',
+    initialCapital: 200000,
+    riskPerTradePercent: 1.5,
+    targetMultiplier: 2.0,
+    brokeragePerTrade: 40,
+    slippagePercent: 0.05
+  };
+  const btShort = runAdvancedBacktest(btSeries, btParams);
+  const btLong = runAdvancedBacktest(btExtended, btParams);
+  assert.ok(btShort.trades.length >= 1);
+  assert.deepEqual(btLong.trades[0], btShort.trades[0]);
+});
+
+test('Relative volume excludes measured session, developing/duplicate/invalid bars across IST states', () => {
+  // 20 completed prior sessions (2026-02-12 .. 2026-03-12 skipping weekends conceptually via consecutive ISO dates)
+  const make20Prior = (vol = 1000): OHLCVCandle[] => {
+    const start = Date.UTC(2026, 1, 20);
+    return Array.from({ length: 20 }, (_, i) => {
+      const d = new Date(start + i * 86400 * 1000).toISOString().slice(0, 10);
+      return dayCandle(d, 100, 102, 99, 101, vol);
+    });
+  };
+  const prior20 = make20Prior(1000); // last date: 2026-03-11
+  const mar12 = dayCandle('2026-03-12', 101, 105, 100, 104, 3000);
+
+  // Market close on 2026-03-12: quoteTimestampMs is 2026-03-12 15:30 IST -> must exclude mar12 (3000/1000 = 3.0, not 2.73)
+  const closeDerived = deriveStockAnalyticsFromCandles({
+    symbol: 'REL',
+    currentVolume: 3000,
+    changePercent: 2,
+    candles: [...prior20, mar12],
+    nowMs: Date.parse('2026-03-12T16:00:00+05:30'),
+    sessionState: 'MARKET_CLOSED',
+    istDateISO: '2026-03-12',
+    quoteTimestampMs: Date.parse('2026-03-12T15:30:00+05:30')
+  });
+  assert.equal(closeDerived.avgVolume20D, 1000);
+  assert.equal(closeDerived.relativeVolume, 3.0);
+
+  // Live open on 2026-03-13 with developing bar present -> excludes 2026-03-13 developing bar
+  const mar13Dev = { ...dayCandle('2026-03-13', 104, 106, 103, 105, 250), isDeveloping: true, isComplete: false };
+  const liveDerived = deriveStockAnalyticsFromCandles({
+    symbol: 'REL',
+    currentVolume: 250,
+    changePercent: 1,
+    candles: [...prior20.slice(1), mar12, mar13Dev],
+    nowMs: Date.parse('2026-03-13T10:00:00+05:30'),
+    sessionState: 'MARKET_OPEN',
+    istDateISO: '2026-03-13',
+    quoteTimestampMs: Date.parse('2026-03-13T09:59:50+05:30')
+  });
+  // Prior 20 sessions = 19 * 1000 + 1 * 3000 = 22000 / 20 = 1100
+  assert.equal(liveDerived.avgVolume20D, 1100);
+  assert.equal(liveDerived.relativeVolume, Number((250 / 1100).toFixed(2)));
+
+  // Weekend (Sat 2026-03-14) with Fri 2026-03-13 quote timestamp -> excludes Fri bar
+  const weekendBase = resolveRelativeVolumeBaseline([...prior20, { ...dayCandle('2026-03-13', 101, 104, 100, 103, 5000) }], {
+    nowMs: Date.parse('2026-03-14T12:00:00+05:30'),
+    sessionState: 'WEEKEND',
+    istDateISO: '2026-03-14',
+    quoteTimestampMs: Date.parse('2026-03-13T15:30:00+05:30')
+  });
+  assert.equal(weekendBase.avgVolume20D, 1000);
+  assert.equal(weekendBase.excludedMeasuredSession, true);
+
+  // Holiday (Thu 2026-03-12) with Wed 2026-03-11 quote timestamp -> excludes Wed bar (last of prior20)
+  const holidayBase = resolveRelativeVolumeBaseline(prior20, {
+    nowMs: Date.parse('2026-03-12T12:00:00+05:30'),
+    sessionState: 'HOLIDAY',
+    istDateISO: '2026-03-12',
+    quoteTimestampMs: Date.parse('2026-03-11T15:30:00+05:30')
+  });
+  assert.equal(holidayBase.sessionCount, 19);
+  assert.equal(holidayBase.avgVolume20D, 1000);
+
+  // Pre-open with current-day quote timestamp & 0 volume -> keeps completed prior sessions, RVol = 0
+  const preOpen = deriveStockAnalyticsFromCandles({
+    symbol: 'REL',
+    currentVolume: 0,
+    changePercent: 0,
+    candles: [...prior20, mar12],
+    nowMs: Date.parse('2026-03-13T09:05:00+05:30'),
+    sessionState: 'PRE_OPEN',
+    istDateISO: '2026-03-13',
+    quoteTimestampMs: Date.parse('2026-03-13T09:05:00+05:30')
+  });
+  assert.equal(preOpen.avgVolume20D, 1100);
+  assert.equal(preOpen.relativeVolume, 0);
+
+  // Prior-day stale quote during open market -> excludes measured prior date (2026-03-12)
+  const staleBase = resolveRelativeVolumeBaseline([...prior20, mar12], {
+    nowMs: Date.parse('2026-03-13T10:30:00+05:30'),
+    sessionState: 'MARKET_OPEN',
+    istDateISO: '2026-03-13',
+    quoteTimestampMs: Date.parse('2026-03-12T15:30:00+05:30')
+  });
+  assert.equal(staleBase.measuredDateISO, '2026-03-12');
+  assert.equal(staleBase.avgVolume20D, 1000);
+
+  // Fewer than 20 sessions: averages over available valid sessions (never divides by 20)
+  const shortBase = resolveRelativeVolumeBaseline([...prior20.slice(-5), mar12], {
+    quoteTimestampMs: Date.parse('2026-03-12T15:30:00+05:30')
+  });
+  assert.equal(shortBase.sessionCount, 5);
+  assert.equal(shortBase.avgVolume20D, 1000);
+
+  // Duplicate IST dates & invalid/negative/NaN/zero volumes excluded
+  const messyCandles: OHLCVCandle[] = [
+    dayCandle('2026-03-08', 100, 101, 99, 100, 1000),
+    dayCandle('2026-03-08', 100, 101, 99, 100, 2000), // duplicate date: latest (2000) wins
+    dayCandle('2026-03-09', 100, 101, 99, 100, NaN),
+    dayCandle('2026-03-10', 100, 101, 99, 100, -500),
+    dayCandle('2026-03-11', 100, 101, 99, 100, 0),
+    mar12
+  ];
+  const messyBase = resolveRelativeVolumeBaseline(messyCandles, {
+    quoteTimestampMs: Date.parse('2026-03-12T15:30:00+05:30')
+  });
+  assert.equal(messyBase.sessionCount, 1);
+  assert.equal(messyBase.avgVolume20D, 2000);
+  assert.equal(messyBase.excludedInvalidCount, 3);
+
+  // All-zero baseline yields 0 avg / 0 RVol (unavailable in score)
+  const zeroDerived = deriveStockAnalyticsFromCandles({
+    symbol: 'REL',
+    currentVolume: 1000,
+    changePercent: 1,
+    candles: [...make20Prior(0), mar12],
+    quoteTimestampMs: Date.parse('2026-03-12T15:30:00+05:30')
+  });
+  assert.equal(zeroDerived.avgVolume20D, 0);
+  assert.equal(zeroDerived.relativeVolume, 0);
+  assert.equal(zeroDerived.score.relativeVolumeComponent, 0);
+
+  // IST midnight boundary: 2026-03-12T18:45:00Z is 2026-03-13T00:15:00+05:30
+  const midnightBase = resolveRelativeVolumeBaseline([...prior20, mar12, mar13Dev], {
+    quoteTimestampMs: Date.parse('2026-03-12T18:45:00Z')
+  });
+  assert.equal(midnightBase.measuredDateISO, '2026-03-13');
+  assert.equal(midnightBase.avgVolume20D, 1100);
+});
+
+test('Scanner eligibility summary excludes stale/unavailable cached symbols and merge forwards quoteTimestampMs', () => {
+  const sampleCandles = Array.from({ length: 6 }, (_, i) => dayCandle(`2026-03-0${i + 1}`, 100, 102, 99, 101, 1000));
+  const base = {
+    lastPrice: 1200,
+    dataAvailable: true,
+    analyticsAvailable: true,
+    candlesAvailable: true,
+    candles1D: sampleCandles,
+    feedStatus: 'LIVE',
+    isDemoData: false
+  } as StockQuote;
+
+  const summary = summarizeScannerEligibility([
+    { ...base, symbol: 'ELIGIBLE' },
+    { ...base, symbol: 'STALE_WITH_CACHE', feedStatus: 'STALE' },
+    { ...base, symbol: 'UNAVAIL_WITH_CACHE', dataAvailable: false, feedStatus: 'UNAVAILABLE' },
+    { ...base, symbol: 'SHORT_HIST', analyticsAvailable: false, candles1D: sampleCandles.slice(0, 2) }
+  ]);
+  assert.deepEqual(summary, {
+    total: 4,
+    eligible: 1,
+    candlesLoaded: 4,
+    excludedStale: 1,
+    excludedUnavailable: 1,
+    excludedInsufficientCandles: 1
+  });
+
+  // mergeStockQuotesPreservingCandles forwards parsed quoteTimestampMs from marketTimestamp
+  const captured: Array<number | null | undefined> = [];
+  mergeStockQuotesPreservingCandles(
+    [{ ...base, symbol: 'RELIANCE' }],
+    [{
+      ...base,
+      symbol: 'RELIANCE',
+      candlesAvailable: false,
+      candles1D: [],
+      marketTimestamp: '2026-03-06T10:00:00.000Z'
+    }],
+    params => {
+      captured.push(params.quoteTimestampMs);
+      return deriveStockAnalyticsFromCandles(params);
+    }
+  );
+  assert.deepEqual(captured, [Date.parse('2026-03-06T10:00:00.000Z')]);
 });

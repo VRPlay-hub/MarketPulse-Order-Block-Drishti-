@@ -7,7 +7,8 @@ import {
   formatSignedPercent,
   getPriceChangeColorClass,
   getScoreColorClass,
-  isStockEligibleForDeepAnalytics
+  isStockEligibleForDeepAnalytics,
+  summarizeScannerEligibility
 } from '../../utils/marketFormat.js';
 
 interface LiquidityBoardProps {
@@ -103,7 +104,14 @@ export function LiquidityBoard({ stocks, onSelectStock }: LiquidityBoardProps) {
         const isUpstoxMode = stocks.some(s => s.isDemoData === false);
         const allUnavailable = isUpstoxMode && stocks.every(s => s.dataAvailable === false);
         const anyClosed = isUpstoxMode && stocks.some(s => s.feedStatus === 'MARKET_CLOSED');
-        const analyticsReady = stocks.filter(s => s.analyticsAvailable !== false).length;
+        const eligibility = summarizeScannerEligibility(stocks);
+        const excludedParts: string[] = [];
+        if (eligibility.excludedStale > 0) excludedParts.push(`${eligibility.excludedStale} stale`);
+        if (eligibility.excludedUnavailable > 0) excludedParts.push(`${eligibility.excludedUnavailable} unavailable`);
+        if (eligibility.excludedInsufficientCandles > 0) {
+          excludedParts.push(`${eligibility.excludedInsufficientCandles} insufficient history`);
+        }
+        const excludedSuffix = excludedParts.length > 0 ? ` (${excludedParts.join(', ')} excluded)` : '';
 
         if (!isUpstoxMode) {
           return (
@@ -148,7 +156,7 @@ export function LiquidityBoard({ stocks, onSelectStock }: LiquidityBoardProps) {
                 {anyClosed ? 'MARKET CLOSED — UPSTOX DATA' : 'UPSTOX QUOTES & CANDLES'}
               </span>
               <span className="text-slate-300">
-                Composite scores computed strictly from genuine Upstox data ({analyticsReady}/{stocks.length} symbols have historical candles loaded).
+                Composite scores computed strictly from genuine Upstox data ({eligibility.eligible}/{eligibility.total} symbols eligible{excludedSuffix}).
               </span>
             </div>
             <span className={`font-mono text-[10px] hidden sm:inline ${anyClosed ? 'text-sky-400' : 'text-emerald-400'}`}>

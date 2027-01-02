@@ -346,6 +346,65 @@ export function isStockEligibleForDeepAnalytics(
   return isQuoteEligibleForAnalytics(stock, options) && Boolean(stock && stock.analyticsAvailable !== false);
 }
 
+export interface ScannerEligibilitySummary {
+  total: number;
+  eligible: number;
+  candlesLoaded: number;
+  excludedStale: number;
+  excludedUnavailable: number;
+  excludedInsufficientCandles: number;
+}
+
+/**
+ * Summarizes genuine eligibility counts for scanner/board banners so stale or unavailable
+ * stocks with retained historical candles are never counted as eligible analytics.
+ */
+export function summarizeScannerEligibility(
+  stocks: StockQuote[],
+  options?: QuoteEligibilityOptions
+): ScannerEligibilitySummary {
+  let eligible = 0;
+  let candlesLoaded = 0;
+  let excludedStale = 0;
+  let excludedUnavailable = 0;
+  let excludedInsufficientCandles = 0;
+
+  for (const s of stocks) {
+    const hasCandles = Boolean(s.candlesAvailable && s.candles1D && s.candles1D.length > 0);
+    if (hasCandles) candlesLoaded++;
+
+    if (isStockEligibleForDeepAnalytics(s, options)) {
+      eligible++;
+      continue;
+    }
+
+    if (
+      s.feedStatus === 'STALE' ||
+      (options?.isMarketOpen === true && s.feedStatus === 'MARKET_CLOSED' && s.isDemoData === false)
+    ) {
+      excludedStale++;
+    } else if (
+      s.dataAvailable === false ||
+      s.feedStatus === 'UNAVAILABLE' ||
+      !Number.isFinite(s.lastPrice) ||
+      s.lastPrice <= 0
+    ) {
+      excludedUnavailable++;
+    } else if (s.analyticsAvailable === false) {
+      excludedInsufficientCandles++;
+    }
+  }
+
+  return {
+    total: stocks.length,
+    eligible,
+    candlesLoaded,
+    excludedStale,
+    excludedUnavailable,
+    excludedInsufficientCandles
+  };
+}
+
 /**
  * Marks previously displayed live (non-demo, non-closed, non-unavailable) quotes as STALE
  * after a snapshot refresh fails so UI never leaves failed quotes misleadingly labeled LIVE.
@@ -950,6 +1009,7 @@ export function mergeStockQuotesPreservingCandles(
     currentVolume: number;
     changePercent: number;
     candles: OHLCVCandle[];
+    quoteTimestampMs?: number | null;
   }) => {
     avgVolume20D: number;
     relativeVolume: number;
@@ -1002,11 +1062,13 @@ export function mergeStockQuotesPreservingCandles(
       const baseChangePct = nextHasValidQuote ? next.changePercent : old.changePercent;
 
       if (recomputeFromCandles && nextHasValidQuote) {
+        const parsedQuoteMs = next.marketTimestamp ? Date.parse(next.marketTimestamp) : NaN;
         const analytics = recomputeFromCandles({
           symbol: next.symbol,
           currentVolume: baseVolume,
           changePercent: baseChangePct,
-          candles: old.candles1D
+          candles: old.candles1D,
+          quoteTimestampMs: Number.isFinite(parsedQuoteMs) && parsedQuoteMs > 0 ? parsedQuoteMs : null
         });
         merged.push({
           ...next,
