@@ -80,9 +80,13 @@ const fixture = `
   function FvgFixture() {
     const [sym, setSym] = useState('FVGPART');
     return <div className="p-4 space-y-6 bg-slate-950 text-slate-100">
-      <StockChartWorkspace stocks={fvgStocks} selectedSymbol={sym} onSelectSymbol={setSym}
-        marketSessionState="MARKET_CLOSED" refreshIntervalSec={0} preferences={{timeframe:'1D',showFVG:true,showOrderBlocks:true}} />
-      <OrderBlockScanner stocks={fvgStocks} onSelectStock={setSym} />
+      <div data-testid="fvg-chart">
+        <StockChartWorkspace stocks={fvgStocks} selectedSymbol={sym} onSelectSymbol={setSym}
+          marketSessionState="MARKET_CLOSED" refreshIntervalSec={0} preferences={{timeframe:'1D',showFVG:true,showOrderBlocks:true}} />
+      </div>
+      <div data-testid="fvg-ob-scanner">
+        <OrderBlockScanner stocks={fvgStocks} onSelectStock={setSym} />
+      </div>
     </div>;
   }
   function ScoresFixture() {
@@ -364,25 +368,51 @@ async function main() {
         await page.goto(origin+'/fixture');
         await page.evaluate(()=>document.documentElement.classList.remove('dark'));
         await daily.waitFor();
-        await button('Enable Diagnostic Mode').click().catch(()=>{});
+        await button('Enable Diagnostic Mode').click();
+        await button('Exit Diagnostic Mode').waitFor();
         await shot('light-diagnostics');
 
-        await page.clock.setSystemTime(new Date('2026-03-10T09:30:05+05:30'));
+        chartStep='opening';
+        await page.clock.setSystemTime(new Date('2026-03-10T09:29:55+05:30'));
         await page.goto(origin+'/fixture?chart');
         await page.evaluate(()=>document.documentElement.classList.remove('dark'));
         await waitChart('15M');
+        await page.getByText('DEVELOPING BAR',{exact:true}).waitFor();
+        assert.equal(await page.getByText('LAST KNOWN BAR',{exact:true}).count(),0);
+        assert.equal(await page.getByText('STALE DATA WARNING',{exact:true}).count(),0);
         chartStep='waiting';
+        await page.clock.setSystemTime(new Date('2026-03-10T09:30:05+05:30'));
         await button('Refresh').click();
         await page.getByText('AWAITING 09:30 IST BAR',{exact:true}).waitFor();
+        assert.equal(await page.getByText('CONFIRMED CLOSE',{exact:true}).count(),0);
         await shot('light-chart-awaiting');
 
         // FVG OPEN/PARTIAL/FILLED/PROV semantics and chart vs OB scanner consistency
         await page.goto(origin+'/fixture?fvg');
-        await page.getByText('FVG Open',{exact:true}).waitFor();
-        assert((await page.getByText('FVG 50% filled').count()) >= 2, 'Expected FVG 50% filled in both chart OB card and OB scanner');
-        await page.getByText('FVG Filled',{exact:true}).waitFor();
-        await page.getByText('(PROV 60%)',{exact:true}).waitFor();
+        const fvgChart = page.locator('[data-testid="fvg-chart"]');
+        const obScanner = page.locator('[data-testid="fvg-ob-scanner"]');
+        const fvgRow = sym => obScanner.locator('tbody tr', { hasText: sym });
+        await fvgChart.getByText('FVG 50% filled',{exact:true}).waitFor();
+        await fvgRow('FVGOPEN').getByText('FVG Open',{exact:true}).waitFor();
+        assert.equal(await fvgRow('FVGOPEN').getByText(/PROV/).count(), 0);
+        await fvgRow('FVGPART').getByText('FVG 50% filled',{exact:true}).waitFor();
+        assert.equal(await fvgRow('FVGPART').getByText(/PROV/).count(), 0);
+        await fvgRow('FVGFULL').getByText('FVG Filled',{exact:true}).waitFor();
+        assert.equal(await fvgRow('FVGFULL').getByText(/PROV/).count(), 0);
+        await fvgRow('FVGPROV').getByText('FVG Open',{exact:true}).waitFor();
+        await fvgRow('FVGPROV').getByText('(PROV 60%)',{exact:true}).waitFor();
+        assert.equal(await obScanner.locator('tbody tr').getByText('FVG Open',{exact:true}).count(), 2);
         await shot('fvg-consistency');
+        await fvgRow('FVGPROV').getByRole('button',{name:'Chart',exact:true}).click();
+        await fvgChart.getByText('FVG Open (PROV 60%)',{exact:true}).waitFor();
+        await fvgRow('FVGFULL').getByRole('button',{name:'Chart',exact:true}).click();
+        await fvgChart.getByText('FVG Filled',{exact:true}).waitFor();
+        await fvgRow('FVGOPEN').getByRole('button',{name:'Chart',exact:true}).click();
+        await fvgChart.getByText('FVG Open',{exact:true}).waitFor();
+        await fvgRow('FVGPROV').getByText('FVGPROV',{exact:true}).click();
+        await obScanner.getByText('OPEN (0% filled)',{exact:true}).waitFor();
+        await obScanner.getByText('PARTIAL (60% — awaiting close)',{exact:true}).waitFor();
+        await obScanner.getByRole('button',{name:'Close',exact:true}).click();
 
         // Score completeness, genuine 0, partial/stale exclusions, CSV export, dark & light screenshots
         await page.goto(origin+'/fixture?scores');
@@ -396,24 +426,37 @@ async function main() {
           };
         });
         const scanner = page.locator('[data-testid="scanner"]');
-        await scanner.getByText('PARTIAL',{exact:true}).waitFor();
-        await scanner.getByText('0x',{exact:true}).waitFor();
-        await scanner.getByText('STALEONE',{exact:true}).click();
-        await page.getByText(/Stale quote — excluded from live analytics/i).first().waitFor();
-        await button('Close drawer').click();
-        await scanner.getByRole('button',{name:'Export CSV'}).click();
+        const scannerRow = sym => scanner.locator('tbody tr', { hasText: sym });
+        await scannerRow('PARTONE').getByText('PARTIAL',{exact:true}).waitFor();
+        assert.equal(await scannerRow('PARTONE').locator('td').nth(6).textContent(), 'N/A');
+        await scannerRow('FULLZERO').getByText('0x',{exact:true}).waitFor();
+        await scannerRow('STALEONE').getByRole('button',{name:'STALEONE',exact:true}).click();
+        await scanner.getByText(/Stale quote — excluded from live analytics/i).first().waitFor();
+        await scanner.getByRole('button',{name:'Close drawer',exact:true}).click();
+        await scanner.getByRole('button',{name:'Export CSV',exact:true}).click();
         await page.waitForFunction(()=>typeof window.capturedCsv === 'string' && window.capturedCsv.includes('STALEONE'));
         const csv = await page.evaluate(()=>window.capturedCsv);
-        assert(csv.includes('FULLZERO,Zero Corp,IT,1000,0,0,0,SIDEWAYS,NEUTRAL,COMPLETE,100,0,1.1'), csv);
-        assert(csv.includes('PARTONE,Partial One,Banks,1000,5,50000,N/A,SIDEWAYS,PARTIAL,PARTIAL,60,'), csv);
-        assert(csv.includes('STALEONE,Stale One,Energy,N/A,N/A,N/A,N/A,N/A,N/A,UNAVAILABLE,0,N/A,N/A'), csv);
+        const csvLines = csv.split('\n');
+        assert(csvLines.includes('FULLBULL,Full Bull,IT,1000,2,50000,1.5,STRONG_UP,BULLISH,COMPLETE,100,68,2.1'), csv);
+        assert(csvLines.includes('FULLZERO,Full Zero,IT,1000,0,0,0,SIDEWAYS,NEUTRAL,COMPLETE,100,0,1.1'), csv);
+        assert(csvLines.includes('PARTONE,Partial One,Banks,1000,5,50000,N/A,SIDEWAYS,PARTIAL,PARTIAL,60,25,1.8'), csv);
+        assert(csvLines.includes('STALEONE,Stale One,Energy,N/A,N/A,N/A,N/A,N/A,N/A,UNAVAILABLE,0,N/A,N/A'), csv);
         const topBullCard = page.locator('[data-testid="overview"] h2', { hasText: 'Top Bullish Candidates' }).locator('..').locator('..');
+        assert.equal(await topBullCard.getByText('FULLBULL',{exact:true}).count(), 1);
+        assert.equal(await topBullCard.getByText('FULLZERO',{exact:true}).count(), 0);
         assert.equal(await topBullCard.getByText('STALEONE',{exact:true}).count(), 0);
         assert.equal(await topBullCard.getByText('PARTONE',{exact:true}).count(), 0);
-        assert.equal(await page.locator('[data-testid="watchlists"] tr', { hasText: 'STALEONE' }).getByText('BULLISH',{exact:true}).count(), 0);
-        assert.equal(await page.locator('[data-testid="watchlists"]').getByText('PARTIAL',{exact:true}).count(), 1);
-        assert.equal(await page.locator('[data-testid="xray"]').getByText('PARTIAL',{exact:true}).count(), 1);
-        assert.equal(await page.locator('[data-testid="liquidity"]').getByText(/PARTIAL 60%/).count(), 1);
+        const watchlists = page.locator('[data-testid="watchlists"]');
+        assert.equal(await watchlists.locator('tbody tr', { hasText: 'STALEONE' }).getByText('BULLISH',{exact:true}).count(), 0);
+        assert.equal(await watchlists.locator('tbody tr', { hasText: 'PARTONE' }).getByText('PARTIAL',{exact:true}).count(), 1);
+        assert.equal(await watchlists.getByText('PARTIAL',{exact:true}).count(), 1);
+        const xray = page.locator('[data-testid="xray"]');
+        assert.equal(await xray.locator('tbody tr', { hasText: 'PARTONE' }).getByText('PARTIAL',{exact:true}).count(), 1);
+        assert.equal(await xray.getByText('PARTIAL',{exact:true}).count(), 1);
+        const liquidity = page.locator('[data-testid="liquidity"]');
+        assert.equal(await liquidity.locator('tbody tr', { hasText: 'PARTONE' }).getByText('PARTIAL 60%',{exact:true}).count(), 1);
+        assert.equal(await liquidity.locator('tbody tr', { hasText: 'STALEONE' }).getByText('BULLISH',{exact:true}).count(), 0);
+        assert.equal(await liquidity.locator('tbody tr', { hasText: 'STALEONE' }).getByText(/PARTIAL/).count(), 0);
         await shot('scores-dark');
         await page.evaluate(()=>document.documentElement.classList.remove('dark'));
         await shot('scores-light');
