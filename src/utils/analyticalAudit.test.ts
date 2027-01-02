@@ -15,7 +15,9 @@ import {
 import { calculateATR, runAdvancedBacktest } from './backtestEngine.ts';
 import {
   buildLightweightChartSeries,
+  buildScannerCsvContent,
   calculateMarketBreadthAndSentiment,
+  hasValidRelativeVolume,
   isQuoteEligibleForAnalytics,
   isStockEligibleForActionableRanking,
   isStockEligibleForDeepAnalytics,
@@ -928,5 +930,74 @@ test('Directional RVol/BOS require finite changePercent even when momentum weigh
   assert.equal(isQuoteEligibleForAnalytics(staleWithAnalytics), false);
   assert.equal(isStockEligibleForDeepAnalytics(staleWithAnalytics), false);
   assert.equal(isStockEligibleForActionableRanking(staleWithAnalytics), false);
+});
+
+test('hasValidRelativeVolume and buildScannerCsvContent handle genuine zero, partial, unavailable, and stale quotes honestly', () => {
+  const fullScore = calculateMarketScore({
+    changePercent: 2,
+    relativeVolume: 1.5,
+    trend: 'STRONG_UP',
+    hasRecentBullishOB: true,
+    hasRecentBearishOB: false,
+    hasBullishSweep: false,
+    hasBearishSweep: false,
+    hasBOS: true,
+    hasHistoricalCandles: true
+  });
+  const zeroScore = calculateMarketScore({
+    changePercent: 0,
+    relativeVolume: 0,
+    trend: 'SIDEWAYS',
+    hasRecentBullishOB: false,
+    hasRecentBearishOB: false,
+    hasBullishSweep: false,
+    hasBearishSweep: false,
+    hasBOS: false,
+    hasHistoricalCandles: true
+  });
+  const partialScore = calculateMarketScore({
+    changePercent: 5,
+    relativeVolume: null,
+    trend: null,
+    hasRecentBullishOB: false,
+    hasRecentBearishOB: false,
+    hasBullishSweep: false,
+    hasBearishSweep: false,
+    hasBOS: false,
+    hasHistoricalCandles: true
+  });
+
+  const base = {
+    sector: 'IT',
+    lastPrice: 1000,
+    change: 10,
+    changePercent: 1,
+    volume: 50000,
+    volatilityPercent: 2.1,
+    trend: 'STRONG_UP',
+    dataAvailable: true,
+    analyticsAvailable: true,
+    feedStatus: 'LIVE',
+    isDemoData: false
+  } as unknown as StockQuote;
+
+  const fullBull: StockQuote = { ...base, symbol: 'FULLBULL', companyName: 'Full, Corp', avgVolume20D: 1000, relativeVolume: 1.5, bias: 'BULLISH', score: fullScore };
+  const fullZero: StockQuote = { ...base, symbol: 'FULLZERO', companyName: 'Zero Corp', volume: 0, change: 0, changePercent: 0, avgVolume20D: 1000, relativeVolume: 0, trend: 'SIDEWAYS', bias: 'NEUTRAL', score: zeroScore };
+  const partialRow: StockQuote = { ...base, symbol: 'PARTONE', companyName: 'Partial Corp', avgVolume20D: 0, relativeVolume: 0, trend: 'SIDEWAYS', bias: 'BULLISH', score: partialScore };
+  const staleRow: StockQuote = { ...base, symbol: 'STALEONE', companyName: 'Stale Corp', feedStatus: 'STALE', avgVolume20D: 1000, relativeVolume: 1.8, bias: 'BULLISH', score: fullScore };
+
+  assert.equal(hasValidRelativeVolume(fullBull), true);
+  assert.equal(hasValidRelativeVolume(fullZero), true); // genuine 0x with valid positive baseline
+  assert.equal(hasValidRelativeVolume(partialRow), false); // avgVolume20D === 0 -> unavailable
+  assert.equal(hasValidRelativeVolume(staleRow), false); // stale quote excluded
+
+  const csv = buildScannerCsvContent([fullBull, fullZero, partialRow, staleRow]);
+  const lines = csv.split('\n');
+  assert.equal(lines.length, 5);
+  assert.equal(lines[0], 'Symbol,Company Name,Sector,Last Price,Change %,Volume,Relative Volume,Trend,Bias,Score Status,Data Completeness %,Score (-100 to 100),Volatility %');
+  assert.equal(lines[1], `FULLBULL,"Full, Corp",IT,1000,1,50000,1.5,STRONG_UP,BULLISH,COMPLETE,100,${fullScore.totalScore},2.1`);
+  assert.equal(lines[2], 'FULLZERO,Zero Corp,IT,1000,0,0,0,SIDEWAYS,NEUTRAL,COMPLETE,100,0,2.1');
+  assert.equal(lines[3], `PARTONE,Partial Corp,IT,1000,1,50000,N/A,SIDEWAYS,PARTIAL,PARTIAL,60,${partialScore.totalScore},2.1`);
+  assert.equal(lines[4], 'STALEONE,Stale Corp,IT,N/A,N/A,N/A,N/A,N/A,N/A,UNAVAILABLE,0,N/A,N/A');
 });
 

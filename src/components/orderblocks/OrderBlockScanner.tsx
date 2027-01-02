@@ -300,10 +300,10 @@ export function OrderBlockScanner({ stocks, onSelectStock }: OrderBlockScannerPr
                               <div className="flex items-center gap-1 text-[10px] font-mono">
                                 <span className={
                                   fvgStatus === 'FILLED'
-                                    ? 'text-slate-500 line-through'
+                                    ? 'text-slate-400 line-through'
                                     : fvgStatus === 'PARTIAL'
-                                    ? 'text-amber-300'
-                                    : 'text-yellow-400'
+                                    ? 'text-amber-200 font-semibold'
+                                    : 'text-yellow-300 font-semibold'
                                 }>
                                   {fvgStatus === 'FILLED'
                                     ? 'FVG Filled'
@@ -312,7 +312,7 @@ export function OrderBlockScanner({ stocks, onSelectStock }: OrderBlockScannerPr
                                     : 'FVG Open'}
                                 </span>
                                 {fvg.provisionalStatus && (
-                                  <span className="text-amber-400/90">
+                                  <span className="text-amber-200">
                                     (PROV {fvg.provisionalStatus === 'FILLED' ? '100%' : `${fvg.provisionalFillPercent}%`})
                                   </span>
                                 )}
@@ -401,10 +401,10 @@ export function OrderBlockScanner({ stocks, onSelectStock }: OrderBlockScannerPr
                         <span className="text-slate-400">FVG Current Lifecycle:</span>
                         <span className={
                           fvgStatus === 'FILLED'
-                            ? 'text-slate-400'
+                            ? 'text-slate-300 line-through'
                             : fvgStatus === 'PARTIAL'
-                            ? 'text-amber-300 font-semibold'
-                            : 'text-yellow-400 font-semibold'
+                            ? 'text-amber-200 font-semibold'
+                            : 'text-yellow-300 font-semibold'
                         }>
                           {fvgStatus} ({fillPct}% filled){fvg.gapThroughFilled ? ' • gap-through' : ''}
                         </span>
@@ -412,7 +412,7 @@ export function OrderBlockScanner({ stocks, onSelectStock }: OrderBlockScannerPr
                       {fvg.provisionalStatus && (
                         <div className="flex justify-between">
                           <span className="text-slate-400">FVG Provisional (Developing Bar):</span>
-                          <span className="text-amber-300">
+                          <span className="text-amber-200 font-semibold">
                             {fvg.provisionalStatus} ({fvg.provisionalFillPercent}% — awaiting close)
                           </span>
                         </div>

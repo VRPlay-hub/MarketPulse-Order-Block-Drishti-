@@ -6,7 +6,11 @@ import {
   formatPriceINR,
   formatSignedPercent,
   getPriceChangeColorClass,
-  getScoreColorClass
+  getScoreColorClass,
+  hasValidRelativeVolume,
+  isQuoteEligibleForAnalytics,
+  isStockEligibleForDeepAnalytics,
+  resolveScoreStatus
 } from '../../utils/marketFormat.js';
 import { PriceFlash } from '../common/PriceFlash.tsx';
 
@@ -246,8 +250,10 @@ export function WatchlistManager({
                   </tr>
                 ) : (
                   wlStocks.map(stock => {
-                    const hasQuote = stock.dataAvailable !== false && stock.lastPrice > 0;
-                    const hasAnalytics = hasQuote && stock.analyticsAvailable !== false;
+                    const hasQuote = isQuoteEligibleForAnalytics(stock);
+                    const hasAnalytics = isStockEligibleForDeepAnalytics(stock);
+                    const hasRvol = hasValidRelativeVolume(stock);
+                    const sStatus = hasAnalytics ? resolveScoreStatus(stock.score) : 'UNAVAILABLE';
                     return (
                       <tr key={stock.symbol} className="hover:bg-slate-800/40">
                         <td className="py-2 px-3 font-bold text-white">
@@ -266,34 +272,48 @@ export function WatchlistManager({
                             </PriceFlash>
                           ) : 'N/A'}
                         </td>
-                        <td className={`py-2 px-3 text-right font-semibold tabular-nums ${hasQuote ? getPriceChangeColorClass(stock.change) : 'text-slate-500'}`}>
+                        <td className={`py-2 px-3 text-right font-semibold tabular-nums ${hasQuote ? getPriceChangeColorClass(stock.change) : 'text-slate-400'}`}>
                           {hasQuote ? formatSignedPercent(stock.changePercent) : 'N/A'}
                         </td>
                         <td className="py-2 px-3 text-right tabular-nums">
-                          {hasAnalytics && stock.relativeVolume > 0 ? `${stock.relativeVolume}x` : <span className="text-slate-500">N/A</span>}
+                          {hasRvol ? `${stock.relativeVolume}x` : <span className="text-slate-400">N/A</span>}
                         </td>
                         <td className="py-2 px-3 text-center tabular-nums font-semibold">
-                          {hasAnalytics ? (
-                            <span className={getScoreColorClass(stock.score.totalScore)}>
-                              {stock.score.totalScore > 0 ? '+' : ''}{stock.score.totalScore}
-                            </span>
+                          {sStatus !== 'UNAVAILABLE' ? (
+                            <div className="flex flex-col items-center leading-tight">
+                              <span className={sStatus === 'PARTIAL' ? 'text-slate-300' : getScoreColorClass(stock.score.totalScore)}>
+                                {stock.score.totalScore > 0 ? '+' : ''}{stock.score.totalScore}
+                              </span>
+                              {sStatus === 'PARTIAL' && (
+                                <span className="text-[9px] text-amber-300 font-mono">
+                                  {stock.score.dataCompleteness}%
+                                </span>
+                              )}
+                            </div>
                           ) : (
-                            <span className="text-slate-500">N/A</span>
+                            <span className="text-slate-400">N/A</span>
                           )}
                         </td>
                         <td className="py-2 px-3 text-center">
-                          {hasAnalytics ? (
+                          {sStatus === 'COMPLETE' ? (
                             <span className={`text-[10px] px-2 py-0.5 rounded font-semibold ${
                               stock.bias === 'BULLISH'
-                                ? 'bg-emerald-950 text-emerald-400'
+                                ? 'bg-emerald-950 text-emerald-300'
                                 : stock.bias === 'BEARISH'
-                                ? 'bg-rose-950 text-rose-400'
-                                : 'bg-slate-800 text-slate-400'
+                                ? 'bg-rose-950 text-rose-300'
+                                : 'bg-slate-800 text-slate-300'
                             }`}>
                               {stock.bias}
                             </span>
+                          ) : sStatus === 'PARTIAL' ? (
+                            <span
+                              className="text-[10px] px-2 py-0.5 rounded font-semibold bg-amber-950/80 text-amber-200 border border-amber-700/80"
+                              title="Partial inputs — conservative shrinkage toward zero; excluded from directional bias"
+                            >
+                              PARTIAL
+                            </span>
                           ) : (
-                            <span className="text-[10px] px-2 py-0.5 rounded font-semibold bg-slate-900 text-slate-500">
+                            <span className="text-[10px] px-2 py-0.5 rounded font-semibold bg-slate-900 text-slate-400 border border-slate-700">
                               N/A
                             </span>
                           )}

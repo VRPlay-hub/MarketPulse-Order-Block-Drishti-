@@ -372,6 +372,86 @@ export function isStockEligibleForActionableRanking(
   return resolveScoreStatus(stock?.score) === 'COMPLETE';
 }
 
+/**
+ * True only when a stock has eligible deep analytics AND a genuine positive 20D volume baseline.
+ * Distinguishes genuine 0x volume from unavailable (avgVolume20D === 0 / missing).
+ */
+export function hasValidRelativeVolume(
+  stock: StockQuote | null | undefined,
+  options?: QuoteEligibilityOptions
+): boolean {
+  if (!isStockEligibleForDeepAnalytics(stock, options)) return false;
+  if (!stock) return false;
+  return (
+    typeof stock.avgVolume20D === 'number' &&
+    Number.isFinite(stock.avgVolume20D) &&
+    stock.avgVolume20D > 0 &&
+    typeof stock.relativeVolume === 'number' &&
+    Number.isFinite(stock.relativeVolume) &&
+    stock.relativeVolume >= 0
+  );
+}
+
+/**
+ * Formats scanner CSV rows using shared eligibility and score-status helpers so stale,
+ * unavailable, and partial stocks are never exported as complete directional/neutral bias.
+ */
+export function buildScannerCsvContent(stocks: StockQuote[]): string {
+  const headers = [
+    'Symbol',
+    'Company Name',
+    'Sector',
+    'Last Price',
+    'Change %',
+    'Volume',
+    'Relative Volume',
+    'Trend',
+    'Bias',
+    'Score Status',
+    'Data Completeness %',
+    'Score (-100 to 100)',
+    'Volatility %'
+  ];
+
+  const csvCell = (val: string | number) => {
+    const s = String(val);
+    return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+  };
+
+  const rows = stocks.map(s => {
+    const hasQuote = isQuoteEligibleForAnalytics(s);
+    const hasAnalytics = isStockEligibleForDeepAnalytics(s);
+    const hasRvol = hasValidRelativeVolume(s);
+    const sStatus = hasAnalytics ? resolveScoreStatus(s.score) : 'UNAVAILABLE';
+    const biasLabel =
+      sStatus === 'COMPLETE'
+        ? s.bias
+        : sStatus === 'PARTIAL'
+        ? 'PARTIAL'
+        : 'N/A';
+    const scoreVal = sStatus === 'UNAVAILABLE' ? 'N/A' : s.score.totalScore;
+    const completenessVal = hasAnalytics && Number.isFinite(s.score?.dataCompleteness) ? s.score.dataCompleteness : 0;
+
+    return [
+      csvCell(s.symbol),
+      csvCell(s.companyName),
+      csvCell(s.sector),
+      hasQuote ? s.lastPrice : 'N/A',
+      hasQuote && Number.isFinite(s.changePercent) ? s.changePercent : 'N/A',
+      hasQuote && Number.isFinite(s.volume) && s.volume >= 0 ? s.volume : 'N/A',
+      hasRvol ? s.relativeVolume : 'N/A',
+      hasAnalytics && s.trend ? csvCell(s.trend) : 'N/A',
+      biasLabel,
+      sStatus,
+      completenessVal,
+      scoreVal,
+      hasAnalytics && Number.isFinite(s.volatilityPercent) ? s.volatilityPercent : 'N/A'
+    ];
+  });
+
+  return [headers.join(','), ...rows.map(r => r.join(','))].join('\n');
+}
+
 export interface ScannerEligibilitySummary {
   total: number;
   eligible: number;

@@ -14,11 +14,62 @@ const fixture = `
   import { SettingsDataSources } from './src/components/settings/SettingsDataSources.tsx';
   import { loadIsolatedDiagnosticMode, saveIsolatedDiagnosticMode } from './src/utils/marketSync.ts';
   import { StockChartWorkspace } from './src/components/chart/StockChartWorkspace.tsx';
+  import { OrderBlockScanner } from './src/components/orderblocks/OrderBlockScanner.tsx';
+  import { MarketScanner } from './src/components/scanner/MarketScanner.tsx';
+  import { OverviewDashboard } from './src/components/overview/OverviewDashboard.tsx';
+  import { WatchlistManager } from './src/components/watchlists/WatchlistManager.tsx';
+  import { MarketXRay } from './src/components/xray/MarketXRay.tsx';
+  import { LiquidityBoard } from './src/components/liquidity/LiquidityBoard.tsx';
+  import { calculateMarketScore } from './src/utils/calculations.ts';
+  import { deriveSectorsFromStocks } from './src/utils/marketFormat.ts';
   const dailyBars = Array.from({length:80}, (_,i) => {
     const timeUnix = Date.parse('2026-03-09T00:00:00+05:30')/1000 - (79-i)*86400;
     return {timeUnix, timestamp:new Date((timeUnix+19800)*1000).toISOString().slice(0,10),
       open:165, close:166, high:180, low:150, volume:900};
   });
+  const day = (d,o,h,l,c,v=1000,dev=false) => ({
+    timestamp:d, timeUnix:Date.parse(d+'T00:00:00+05:30')/1000, open:o, high:h, low:l, close:c, volume:v, isDeveloping:dev, isComplete:!dev
+  });
+  const fvgStocks = [
+    {
+      symbol:'FVGOPEN', companyName:'Open FVG', sector:'IT', lastPrice:111, change:1, changePercent:1, volume:1000,
+      avgVolume20D:1000, relativeVolume:1, dataAvailable:true, analyticsAvailable:true, candlesAvailable:true, feedStatus:'LIVE', isDemoData:false,
+      trend:'MODERATE_UP', bias:'BULLISH', liquidityLevels:[], volatilityPercent:1.5,
+      score:calculateMarketScore({changePercent:1,relativeVolume:1,trend:'MODERATE_UP',hasRecentBullishOB:true,hasRecentBearishOB:false,hasBullishSweep:false,hasBearishSweep:false,hasBOS:true}),
+      candles1D:[day('2026-03-01',100,101,99.5,100.5),day('2026-03-02',100.5,102,100,101.5),day('2026-03-03',102,103,100,100.2),day('2026-03-04',100.2,111,100.1,110.2,2000),day('2026-03-05',110,112,108,111)],
+      activeOrderBlocks:[{id:'ob-open',symbol:'FVGOPEN',direction:'BULLISH_DEMAND',timeframe:'1D',low:100,high:103,meanThreshold:101.5,formationTime:'2026-03-03',displacementPercent:9.98,hasBreakOfStructure:true,retestCount:0,status:'FRESH',qualityScore:80,explanation:'Open FVG bull OB',ruleVersion:'v1',fairValueGap:{low:103,high:108,size:5,status:'OPEN',fillPercent:0,isFilled:false}}]
+    },
+    {
+      symbol:'FVGPART', companyName:'Partial FVG', sector:'IT', lastPrice:109, change:1, changePercent:1, volume:1000,
+      avgVolume20D:1000, relativeVolume:1, dataAvailable:true, analyticsAvailable:true, candlesAvailable:true, feedStatus:'LIVE', isDemoData:false,
+      trend:'MODERATE_UP', bias:'BULLISH', liquidityLevels:[], volatilityPercent:1.5,
+      score:calculateMarketScore({changePercent:1,relativeVolume:1,trend:'MODERATE_UP',hasRecentBullishOB:true,hasRecentBearishOB:false,hasBullishSweep:false,hasBearishSweep:false,hasBOS:true}),
+      candles1D:[day('2026-03-01',100,101,99.5,100.5),day('2026-03-02',100.5,102,100,101.5),day('2026-03-03',102,103,100,100.2),day('2026-03-04',100.2,111,100.1,110.2,2000),day('2026-03-05',110,112,108,111),day('2026-03-06',110,111,105.5,109)],
+      activeOrderBlocks:[{id:'ob-part',symbol:'FVGPART',direction:'BULLISH_DEMAND',timeframe:'1D',low:100,high:103,meanThreshold:101.5,formationTime:'2026-03-03',displacementPercent:9.98,hasBreakOfStructure:true,retestCount:0,status:'FRESH',qualityScore:80,explanation:'Partial FVG bull OB',ruleVersion:'v1',fairValueGap:{low:103,high:108,size:5,status:'PARTIAL',fillPercent:50,isFilled:false}}]
+    },
+    {
+      symbol:'FVGFULL', companyName:'Filled Bear FVG', sector:'Banks', lastPrice:93, change:-1, changePercent:-1, volume:1000,
+      avgVolume20D:1000, relativeVolume:1, dataAvailable:true, analyticsAvailable:true, candlesAvailable:true, feedStatus:'LIVE', isDemoData:false,
+      trend:'MODERATE_DOWN', bias:'BEARISH', liquidityLevels:[], volatilityPercent:1.5,
+      score:calculateMarketScore({changePercent:-1,relativeVolume:1,trend:'MODERATE_DOWN',hasRecentBullishOB:false,hasRecentBearishOB:true,hasBullishSweep:false,hasBearishSweep:false,hasBOS:true}),
+      candles1D:[day('2026-03-01',102,102.5,101,101.5),day('2026-03-02',101.5,102,100,100.5),day('2026-03-03',100,102,99,101.8),day('2026-03-04',101.8,101.9,91,91.8,2000),day('2026-03-05',92,94,90,91),day('2026-03-06',93,100,92,93)],
+      activeOrderBlocks:[{id:'ob-full',symbol:'FVGFULL',direction:'BEARISH_SUPPLY',timeframe:'1D',low:99,high:102,meanThreshold:100.5,formationTime:'2026-03-03',displacementPercent:-9.82,hasBreakOfStructure:true,retestCount:1,status:'MITIGATED',qualityScore:80,explanation:'Filled FVG bear OB',ruleVersion:'v1',fairValueGap:{low:94,high:99,size:5,status:'FILLED',fillPercent:100,isFilled:true,filledTime:'2026-03-06',gapThroughFilled:false}}]
+    },
+    {
+      symbol:'FVGPROV', companyName:'Provisional FVG', sector:'Energy', lastPrice:109, change:1, changePercent:1, volume:1000,
+      avgVolume20D:1000, relativeVolume:1, dataAvailable:true, analyticsAvailable:true, candlesAvailable:true, feedStatus:'LIVE', isDemoData:false,
+      trend:'MODERATE_UP', bias:'BULLISH', liquidityLevels:[], volatilityPercent:1.5,
+      score:calculateMarketScore({changePercent:1,relativeVolume:1,trend:'MODERATE_UP',hasRecentBullishOB:true,hasRecentBearishOB:false,hasBullishSweep:false,hasBearishSweep:false,hasBOS:true}),
+      candles1D:[day('2026-03-01',100,101,99.5,100.5),day('2026-03-02',100.5,102,100,101.5),day('2026-03-03',102,103,100,100.2),day('2026-03-04',100.2,111,100.1,110.2,2000),day('2026-03-05',110,112,108,111),day('2026-03-06',110,111,105,109,1000,true)],
+      activeOrderBlocks:[{id:'ob-prov',symbol:'FVGPROV',direction:'BULLISH_DEMAND',timeframe:'1D',low:100,high:103,meanThreshold:101.5,formationTime:'2026-03-03',displacementPercent:9.98,hasBreakOfStructure:true,retestCount:0,status:'FRESH',qualityScore:80,explanation:'Developing FVG bull OB',ruleVersion:'v1',fairValueGap:{low:103,high:108,size:5,status:'OPEN',fillPercent:0,isFilled:false,provisionalStatus:'PARTIAL',provisionalFillPercent:60}}]
+    }
+  ];
+  const scoreStocks = [
+    {symbol:'FULLBULL',companyName:'Full Bull',sector:'IT',lastPrice:1000,change:20,changePercent:2,volume:50000,avgVolume20D:1000,relativeVolume:1.5,volatilityPercent:2.1,trend:'STRONG_UP',bias:'BULLISH',dataAvailable:true,analyticsAvailable:true,candlesAvailable:true,feedStatus:'LIVE',isDemoData:false,candles1D:fvgStocks[0].candles1D,activeOrderBlocks:[],liquidityLevels:[],score:calculateMarketScore({changePercent:2,relativeVolume:1.5,trend:'STRONG_UP',hasRecentBullishOB:true,hasRecentBearishOB:false,hasBullishSweep:false,hasBearishSweep:false,hasBOS:true,hasHistoricalCandles:true})},
+    {symbol:'FULLZERO',companyName:'Full Zero',sector:'IT',lastPrice:1000,change:0,changePercent:0,volume:0,avgVolume20D:1000,relativeVolume:0,volatilityPercent:1.1,trend:'SIDEWAYS',bias:'NEUTRAL',dataAvailable:true,analyticsAvailable:true,candlesAvailable:true,feedStatus:'LIVE',isDemoData:false,candles1D:fvgStocks[0].candles1D,activeOrderBlocks:[],liquidityLevels:[],score:calculateMarketScore({changePercent:0,relativeVolume:0,trend:'SIDEWAYS',hasRecentBullishOB:false,hasRecentBearishOB:false,hasBullishSweep:false,hasBearishSweep:false,hasBOS:false,hasHistoricalCandles:true})},
+    {symbol:'PARTONE',companyName:'Partial One',sector:'Banks',lastPrice:1000,change:50,changePercent:5,volume:50000,avgVolume20D:0,relativeVolume:0,volatilityPercent:1.8,trend:'SIDEWAYS',bias:'BULLISH',dataAvailable:true,analyticsAvailable:true,candlesAvailable:true,feedStatus:'LIVE',isDemoData:false,candles1D:fvgStocks[0].candles1D,activeOrderBlocks:[],liquidityLevels:[],score:calculateMarketScore({changePercent:5,relativeVolume:null,trend:null,hasRecentBullishOB:false,hasRecentBearishOB:false,hasBullishSweep:false,hasBearishSweep:false,hasBOS:false,hasHistoricalCandles:true})},
+    {symbol:'STALEONE',companyName:'Stale One',sector:'Energy',lastPrice:1200,change:12,changePercent:1,volume:50000,avgVolume20D:1000,relativeVolume:1.8,volatilityPercent:2.0,trend:'STRONG_UP',bias:'BULLISH',dataAvailable:true,analyticsAvailable:true,candlesAvailable:true,feedStatus:'STALE',isDemoData:false,candles1D:fvgStocks[0].candles1D,activeOrderBlocks:[],liquidityLevels:[],score:calculateMarketScore({changePercent:1,relativeVolume:1.8,trend:'STRONG_UP',hasRecentBullishOB:true,hasRecentBearishOB:false,hasBullishSweep:false,hasBearishSweep:false,hasBOS:true,hasHistoricalCandles:true})}
+  ];
   function ChartFixture() {
     const stock = {symbol:'RELIANCE',companyName:'Fixture',isDemoData:false,lastPrice:179,
       change:1,changePercent:1,relativeVolume:1,candles1D:dailyBars,liquidityLevels:[]};
@@ -26,14 +77,39 @@ const fixture = `
       marketSessionState="MARKET_OPEN" refreshIntervalSec={location.search === '?chart-auto' ? 5 : 0} preferences={{timeframe:'15M'}}
       onChartRateLimit={until=>window.testDeadline=until} />;
   }
+  function FvgFixture() {
+    const [sym, setSym] = useState('FVGPART');
+    return <div className="p-4 space-y-6 bg-slate-950 text-slate-100">
+      <div data-testid="fvg-chart">
+        <StockChartWorkspace stocks={fvgStocks} selectedSymbol={sym} onSelectSymbol={setSym}
+          marketSessionState="MARKET_CLOSED" refreshIntervalSec={0} preferences={{timeframe:'1D',showFVG:true,showOrderBlocks:true}} />
+      </div>
+      <div data-testid="fvg-ob-scanner">
+        <OrderBlockScanner stocks={fvgStocks} onSelectStock={setSym} />
+      </div>
+    </div>;
+  }
+  function ScoresFixture() {
+    const wl = [{id:'wl1',name:'Fixture WL',symbols:scoreStocks.map(s=>s.symbol),createdAt:'2026-03-10',isDefault:true}];
+    const sectors = deriveSectorsFromStocks(scoreStocks);
+    return <div className="p-4 space-y-8 min-h-screen bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100">
+      <section data-testid="scanner"><MarketScanner stocks={scoreStocks} watchlists={wl} onSelectStock={()=>{}} onAddToWatchlist={()=>{}} /></section>
+      <section data-testid="overview"><OverviewDashboard indices={[]} stocks={scoreStocks} sectors={sectors} watchlists={wl} recentTrades={[]} dataSource="LIVE_UPSTOX" onSelectStock={()=>{}} onNavigate={()=>{}} onOpenImporter={()=>{}} /></section>
+      <section data-testid="watchlists"><WatchlistManager watchlists={wl} stocks={scoreStocks} onSelectStock={()=>{}} onCreateWatchlist={()=>{}} onDeleteWatchlist={()=>{}} onRemoveSymbol={()=>{}} onAddSymbol={()=>{}} /></section>
+      <section data-testid="xray"><MarketXRay sectors={sectors} stocks={scoreStocks} onSelectStock={()=>{}} /></section>
+      <section data-testid="liquidity"><LiquidityBoard stocks={scoreStocks} onSelectStock={()=>{}} /></section>
+    </div>;
+  }
   function Panel() {
     const [active, setActive] = useState(() => loadIsolatedDiagnosticMode());
-    return <SettingsDataSources dataSource="LIVE_UPSTOX"
+    return <div className="p-4 min-h-screen bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100"><SettingsDataSources dataSource="LIVE_UPSTOX"
       isDiagnosticMode={active} onToggleDiagnosticMode={next => {
         saveIsolatedDiagnosticMode(next); setActive(next);
-      }} onOpenImporter={()=>{}} onResetData={()=>{}} />;
+      }} onOpenImporter={()=>{}} onResetData={()=>{}} /></div>;
   }
-  createRoot(document.getElementById('root')).render(location.search.startsWith('?chart') ? <ChartFixture/> : location.search ? <App/> : <Panel/>);
+  if (location.search === '?fvg') createRoot(document.getElementById('root')).render(<FvgFixture/>);
+  else if (location.search === '?scores') createRoot(document.getElementById('root')).render(<ScoresFixture/>);
+  else createRoot(document.getElementById('root')).render(location.search.startsWith('?chart') ? <ChartFixture/> : location.search ? <App/> : <Panel/>);
 `;
 
 async function main() {
@@ -95,6 +171,9 @@ async function main() {
           requests.push(u.pathname + u.search);
         if (u.origin !== origin) return route.abort();
         if (u.pathname === '/api/market/candles') {
+          if ((u.searchParams.get('symbol') || '').startsWith('FVG')) {
+            return route.fulfill({json:{data:[],meta:{marketSessionState:'MARKET_CLOSED',serverFetchedAtMs:await page.evaluate(()=>Date.now()),isDevelopingLastCandle:false}}});
+          }
           if (chartStep === 'limited') return route.fulfill({json:{data:[],meta:{
             errorCode:'HTTP_429',retryAfterSeconds:400,developingBarStatus:'UNAVAILABLE',
             isDevelopingLastCandle:false,staleWarning:'Simulated candle cooldown'}}});
@@ -285,8 +364,106 @@ async function main() {
         assert.equal(retained.slow,154.54);
         assert(requests.some(r=>r.includes('mode=incremental') && r.includes('baselineDate=2026-03-10')));
         assert(!requests.some(r=>r.includes('baselineDate=') && (r.includes('mode=full') || r.includes('refresh=1'))));
+        // Extended Phase 11 release-readiness checks: light-mode diagnostics + chart freshness readability
+        await page.goto(origin+'/fixture');
+        await page.evaluate(()=>document.documentElement.classList.remove('dark'));
+        await daily.waitFor();
+        await button('Enable Diagnostic Mode').click();
+        await button('Exit Diagnostic Mode').waitFor();
+        await shot('light-diagnostics');
+
+        chartStep='opening';
+        await page.clock.setSystemTime(new Date('2026-03-10T09:29:55+05:30'));
+        await page.goto(origin+'/fixture?chart');
+        await page.evaluate(()=>document.documentElement.classList.remove('dark'));
+        await waitChart('15M');
+        await page.getByText('DEVELOPING BAR',{exact:true}).waitFor();
+        assert.equal(await page.getByText('LAST KNOWN BAR',{exact:true}).count(),0);
+        assert.equal(await page.getByText('STALE DATA WARNING',{exact:true}).count(),0);
+        chartStep='waiting';
+        await page.clock.setSystemTime(new Date('2026-03-10T09:30:05+05:30'));
+        await button('Refresh').click();
+        await page.getByText('AWAITING 09:30 IST BAR',{exact:true}).waitFor();
+        assert.equal(await page.getByText('CONFIRMED CLOSE',{exact:true}).count(),0);
+        await shot('light-chart-awaiting');
+
+        // FVG OPEN/PARTIAL/FILLED/PROV semantics and chart vs OB scanner consistency
+        await page.goto(origin+'/fixture?fvg');
+        const fvgChart = page.locator('[data-testid="fvg-chart"]');
+        const obScanner = page.locator('[data-testid="fvg-ob-scanner"]');
+        const fvgRow = sym => obScanner.locator('tbody tr', { hasText: sym });
+        await fvgChart.getByText('FVG 50% filled',{exact:true}).waitFor();
+        await fvgRow('FVGOPEN').getByText('FVG Open',{exact:true}).waitFor();
+        assert.equal(await fvgRow('FVGOPEN').getByText(/PROV/).count(), 0);
+        await fvgRow('FVGPART').getByText('FVG 50% filled',{exact:true}).waitFor();
+        assert.equal(await fvgRow('FVGPART').getByText(/PROV/).count(), 0);
+        await fvgRow('FVGFULL').getByText('FVG Filled',{exact:true}).waitFor();
+        assert.equal(await fvgRow('FVGFULL').getByText(/PROV/).count(), 0);
+        await fvgRow('FVGPROV').getByText('FVG Open',{exact:true}).waitFor();
+        await fvgRow('FVGPROV').getByText('(PROV 60%)',{exact:true}).waitFor();
+        assert.equal(await obScanner.locator('tbody tr').getByText('FVG Open',{exact:true}).count(), 2);
+        await shot('fvg-consistency');
+        await fvgRow('FVGPROV').getByRole('button',{name:'Chart',exact:true}).click();
+        await fvgChart.getByText('FVG Open (PROV 60%)',{exact:true}).waitFor();
+        await fvgRow('FVGFULL').getByRole('button',{name:'Chart',exact:true}).click();
+        await fvgChart.getByText('FVG Filled',{exact:true}).waitFor();
+        await fvgRow('FVGOPEN').getByRole('button',{name:'Chart',exact:true}).click();
+        await fvgChart.getByText('FVG Open',{exact:true}).waitFor();
+        await fvgRow('FVGPROV').getByText('FVGPROV',{exact:true}).click();
+        await obScanner.getByText('OPEN (0% filled)',{exact:true}).waitFor();
+        await obScanner.getByText('PARTIAL (60% — awaiting close)',{exact:true}).waitFor();
+        await obScanner.getByRole('button',{name:'Close',exact:true}).click();
+
+        // Score completeness, genuine 0, partial/stale exclusions, CSV export, dark & light screenshots
+        await page.goto(origin+'/fixture?scores');
+        await page.evaluate(()=>document.documentElement.classList.add('dark'));
+        await page.evaluate(()=>{
+          window.capturedCsv = null;
+          const orig = URL.createObjectURL.bind(URL);
+          URL.createObjectURL = blob => {
+            if (blob && typeof blob.text === 'function') blob.text().then(t => { window.capturedCsv = t; });
+            return orig(blob);
+          };
+        });
+        const scanner = page.locator('[data-testid="scanner"]');
+        const scannerRow = sym => scanner.locator('tbody tr', { hasText: sym });
+        await scannerRow('PARTONE').getByText('PARTIAL',{exact:true}).waitFor();
+        assert.equal(await scannerRow('PARTONE').locator('td').nth(6).textContent(), 'N/A');
+        await scannerRow('FULLZERO').getByText('0x',{exact:true}).waitFor();
+        await scannerRow('STALEONE').getByRole('button',{name:'STALEONE',exact:true}).click();
+        await scanner.getByText(/Stale quote — excluded from live analytics/i).first().waitFor();
+        await scanner.getByRole('button',{name:'Close drawer',exact:true}).click();
+        await scanner.getByRole('button',{name:'Export CSV',exact:true}).click();
+        await page.waitForFunction(()=>typeof window.capturedCsv === 'string' && window.capturedCsv.includes('STALEONE'));
+        const csv = await page.evaluate(()=>window.capturedCsv);
+        const csvLines = csv.split('\n');
+        assert(csvLines.includes('FULLBULL,Full Bull,IT,1000,2,50000,1.5,STRONG_UP,BULLISH,COMPLETE,100,68,2.1'), csv);
+        assert(csvLines.includes('FULLZERO,Full Zero,IT,1000,0,0,0,SIDEWAYS,NEUTRAL,COMPLETE,100,0,1.1'), csv);
+        assert(csvLines.includes('PARTONE,Partial One,Banks,1000,5,50000,N/A,SIDEWAYS,PARTIAL,PARTIAL,60,25,1.8'), csv);
+        assert(csvLines.includes('STALEONE,Stale One,Energy,N/A,N/A,N/A,N/A,N/A,N/A,UNAVAILABLE,0,N/A,N/A'), csv);
+        const topBullCard = page.locator('[data-testid="overview"] h2', { hasText: 'Top Bullish Candidates' }).locator('..').locator('..');
+        assert.equal(await topBullCard.getByText('FULLBULL',{exact:true}).count(), 1);
+        assert.equal(await topBullCard.getByText('FULLZERO',{exact:true}).count(), 0);
+        assert.equal(await topBullCard.getByText('STALEONE',{exact:true}).count(), 0);
+        assert.equal(await topBullCard.getByText('PARTONE',{exact:true}).count(), 0);
+        const watchlists = page.locator('[data-testid="watchlists"]');
+        assert.equal(await watchlists.locator('tbody tr', { hasText: 'STALEONE' }).getByText('BULLISH',{exact:true}).count(), 0);
+        assert.equal(await watchlists.locator('tbody tr', { hasText: 'PARTONE' }).getByText('PARTIAL',{exact:true}).count(), 1);
+        assert.equal(await watchlists.getByText('PARTIAL',{exact:true}).count(), 1);
+        const xray = page.locator('[data-testid="xray"]');
+        assert.equal(await xray.locator('tbody tr', { hasText: 'PARTONE' }).getByText('PARTIAL',{exact:true}).count(), 1);
+        assert.equal(await xray.getByText('PARTIAL',{exact:true}).count(), 1);
+        const liquidity = page.locator('[data-testid="liquidity"]');
+        assert.equal(await liquidity.locator('tbody tr', { hasText: 'PARTONE' }).getByText('PARTIAL 60%',{exact:true}).count(), 1);
+        assert.equal(await liquidity.locator('tbody tr', { hasText: 'STALEONE' }).getByText('BULLISH',{exact:true}).count(), 0);
+        assert.equal(await liquidity.locator('tbody tr', { hasText: 'STALEONE' }).getByText(/PARTIAL/).count(), 0);
+        await shot('scores-dark');
+        await page.evaluate(()=>document.documentElement.classList.remove('dark'));
+        await shot('scores-light');
+
         console.log(label+' preserved 80 bars and recalculated both SMAs on session-only refresh');
         console.log(label+' passed chart switches, SMA values, 09:30 rollover and retained bars under 429');
+        console.log(label+' passed FVG consistency, score completeness/stale exclusions, CSV export and light-mode readability');
         assert.deepEqual(errors, []);
         console.log(label + ' passed login, isolation, reload and simulated HTTP 429');
       } catch (error) {

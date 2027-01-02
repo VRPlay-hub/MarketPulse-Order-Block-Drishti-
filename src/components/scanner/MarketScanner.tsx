@@ -12,14 +12,17 @@ import {
 } from 'lucide-react';
 import type { StockQuote, MarketDirection, Watchlist } from '../../types/market.js';
 import {
+  buildScannerCsvContent,
   formatPriceINR,
   formatSignedPercent,
   getPriceChangeColorClass,
   getScoreColorClass,
+  hasValidRelativeVolume,
   isQuoteEligibleForAnalytics,
   isStockEligibleForActionableRanking,
   isStockEligibleForDeepAnalytics,
-  resolveScoreStatus
+  resolveScoreStatus,
+  summarizeScannerEligibility
 } from '../../utils/marketFormat.js';
 import { PriceFlash } from '../common/PriceFlash.tsx';
 
@@ -120,35 +123,7 @@ export function MarketScanner({
   };
 
   const handleExportCSV = () => {
-    const headers = [
-      'Symbol',
-      'Company Name',
-      'Sector',
-      'Last Price',
-      'Change %',
-      'Volume',
-      'Relative Volume',
-      'Trend',
-      'Bias',
-      'Score (-100 to 100)',
-      'Volatility %'
-    ];
-
-    const rows = filteredStocks.map(s => [
-      s.symbol,
-      `"${s.companyName}"`,
-      `"${s.sector}"`,
-      s.lastPrice,
-      s.changePercent,
-      s.volume,
-      s.relativeVolume,
-      s.trend,
-      s.bias,
-      s.score.totalScore,
-      s.volatilityPercent
-    ]);
-
-    const csvContent = [headers.join(','), ...rows.map(r => r.join(','))].join('\n');
+    const csvContent = buildScannerCsvContent(filteredStocks);
     const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
     const url = URL.createObjectURL(blob);
     const link = document.createElement('a');
@@ -193,7 +168,7 @@ export function MarketScanner({
         const allUnavailable = isUpstoxMode && stocks.every(s => s.dataAvailable === false);
         const anyClosed = isUpstoxMode && stocks.some(s => s.feedStatus === 'MARKET_CLOSED');
         const anyStale = isUpstoxMode && stocks.some(s => s.feedStatus === 'STALE');
-        const analyticsReady = stocks.filter(s => s.analyticsAvailable !== false).length;
+        const analyticsReady = summarizeScannerEligibility(stocks).eligible;
 
         if (!isUpstoxMode) {
           return (
@@ -477,34 +452,34 @@ export function MarketScanner({
                         {hasQuote && stock.volume > 0 ? `${(stock.volume / 100000).toFixed(2)}L` : 'N/A'}
                       </td>
                       <td className="py-2 px-3 text-right tabular-nums">
-                        {hasAnalytics && stock.relativeVolume > 0 ? (
+                        {hasValidRelativeVolume(stock) ? (
                           <span className={`px-1.5 py-0.5 rounded text-[11px] font-semibold ${
-                            stock.relativeVolume >= 1.5 ? 'bg-amber-950/80 text-amber-300 border border-amber-800' : 'text-slate-300'
+                            stock.relativeVolume >= 1.5 ? 'bg-amber-950/80 text-amber-200 border border-amber-700' : 'text-slate-300'
                           }`}>
                             {stock.relativeVolume}x
                           </span>
                         ) : (
-                          <span className="text-slate-500 text-[11px]">N/A</span>
+                          <span className="text-slate-400 text-[11px]">N/A</span>
                         )}
                       </td>
                       <td className="py-2 px-3 text-center tabular-nums">
                         {hasAnalytics ? (() => {
                           const sStatus = resolveScoreStatus(stock.score);
-                          if (sStatus === 'UNAVAILABLE') return <span className="text-slate-500 text-[11px]">N/A</span>;
+                          if (sStatus === 'UNAVAILABLE') return <span className="text-slate-400 text-[11px]">N/A</span>;
                           return (
                             <div className="flex flex-col items-center leading-tight">
-                              <span className={`font-semibold ${sStatus === 'PARTIAL' ? 'text-slate-400' : getScoreColorClass(stock.score.totalScore)}`}>
+                              <span className={`font-semibold ${sStatus === 'PARTIAL' ? 'text-slate-300' : getScoreColorClass(stock.score.totalScore)}`}>
                                 {stock.score.totalScore > 0 ? '+' : ''}{stock.score.totalScore}
                               </span>
                               {sStatus === 'PARTIAL' && (
-                                <span className="text-[9px] text-amber-400/90 font-mono">
+                                <span className="text-[9px] text-amber-300 font-mono">
                                   {stock.score.dataCompleteness}%
                                 </span>
                               )}
                             </div>
                           );
                         })() : (
-                          <span className="text-slate-500 text-[11px]">N/A</span>
+                          <span className="text-slate-400 text-[11px]">N/A</span>
                         )}
                       </td>
                       <td className="py-2 px-3 text-center">
@@ -512,7 +487,7 @@ export function MarketScanner({
                           const sStatus = resolveScoreStatus(stock.score);
                           if (sStatus === 'UNAVAILABLE') {
                             return (
-                              <span className="text-[10px] font-semibold px-2 py-0.5 rounded bg-slate-900 text-slate-500 border border-slate-800">
+                              <span className="text-[10px] font-semibold px-2 py-0.5 rounded bg-slate-900 text-slate-400 border border-slate-700">
                                 N/A
                               </span>
                             );
@@ -520,7 +495,7 @@ export function MarketScanner({
                           if (sStatus === 'PARTIAL') {
                             return (
                               <span
-                                className="text-[10px] font-semibold px-2 py-0.5 rounded bg-amber-950/60 text-amber-300 border border-amber-800/70"
+                                className="text-[10px] font-semibold px-2 py-0.5 rounded bg-amber-950/80 text-amber-200 border border-amber-700/80"
                                 title="Partial inputs — conservative shrinkage toward zero; excluded from directional bias"
                               >
                                 PARTIAL
@@ -530,16 +505,16 @@ export function MarketScanner({
                           return (
                             <span className={`text-[10px] font-semibold px-2 py-0.5 rounded ${
                               stock.bias === 'BULLISH'
-                                ? 'bg-emerald-950 text-emerald-400 border border-emerald-800'
+                                ? 'bg-emerald-950 text-emerald-300 border border-emerald-800'
                                 : stock.bias === 'BEARISH'
-                                ? 'bg-rose-950 text-rose-400 border border-rose-800'
-                                : 'bg-slate-800 text-slate-400'
+                                ? 'bg-rose-950 text-rose-300 border border-rose-800'
+                                : 'bg-slate-800 text-slate-300'
                             }`}>
                               {stock.bias}
                             </span>
                           );
                         })() : (
-                          <span className="text-[10px] font-semibold px-2 py-0.5 rounded bg-slate-900 text-slate-500 border border-slate-800">
+                          <span className="text-[10px] font-semibold px-2 py-0.5 rounded bg-slate-900 text-slate-400 border border-slate-700">
                             N/A
                           </span>
                         )}
