@@ -307,7 +307,9 @@ export function SettingsDataSources({
 
       {/* Accurate Feed Status Callout */}
       {isDiagnosticMode ? (
-        <p className="text-xs text-amber-300">Isolated mode is active. Select a single test below. Automatic requests are paused.</p>
+        <p className="text-xs font-medium text-amber-900 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/30 border border-amber-300 dark:border-amber-600/40 rounded px-3 py-2">
+          Isolated mode is active. Select a single test below. Automatic requests are paused.
+        </p>
       ) : upstoxStatus?.isConnected ? (() => {
         const isCandleCooling = effectiveCandleCooldownUntil > nowMs;
         const isQuoteCooling = effectiveQuoteCooldownUntil > nowMs;
@@ -395,11 +397,11 @@ export function SettingsDataSources({
       )}
 
       {/* Real-time Server Proxy & Caching Diagnostics Card */}
-      <div className="bg-slate-900/60 border border-slate-800 rounded p-5 space-y-4">
+      <div className="bg-white dark:bg-slate-900/60 border border-slate-300 dark:border-slate-800 rounded p-5 space-y-4 text-slate-900 dark:text-slate-100">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
           <div className="flex items-center gap-2">
-            <Server className="w-4 h-4 text-sky-400" />
-            <h2 className="text-xs font-semibold text-slate-200 uppercase tracking-wide">
+            <Server className="w-4 h-4 text-sky-700 dark:text-sky-400" />
+            <h2 className="text-xs font-semibold text-slate-800 dark:text-slate-200 uppercase tracking-wide">
               Server-Side Market Data Proxy & Cache Monitor
             </h2>
           </div>
@@ -407,7 +409,7 @@ export function SettingsDataSources({
             onClick={handleRunDiagnostics}
             disabled={isPinging || isDiagnosticMode || isolatedRunningTarget !== null || maxActiveCooldownUntil > nowMs}
             title={isDiagnosticMode ? 'Exit diagnostic mode to run the full feed checks' : undefined}
-            className="flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium text-sky-300 bg-sky-950/60 hover:bg-sky-900/60 border border-sky-800/80 rounded transition cursor-pointer disabled:opacity-50"
+            className="flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium text-sky-900 dark:text-sky-300 bg-sky-50 dark:bg-sky-950/60 hover:bg-sky-100 dark:hover:bg-sky-900/60 border border-sky-300 dark:border-sky-800/80 rounded transition cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed"
           >
             <Activity className={`w-3.5 h-3.5 ${isPinging ? 'animate-spin' : ''}`} />
             <span>{isPinging ? 'Pinging Proxy...' : 'Run Feed Diagnostics'}</span>
@@ -424,12 +426,12 @@ export function SettingsDataSources({
             ] as const).map(([key, label]) => {
               const last = isolatedResults[key];
               return (
-                <div key={key} className="rounded border border-slate-800 bg-slate-950 p-3 text-xs">
-                  <div className="text-slate-400">{label} · Last test</div>
-                  <div className="mt-1 font-mono font-semibold">
+                <div key={key} className="rounded border border-slate-300 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 p-3 text-xs">
+                  <div className="text-slate-600 dark:text-slate-400">{label} · Last test</div>
+                  <div className="mt-1 font-mono font-semibold text-slate-900 dark:text-slate-100">
                     {isolatedRunningTarget === key ? 'Checking…' : last?.status ?? 'Not tested'}
                   </div>
-                  {last && <div className="mt-1 text-slate-400">{last.checkedAtIST}</div>}
+                  {last && <div className="mt-1 text-slate-600 dark:text-slate-400">{last.checkedAtIST}</div>}
                 </div>
               );
             })}
@@ -707,19 +709,19 @@ export function SettingsDataSources({
         {onChangeRefreshInterval && (() => {
           const schedule = resolveRefreshSchedule(refreshIntervalSec);
           return (
-            <div className="pt-3 border-t border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="pt-3 border-t border-slate-300 dark:border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
               <div>
-                <div className="text-xs font-medium text-slate-200">Market-Hours Price Refresh Interval</div>
-                <p className="text-[11px] text-slate-400 mt-0.5">
+                <div className="text-xs font-medium text-slate-900 dark:text-slate-200">Market-Hours Price Refresh Interval</div>
+                <p className="text-[11px] text-slate-700 dark:text-slate-400 mt-0.5">
                   REST polling only during NSE regular hours (Mon–Fri, 09:15–15:30 IST). Pauses when hidden or outside market hours.
                 </p>
-                <p className="text-[11px] font-mono text-sky-400/90 mt-1">
+                <p className="text-[11px] font-mono text-sky-800 dark:text-sky-400/90 mt-1">
                   {schedule.priceSec === 0
                     ? 'Manual refresh only — automatic polling paused.'
                     : `Prices & indices: ${schedule.priceSec}s • Chart candles: ${schedule.candleSec}s • Scores: ${schedule.analyticsSec}s`}
                 </p>
               </div>
-              <div className="flex flex-wrap items-center gap-1 bg-slate-950 p-1 rounded border border-slate-800 font-mono text-xs shrink-0">
+              <div className="flex flex-wrap items-center gap-1 bg-slate-100 dark:bg-slate-950 p-1 rounded border border-slate-300 dark:border-slate-800 font-mono text-xs shrink-0">
                 {REFRESH_INTERVAL_OPTIONS.map(val => (
                   <button
                     key={val}
@@ -728,7 +730,7 @@ export function SettingsDataSources({
                     className={`px-2.5 py-1 rounded transition-colors cursor-pointer ${
                       refreshIntervalSec === val
                         ? 'bg-sky-600 text-white font-semibold'
-                        : 'text-slate-400 hover:text-white'
+                        : 'text-slate-700 dark:text-slate-400 hover:text-slate-950 dark:hover:text-white'
                     }`}
                   >
                     {val === 0 ? 'Off' : `${val}s`}
@@ -739,22 +741,22 @@ export function SettingsDataSources({
           );
         })()}
         {/* Isolated Diagnostic Mode Toggle & Isolated Candle Diagnostics */}
-        <div className="pt-4 border-t border-slate-800 space-y-4">
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-3.5 rounded bg-slate-950 border border-slate-800">
+        <div className="pt-4 border-t border-slate-300 dark:border-slate-800 space-y-4">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-3.5 rounded bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-800">
             <div className="space-y-1">
               <div className="flex items-center gap-2">
-                <span className="text-xs font-semibold text-slate-200 uppercase tracking-wide">
+                <span className="text-xs font-semibold text-slate-800 dark:text-slate-200 uppercase tracking-wide">
                   Isolated Diagnostic Mode
                 </span>
                 <span className={`px-1.5 py-0.5 rounded text-[10px] font-mono font-bold ${
                   isDiagnosticMode
-                    ? 'bg-amber-500/20 text-amber-300 border border-amber-500/50'
-                    : 'bg-slate-900 text-slate-400 border border-slate-700'
+                    ? 'bg-amber-100 dark:bg-amber-500/20 text-amber-900 dark:text-amber-300 border border-amber-400 dark:border-amber-500/50'
+                    : 'bg-slate-200 dark:bg-slate-900 text-slate-700 dark:text-slate-400 border border-slate-400 dark:border-slate-700'
                 }`}>
                   {isDiagnosticMode ? 'ACTIVE' : 'OFF'}
                 </span>
               </div>
-              <p className="text-[11px] text-slate-400 max-w-2xl">
+              <p className="text-[11px] text-slate-700 dark:text-slate-400 max-w-2xl">
                 Persists across reloads. When enabled, disables automatic quote polling, chart polling, 24-symbol hydration, visibility resumes, and the 30s local status poll so you can run single isolated upstream probes without interference.
               </p>
             </div>
@@ -773,7 +775,7 @@ export function SettingsDataSources({
                     type="button"
                     disabled={isPinging}
                     onClick={() => onToggleDiagnosticMode(true)}
-                    className="px-3 py-1.5 rounded text-xs font-medium bg-slate-900 hover:bg-slate-800 text-amber-300 border border-amber-600/50 cursor-pointer"
+                    className="px-3 py-1.5 rounded text-xs font-medium bg-amber-50 dark:bg-slate-900 hover:bg-amber-100 dark:hover:bg-slate-800 text-amber-900 dark:text-amber-300 border border-amber-400 dark:border-amber-600/50 cursor-pointer"
                   >
                     Enable Diagnostic Mode
                   </button>
@@ -785,10 +787,10 @@ export function SettingsDataSources({
           <div className="space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
-                <h3 className="text-xs font-semibold text-slate-200 uppercase tracking-wide">
+                <h3 className="text-xs font-semibold text-slate-800 dark:text-slate-200 uppercase tracking-wide">
                   Isolated Candle Diagnostics
                 </h3>
-                <p className="text-[11px] text-slate-400 mt-0.5">
+                <p className="text-[11px] text-slate-700 dark:text-slate-400 mt-0.5">
                   {isDiagnosticMode ? 'Choose one read-only test.' : 'Enable Diagnostic Mode above to use these buttons.'} Each button sends at most 1 genuine upstream request, never auto-retries, respects active cooldowns, and displays safe HTTP metadata only.
                 </p>
               </div>
@@ -796,7 +798,7 @@ export function SettingsDataSources({
                 type="button"
                 onClick={loadStatus}
                 title="Check cooldowns known to this Worker without running any broker tests"
-                className="px-2.5 py-1 rounded text-[11px] font-mono text-slate-300 bg-slate-950 hover:bg-slate-900 border border-slate-700 cursor-pointer"
+                className="px-2.5 py-1 rounded text-[11px] font-mono text-slate-800 dark:text-slate-300 bg-slate-100 dark:bg-slate-950 hover:bg-slate-200 dark:hover:bg-slate-900 border border-slate-400 dark:border-slate-700 cursor-pointer"
               >
                 Check Local Cooldowns
               </button>
@@ -813,7 +815,7 @@ export function SettingsDataSources({
                   type="button"
                   disabled={!isDiagnosticMode || isPinging || isolatedRunningTarget !== null || deadlineFor(item.target) > nowMs}
                   onClick={() => void handleRunIsolatedProbe(item.target)}
-                  className="px-3 py-1.5 rounded text-xs font-medium text-sky-200 bg-sky-950/60 hover:bg-sky-900/60 border border-sky-700/70 transition cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+                  className="px-3 py-1.5 rounded text-xs font-medium text-sky-900 dark:text-sky-200 bg-sky-50 dark:bg-sky-950/60 hover:bg-sky-100 dark:hover:bg-sky-900/60 border border-sky-400 dark:border-sky-700/70 transition cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed"
                 >
                   {isolatedRunningTarget === item.target ? `Testing ${item.label.replace('Test ', '')}...` : item.label}
                 </button>
@@ -821,13 +823,13 @@ export function SettingsDataSources({
             </div>
 
             {effectiveCandleCooldownUntil > nowMs && (
-              <p className="text-xs text-amber-300">Candle tests paused for {formatCooldownDuration((effectiveCandleCooldownUntil - nowMs) / 1000)}. Both candle tests wait together as a precaution. No automatic retry.</p>
+              <p className="text-xs font-medium text-amber-900 dark:text-amber-300">Candle tests paused for {formatCooldownDuration((effectiveCandleCooldownUntil - nowMs) / 1000)}. Both candle tests wait together as a precaution. No automatic retry.</p>
             )}
             {effectiveQuoteCooldownUntil > nowMs && (
-              <p className="text-xs text-amber-300">Quote test paused for {formatCooldownDuration((effectiveQuoteCooldownUntil - nowMs) / 1000)}.</p>
+              <p className="text-xs font-medium text-amber-900 dark:text-amber-300">Quote test paused for {formatCooldownDuration((effectiveQuoteCooldownUntil - nowMs) / 1000)}.</p>
             )}
             {isolatedError && (
-              <div className="p-2.5 rounded bg-rose-950/40 border border-rose-700/70 text-rose-200 text-xs font-mono">
+              <div className="p-2.5 rounded bg-rose-50 dark:bg-rose-950/40 border border-rose-300 dark:border-rose-700/70 text-rose-900 dark:text-rose-200 text-xs font-mono">
                 {isolatedError}
               </div>
             )}
@@ -835,57 +837,57 @@ export function SettingsDataSources({
             {Object.values(isolatedResults).length > 0 && (
               <div className="space-y-2">
                 <button type="button" disabled={isolatedRunningTarget !== null} onClick={copyReport}
-                  className="rounded border border-sky-700 px-3 py-2 text-xs text-sky-300">
+                  className="rounded border border-sky-400 dark:border-sky-700 bg-sky-50 dark:bg-transparent px-3 py-2 text-xs font-medium text-sky-900 dark:text-sky-300 cursor-pointer disabled:opacity-60">
                   Copy diagnostic report
                 </button>
-                <span role="status" className="ml-2 text-xs">{copyStatus}</span>
+                <span role="status" className="ml-2 text-xs text-slate-800 dark:text-slate-200">{copyStatus}</span>
                 {(['reliance_quote', 'reliance_daily', 'reliance_intraday_15m'] as const).map(targetKey => {
                   const res = isolatedResults[targetKey];
                   if (!res) return null;
                   const meta = res.responseMetadata;
                   const toneClass =
                     res.status === 'PASS'
-                      ? 'border-emerald-700/70 bg-emerald-950/20'
+                      ? 'border-emerald-300 dark:border-emerald-700/70 bg-emerald-50 dark:bg-emerald-950/20'
                       : res.status === 'RATE_LIMITED' || res.status === 'SKIPPED_COOLDOWN'
-                      ? 'border-amber-700/70 bg-amber-950/20'
-                      : 'border-rose-700/70 bg-rose-950/20';
+                      ? 'border-amber-300 dark:border-amber-700/70 bg-amber-50 dark:bg-amber-950/20'
+                      : 'border-rose-300 dark:border-rose-700/70 bg-rose-50 dark:bg-rose-950/20';
 
                   return (
                     <div key={targetKey} className={`p-3 rounded border font-mono text-[11px] space-y-1.5 ${toneClass}`}>
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <div className="flex items-center gap-2">
-                          <span className="font-bold text-white">{res.label}</span>
-                          <span className="px-1.5 py-0.5 rounded bg-slate-900 border border-slate-700 text-[10px] text-slate-200">
+                          <span className="font-bold text-slate-900 dark:text-white">{res.label}</span>
+                          <span className="px-1.5 py-0.5 rounded bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 text-[10px] font-semibold text-slate-900 dark:text-slate-200">
                             {res.status}
                           </span>
-                          <span className="text-[10px] text-slate-400">
+                          <span className="text-[10px] text-slate-700 dark:text-slate-400">
                             {res.upstreamRequestSent ? 'UPSTREAM SENT (1 req)' : 'SKIPPED (0 req)'}
                           </span>
                         </div>
-                        <span className="text-slate-400 tabular-nums">{res.latencyMs}ms • {res.checkedAtIST}</span>
+                        <span className="text-slate-700 dark:text-slate-400 tabular-nums">{res.latencyMs}ms • {res.checkedAtIST}</span>
                       </div>
 
-                      <div className="text-slate-200">{res.summary}</div>
-                      {res.skippedReason && <div className="text-amber-300">{res.skippedReason}</div>}
+                      <div className="text-slate-900 dark:text-slate-200">{res.summary}</div>
+                      {res.skippedReason && <div className="text-amber-900 dark:text-amber-300">{res.skippedReason}</div>}
 
-                      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-x-4 gap-y-1 text-[10px] text-slate-400 pt-1 border-t border-slate-800/80">
-                        <div>HTTP Status: <span className="text-slate-200">{meta.httpStatus ?? 'n/a'}</span></div>
-                        <div>Category: <span className="text-slate-200">{meta.category}</span></div>
-                        <div>Format: <span className="text-slate-200">{meta.responseFormat}</span></div>
-                        <div>Content-Type: <span className="text-slate-200">{meta.contentType ?? 'none'}</span></div>
-                        <div>Cause: <span className="text-slate-200">{res.cause ?? 'none'}</span></div>
-                        <div>Confidence: <span className="text-slate-200">{meta.classificationConfidence}</span></div>
-                        <div>Error Code: <span className="text-slate-200">{meta.upstreamErrorCode ?? 'none'}</span></div>
-                        <div>Error Reason: <span className="text-slate-200">{meta.errorReason ?? 'none'}</span></div>
-                        <div>Raw Retry-After: <span className="text-slate-200">{meta.rawRetryAfter ?? 'none'}</span></div>
-                        <div>Parsed Retry-After: <span className="text-slate-200">{meta.retryAfterSeconds != null ? `${meta.retryAfterSeconds}s` : 'none'}</span></div>
-                        <div>Server Header: <span className="text-slate-200">{meta.serverHeader ?? 'absent'}</span></div>
-                        <div>CF-Ray Present: <span className="text-slate-200">{meta.cfRayPresent ? 'yes' : 'no'}</span></div>
-                        <div>Request ID: <span className="text-slate-200">{meta.upstreamRequestId ?? 'absent'}</span></div>
-                        <div>Market Data TS: <span className="text-slate-200">{res.marketDataTimestampIST ?? 'n/a'}</span></div>
-                        <div>Isolate Counts: <span className="text-slate-200">{res.requestCounts.requestsLast1m}/1m · {res.requestCounts.requestsLast30m}/30m</span></div>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-x-4 gap-y-1 text-[10px] text-slate-700 dark:text-slate-400 pt-1 border-t border-slate-300 dark:border-slate-800/80">
+                        <div>HTTP Status: <span className="text-slate-900 dark:text-slate-200">{meta.httpStatus ?? 'n/a'}</span></div>
+                        <div>Category: <span className="text-slate-900 dark:text-slate-200">{meta.category}</span></div>
+                        <div>Format: <span className="text-slate-900 dark:text-slate-200">{meta.responseFormat}</span></div>
+                        <div>Content-Type: <span className="text-slate-900 dark:text-slate-200">{meta.contentType ?? 'none'}</span></div>
+                        <div>Cause: <span className="text-slate-900 dark:text-slate-200">{res.cause ?? 'none'}</span></div>
+                        <div>Confidence: <span className="text-slate-900 dark:text-slate-200">{meta.classificationConfidence}</span></div>
+                        <div>Error Code: <span className="text-slate-900 dark:text-slate-200">{meta.upstreamErrorCode ?? 'none'}</span></div>
+                        <div>Error Reason: <span className="text-slate-900 dark:text-slate-200">{meta.errorReason ?? 'none'}</span></div>
+                        <div>Raw Retry-After: <span className="text-slate-900 dark:text-slate-200">{meta.rawRetryAfter ?? 'none'}</span></div>
+                        <div>Parsed Retry-After: <span className="text-slate-900 dark:text-slate-200">{meta.retryAfterSeconds != null ? `${meta.retryAfterSeconds}s` : 'none'}</span></div>
+                        <div>Server Header: <span className="text-slate-900 dark:text-slate-200">{meta.serverHeader ?? 'absent'}</span></div>
+                        <div>CF-Ray Present: <span className="text-slate-900 dark:text-slate-200">{meta.cfRayPresent ? 'yes' : 'no'}</span></div>
+                        <div>Request ID: <span className="text-slate-900 dark:text-slate-200">{meta.upstreamRequestId ?? 'absent'}</span></div>
+                        <div>Market Data TS: <span className="text-slate-900 dark:text-slate-200">{res.marketDataTimestampIST ?? 'n/a'}</span></div>
+                        <div>Isolate Counts: <span className="text-slate-900 dark:text-slate-200">{res.requestCounts.requestsLast1m}/1m · {res.requestCounts.requestsLast30m}/30m</span></div>
                       </div>
-                      <div className="text-[10px] text-slate-500">
+                      <div className="text-[10px] text-slate-600 dark:text-slate-500">
                         Classification note: {meta.classificationReason}
                       </div>
                     </div>

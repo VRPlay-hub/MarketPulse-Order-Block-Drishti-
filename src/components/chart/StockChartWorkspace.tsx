@@ -1339,50 +1339,50 @@ export function StockChartWorkspace({
 
       {/* Prominent Accurate Feed State & Freshness Callout */}
       {currentStock.isDemoData ? (
-        <div className="flex items-center justify-between px-3 py-1.5 rounded bg-amber-950/40 border border-amber-600/40 text-[11px] text-amber-200">
+        <div className="flex items-center justify-between px-3 py-1.5 rounded bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-600/40 text-[11px] text-amber-950 dark:text-amber-200">
           <div className="flex items-center gap-2">
             <span className="px-1.5 py-0.5 rounded text-[10px] font-bold bg-amber-500 text-slate-950 uppercase shrink-0">
               DEMO DATA — NOT LIVE MARKET DATA
             </span>
-            <span className="text-slate-300">
+            <span className="text-slate-800 dark:text-slate-300">
               Candlestick bars and indicators for {currentStock.symbol} are simulated demonstration values. Not genuine NSE execution prices.
             </span>
           </div>
-          <span className="font-mono text-amber-400 hidden sm:inline text-[10px]">DEMO MODE</span>
+          <span className="font-mono text-amber-800 dark:text-amber-400 hidden sm:inline text-[10px]">DEMO MODE</span>
         </div>
       ) : chartSeries.candles.length === 0 ? (
-        <div className="flex items-center justify-between px-3 py-1.5 rounded bg-rose-950/40 border border-rose-600/40 text-[11px] text-rose-200">
+        <div className="flex items-center justify-between px-3 py-1.5 rounded bg-rose-50 dark:bg-rose-950/40 border border-rose-300 dark:border-rose-600/40 text-[11px] text-rose-950 dark:text-rose-200">
           <div className="flex items-center gap-2">
-            <span className="px-1.5 py-0.5 rounded text-[10px] font-bold bg-rose-500 text-white uppercase shrink-0">
+            <span className="px-1.5 py-0.5 rounded text-[10px] font-bold bg-rose-600 dark:bg-rose-500 text-white uppercase shrink-0">
               {isLoadingCandles ? 'LOADING CANDLES' : 'CANDLES UNAVAILABLE'}
             </span>
-            <span className="text-slate-300">
+            <span className="text-slate-800 dark:text-slate-300">
               {isLoadingCandles
                 ? `Fetching genuine ${timeframe} OHLCV candles for ${currentStock.symbol} from Upstox API v3...`
                 : candleFetchError || `No genuine ${timeframe} OHLCV candles returned by Upstox API v3 for ${currentStock.symbol}. Synthetic candles are disabled.`}
             </span>
           </div>
-          <span className="font-mono text-rose-400 hidden sm:inline text-[10px]">NO SYNTHETIC FALLBACK</span>
+          <span className="font-mono text-rose-800 dark:text-rose-400 hidden sm:inline text-[10px]">NO SYNTHETIC FALLBACK</span>
         </div>
       ) : (
         <div className={`flex flex-col sm:flex-row sm:items-center justify-between gap-2 px-3 py-1.5 rounded text-[11px] ${
           authExpiredActive
-            ? 'bg-rose-950/40 border border-rose-600/40 text-rose-200'
+            ? 'bg-rose-50 dark:bg-rose-950/40 border border-rose-300 dark:border-rose-600/40 text-rose-950 dark:text-rose-200'
             : isStale
-            ? 'bg-amber-950/40 border border-amber-600/40 text-amber-200'
+            ? 'bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-600/40 text-amber-950 dark:text-amber-200'
             : !isMarketOpen
-            ? 'bg-sky-950/40 border border-sky-600/40 text-sky-200'
-            : 'bg-emerald-950/40 border border-emerald-600/40 text-emerald-200'
+            ? 'bg-sky-50 dark:bg-sky-950/40 border border-sky-300 dark:border-sky-600/40 text-sky-950 dark:text-sky-200'
+            : 'bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-300 dark:border-emerald-600/40 text-emerald-950 dark:text-emerald-200'
         }`}>
           <div className="flex flex-wrap items-center gap-2">
             <span className={`px-1.5 py-0.5 rounded text-[10px] font-bold uppercase shrink-0 ${
               authExpiredActive
-                ? 'bg-rose-500 text-white'
+                ? 'bg-rose-600 dark:bg-rose-500 text-white'
                 : isStale
                 ? 'bg-amber-500 text-slate-950'
                 : !isMarketOpen
-                ? 'bg-sky-500 text-slate-950'
-                : 'bg-emerald-500 text-slate-950'
+                ? 'bg-sky-600 dark:bg-sky-500 text-white dark:text-slate-950'
+                : 'bg-emerald-600 dark:bg-emerald-500 text-white dark:text-slate-950'
             }`}>
               {authExpiredActive
                 ? 'UPSTOX TOKEN EXPIRED'
@@ -1395,20 +1395,20 @@ export function StockChartWorkspace({
                 : `UPSTOX v3 • ${refreshLabel}`}
             </span>
 
-            <span className={`px-1.5 py-0.5 rounded text-[10px] font-mono border shrink-0 ${
+            <span className={`px-1.5 py-0.5 rounded text-[10px] font-mono font-semibold border shrink-0 ${
               awaitingSlot || isDevelopingLast
-                ? 'bg-amber-500/15 text-amber-300 border-amber-500/40'
-                : 'bg-slate-900/70 text-slate-300 border-slate-700'
+                ? 'bg-amber-100 dark:bg-amber-500/15 text-amber-900 dark:text-amber-300 border-amber-400 dark:border-amber-500/40'
+                : 'bg-slate-200 dark:bg-slate-900/70 text-slate-900 dark:text-slate-300 border-slate-400 dark:border-slate-700'
             }`}>
               {isStale ? 'LAST KNOWN BAR' : awaitingSlot ? `AWAITING ${awaitingSlot} IST BAR` : isDevelopingLast ? 'DEVELOPING BAR' : 'CONFIRMED CLOSE'}
             </span>
 
-            <span className="text-slate-300">
-              {awaitingSlot && <span className="text-amber-300">The last bar may still change. </span>}
+            <span className="text-slate-800 dark:text-slate-300">
+              {awaitingSlot && <span className="text-amber-900 dark:text-amber-300 font-medium">The last bar may still change. </span>}
               {chartSeries.candles.length} {timeframe} bars
               {latestCandle?.timestamp ? ` • Broker bar: ${latestCandle.timestamp}${isIntraday ? ' IST' : ''}` : ''}
               {isUpstoxMode && (
-                <span className="text-slate-400" title={freshness.brokerDelayNote}>
+                <span className="text-slate-700 dark:text-slate-400" title={freshness.brokerDelayNote}>
                   {` • Source: ${freshness.sourceLabel} (fetched ${freshness.upstreamTimeLabel})`}
                   {freshness.probeLabel ? ` • ${freshness.probeLabel}` : ''}
                   {awaitingSlot && freshness.awaitingElapsedLabel ? ` • +${freshness.awaitingElapsedLabel} awaiting ${awaitingSlot} IST` : ''}
@@ -1420,18 +1420,18 @@ export function StockChartWorkspace({
 
           <div className="flex items-center gap-2 font-mono text-[10px] shrink-0">
             {isBackgroundRefreshing && (
-              <span className="text-sky-300 flex items-center gap-1">
+              <span className="text-sky-800 dark:text-sky-300 flex items-center gap-1 font-medium">
                 <RefreshCw className="w-3 h-3 animate-spin" />
                 Refreshing
               </span>
             )}
             {candleFetchError && (
-              <span className="text-amber-300 flex items-center gap-1" title={candleFetchError}>
+              <span className="text-amber-900 dark:text-amber-300 flex items-center gap-1 font-medium" title={candleFetchError}>
                 <AlertTriangle className="w-3 h-3" />
                 Preserved last valid bars
               </span>
             )}
-            <span className="text-slate-400">
+            <span className="text-slate-700 dark:text-slate-400">
               {isChartAutoRefreshActive
                 ? `Price: ${refreshIntervalSec}s • Bar: ${effectiveCandleRefreshSec}s`
                 : refreshIntervalSec === 0
@@ -1520,6 +1520,32 @@ export function StockChartWorkspace({
                       <span>Retests: {ob.retestCount}</span>
                       <span>Status: {ob.status}{isProv ? ' (Intrabar)' : ''}</span>
                     </div>
+                    {ob.fairValueGap && (() => {
+                      const fvg = ob.fairValueGap;
+                      const fvgStatus = fvg.status ?? (fvg.isFilled ? 'FILLED' : 'OPEN');
+                      const fillPct = fvg.fillPercent ?? (fvgStatus === 'FILLED' ? 100 : 0);
+                      return (
+                        <div className="text-[10px] pt-1 border-t border-slate-900 flex flex-wrap items-center justify-between gap-2 font-mono">
+                          <span className="text-slate-400">FVG: Rs. {fvg.low}–{fvg.high}</span>
+                          <span className={
+                            fvgStatus === 'FILLED'
+                              ? 'text-slate-400 line-through'
+                              : fvgStatus === 'PARTIAL'
+                              ? 'text-amber-200 font-semibold'
+                              : 'text-yellow-300 font-semibold'
+                          }>
+                            {fvgStatus === 'FILLED'
+                              ? 'FVG Filled'
+                              : fvgStatus === 'PARTIAL'
+                              ? `FVG ${fillPct}% filled`
+                              : 'FVG Open'}
+                            {fvg.provisionalStatus
+                              ? ` (PROV ${fvg.provisionalStatus === 'FILLED' ? '100%' : `${fvg.provisionalFillPercent}%`})`
+                              : ''}
+                          </span>
+                        </div>
+                      );
+                    })()}
                   </div>
                 );
               })}

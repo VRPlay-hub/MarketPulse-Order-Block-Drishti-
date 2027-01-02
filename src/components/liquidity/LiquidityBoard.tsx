@@ -7,6 +7,8 @@ import {
   formatSignedPercent,
   getPriceChangeColorClass,
   getScoreColorClass,
+  hasValidRelativeVolume,
+  isQuoteEligibleForAnalytics,
   isStockEligibleForDeepAnalytics,
   resolveScoreStatus,
   summarizeScannerEligibility
@@ -323,10 +325,11 @@ export function LiquidityBoard({ stocks, onSelectStock }: LiquidityBoardProps) {
             <tbody className="divide-y divide-slate-800/60">
               {scoredStocks.map((stock, idx) => {
                 const score = stock.dynamicScore;
-                const hasQuote = stock.dataAvailable !== false && stock.lastPrice > 0;
+                const hasQuote = isQuoteEligibleForAnalytics(stock);
                 const hasAnalytics = stock.hasAnalytics;
+                const hasRvol = hasValidRelativeVolume(stock);
                 const isExpanded = expandedSymbol === stock.symbol;
-                const sweeps = stock.liquidityLevels.filter(l => l.isSwept);
+                const sweeps = hasAnalytics ? stock.liquidityLevels.filter(l => l.isSwept) : [];
 
                 return (
                   <Fragment key={stock.symbol}>
@@ -338,31 +341,31 @@ export function LiquidityBoard({ stocks, onSelectStock }: LiquidityBoardProps) {
                         {hasAnalytics && stock.scoreStatus === 'COMPLETE'
                           ? `#${idx + 1}`
                           : hasAnalytics && stock.scoreStatus === 'PARTIAL'
-                          ? <span className="text-amber-400/90 text-[10px]">PART</span>
-                          : <span className="text-slate-600">—</span>}
+                          ? <span className="text-amber-300 text-[10px]">PART</span>
+                          : <span className="text-slate-400">—</span>}
                       </td>
                       <td className="py-2.5 px-3 font-bold text-white">
                         <div className="flex items-center gap-1.5">
                           <span>{stock.symbol}</span>
                           {hasAnalytics && stock.scoreStatus === 'COMPLETE' ? (
-                            <span className={`text-[10px] px-1.5 py-0.2 rounded ${
+                            <span className={`text-[10px] px-1.5 py-0.5 rounded font-semibold ${
                               score.direction === 'BULLISH'
-                                ? 'bg-emerald-950 text-emerald-400'
+                                ? 'bg-emerald-950 text-emerald-300'
                                 : score.direction === 'BEARISH'
-                                ? 'bg-rose-950 text-rose-400'
-                                : 'bg-slate-800 text-slate-400'
+                                ? 'bg-rose-950 text-rose-300'
+                                : 'bg-slate-800 text-slate-300'
                             }`}>
                               {score.direction}
                             </span>
                           ) : hasAnalytics && stock.scoreStatus === 'PARTIAL' ? (
                             <span
-                              className="text-[10px] px-1.5 py-0.2 rounded bg-amber-950/60 text-amber-300 border border-amber-800/70"
+                              className="text-[10px] px-1.5 py-0.5 rounded font-semibold bg-amber-950/80 text-amber-200 border border-amber-700/80"
                               title="Partial inputs — conservative shrinkage toward zero; not ranked as complete bias"
                             >
                               PARTIAL {score.dataCompleteness}%
                             </span>
                           ) : (
-                            <span className="text-[10px] px-1.5 py-0.2 rounded bg-slate-900 text-slate-500">
+                            <span className="text-[10px] px-1.5 py-0.5 rounded font-semibold bg-slate-900 text-slate-400 border border-slate-700">
                               N/A
                             </span>
                           )}
@@ -370,17 +373,17 @@ export function LiquidityBoard({ stocks, onSelectStock }: LiquidityBoardProps) {
                       </td>
                       <td className="py-2.5 px-3 font-bold tabular-nums">
                         {hasAnalytics && stock.scoreStatus !== 'UNAVAILABLE' ? (
-                          <span className={stock.scoreStatus === 'PARTIAL' ? 'text-slate-400' : getScoreColorClass(score.totalScore)}>
+                          <span className={stock.scoreStatus === 'PARTIAL' ? 'text-slate-300' : getScoreColorClass(score.totalScore)}>
                             {score.totalScore > 0 ? '+' : ''}{score.totalScore}
                           </span>
                         ) : (
-                          <span className="text-slate-500">N/A</span>
+                          <span className="text-slate-400">N/A</span>
                         )}
                       </td>
                       <td className="py-2.5 px-3 min-w-[140px]">
                         <div className="h-2 w-full bg-slate-800 rounded-full overflow-hidden flex relative">
                           <div className="absolute left-1/2 top-0 bottom-0 w-0.5 bg-slate-700 z-10" />
-                          {hasAnalytics && (score.totalScore >= 0 ? (
+                          {hasAnalytics && stock.scoreStatus !== 'UNAVAILABLE' && (score.totalScore >= 0 ? (
                             <div
                               style={{
                                 marginLeft: '50%',
@@ -402,11 +405,11 @@ export function LiquidityBoard({ stocks, onSelectStock }: LiquidityBoardProps) {
                       <td className="py-2.5 px-3 text-right text-white tabular-nums font-medium">
                         {hasQuote ? formatPriceINR(stock.lastPrice) : 'N/A'}
                       </td>
-                      <td className={`py-2.5 px-3 text-right tabular-nums font-semibold ${hasQuote ? getPriceChangeColorClass(stock.change) : 'text-slate-500'}`}>
+                      <td className={`py-2.5 px-3 text-right tabular-nums font-semibold ${hasQuote ? getPriceChangeColorClass(stock.change) : 'text-slate-400'}`}>
                         {hasQuote ? formatSignedPercent(stock.changePercent) : 'N/A'}
                       </td>
                       <td className="py-2.5 px-3 text-right tabular-nums">
-                        {hasAnalytics && stock.relativeVolume > 0 ? `${stock.relativeVolume}x` : <span className="text-slate-500">N/A</span>}
+                        {hasRvol ? `${stock.relativeVolume}x` : <span className="text-slate-400">N/A</span>}
                       </td>
                       <td className="py-2.5 px-3">
                         {sweeps.length > 0 ? (
@@ -447,34 +450,34 @@ export function LiquidityBoard({ stocks, onSelectStock }: LiquidityBoardProps) {
                               <span>
                                 Methodology: weightedSum ÷ total enabled positive weight (conservative shrinkage toward zero)
                               </span>
-                              <span className={stock.scoreStatus === 'COMPLETE' ? 'text-emerald-400' : stock.scoreStatus === 'PARTIAL' ? 'text-amber-300' : 'text-slate-500'}>
-                                Status: {stock.scoreStatus} • Completeness: {score.dataCompleteness}%
+                              <span className={hasAnalytics && stock.scoreStatus === 'COMPLETE' ? 'text-emerald-300' : hasAnalytics && stock.scoreStatus === 'PARTIAL' ? 'text-amber-200' : 'text-slate-400'}>
+                                Status: {hasAnalytics ? stock.scoreStatus : 'UNAVAILABLE'} • Completeness: {hasAnalytics ? `${score.dataCompleteness}%` : '0%'}
                               </span>
                             </div>
                             <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2 text-xs font-mono">
                               <div className="bg-slate-900 p-2 rounded border border-slate-800">
-                                <span className="text-slate-500 block text-[10px]">MOMENTUM</span>
-                                <span className="text-white font-semibold">{score.momentumComponent}</span>
+                                <span className="text-slate-400 block text-[10px]">MOMENTUM</span>
+                                <span className="text-white font-semibold">{hasAnalytics && stock.scoreStatus !== 'UNAVAILABLE' ? score.momentumComponent : 'N/A'}</span>
                               </div>
                               <div className="bg-slate-900 p-2 rounded border border-slate-800">
-                                <span className="text-slate-500 block text-[10px]">REL VOLUME</span>
-                                <span className="text-white font-semibold">{score.relativeVolumeComponent}</span>
+                                <span className="text-slate-400 block text-[10px]">REL VOLUME</span>
+                                <span className="text-white font-semibold">{hasAnalytics && stock.scoreStatus !== 'UNAVAILABLE' ? score.relativeVolumeComponent : 'N/A'}</span>
                               </div>
                               <div className="bg-slate-900 p-2 rounded border border-slate-800">
-                                <span className="text-slate-500 block text-[10px]">TREND BIAS</span>
-                                <span className="text-white font-semibold">{score.trendComponent}</span>
+                                <span className="text-slate-400 block text-[10px]">TREND BIAS</span>
+                                <span className="text-white font-semibold">{hasAnalytics && stock.scoreStatus !== 'UNAVAILABLE' ? score.trendComponent : 'N/A'}</span>
                               </div>
                               <div className="bg-slate-900 p-2 rounded border border-slate-800">
-                                <span className="text-slate-500 block text-[10px]">BOS CONFIRM</span>
-                                <span className="text-white font-semibold">{score.bosComponent}</span>
+                                <span className="text-slate-400 block text-[10px]">BOS CONFIRM</span>
+                                <span className="text-white font-semibold">{hasAnalytics && stock.scoreStatus !== 'UNAVAILABLE' ? score.bosComponent : 'N/A'}</span>
                               </div>
                               <div className="bg-slate-900 p-2 rounded border border-slate-800">
-                                <span className="text-slate-500 block text-[10px]">OB PROXIMITY</span>
-                                <span className="text-white font-semibold">{score.orderBlockComponent}</span>
+                                <span className="text-slate-400 block text-[10px]">OB PROXIMITY</span>
+                                <span className="text-white font-semibold">{hasAnalytics && stock.scoreStatus !== 'UNAVAILABLE' ? score.orderBlockComponent : 'N/A'}</span>
                               </div>
                               <div className="bg-slate-900 p-2 rounded border border-slate-800">
-                                <span className="text-slate-500 block text-[10px]">LIQ SWEEP</span>
-                                <span className="text-white font-semibold">{score.liquidityComponent}</span>
+                                <span className="text-slate-400 block text-[10px]">LIQ SWEEP</span>
+                                <span className="text-white font-semibold">{hasAnalytics && stock.scoreStatus !== 'UNAVAILABLE' ? score.liquidityComponent : 'N/A'}</span>
                               </div>
                             </div>
 

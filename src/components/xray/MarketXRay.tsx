@@ -5,7 +5,10 @@ import {
   formatPriceINR,
   formatSignedPercent,
   getPriceChangeColorClass,
-  isQuoteEligibleForAnalytics
+  hasValidRelativeVolume,
+  isQuoteEligibleForAnalytics,
+  isStockEligibleForDeepAnalytics,
+  resolveScoreStatus
 } from '../../utils/marketFormat.js';
 
 interface MarketXRayProps {
@@ -252,8 +255,10 @@ export function MarketXRay({ sectors, stocks, onSelectStock }: MarketXRayProps) 
             </thead>
             <tbody className="divide-y divide-slate-800/60">
               {displayedStocks.map((stock) => {
-                const hasQuote = stock.dataAvailable !== false && stock.lastPrice > 0;
-                const hasAnalytics = hasQuote && stock.analyticsAvailable !== false;
+                const hasQuote = isQuoteEligibleForAnalytics(stock);
+                const hasAnalytics = isStockEligibleForDeepAnalytics(stock);
+                const hasRvol = hasValidRelativeVolume(stock);
+                const sStatus = hasAnalytics ? resolveScoreStatus(stock.score) : 'UNAVAILABLE';
                 return (
                   <tr key={stock.symbol} className="hover:bg-slate-800/40">
                     <td className="py-2 px-3 font-bold text-white">{stock.symbol}</td>
@@ -261,21 +266,28 @@ export function MarketXRay({ sectors, stocks, onSelectStock }: MarketXRayProps) 
                     <td className="py-2 px-3 text-right text-white tabular-nums">
                       {hasQuote ? formatPriceINR(stock.lastPrice) : 'N/A'}
                     </td>
-                    <td className={`py-2 px-3 text-right tabular-nums font-semibold ${hasQuote ? getPriceChangeColorClass(stock.change) : 'text-slate-500'}`}>
+                    <td className={`py-2 px-3 text-right tabular-nums font-semibold ${hasQuote ? getPriceChangeColorClass(stock.change) : 'text-slate-400'}`}>
                       {hasQuote ? formatSignedPercent(stock.changePercent) : 'N/A'}
                     </td>
                     <td className="py-2 px-3 text-right tabular-nums">
-                      {hasAnalytics && stock.relativeVolume > 0 ? `${stock.relativeVolume}x` : <span className="text-slate-500">N/A</span>}
+                      {hasRvol ? `${stock.relativeVolume}x` : <span className="text-slate-400">N/A</span>}
                     </td>
                     <td className="py-2 px-3 text-center">
-                      {hasAnalytics ? (
-                        <span className={`text-[10px] px-1.5 py-0.2 rounded ${
-                          stock.bias === 'BULLISH' ? 'bg-emerald-950 text-emerald-400' : stock.bias === 'BEARISH' ? 'bg-rose-950 text-rose-400' : 'bg-slate-800 text-slate-400'
+                      {sStatus === 'COMPLETE' ? (
+                        <span className={`text-[10px] px-1.5 py-0.5 rounded font-semibold ${
+                          stock.bias === 'BULLISH' ? 'bg-emerald-950 text-emerald-300' : stock.bias === 'BEARISH' ? 'bg-rose-950 text-rose-300' : 'bg-slate-800 text-slate-300'
                         }`}>
                           {stock.bias}
                         </span>
+                      ) : sStatus === 'PARTIAL' ? (
+                        <span
+                          className="text-[10px] px-1.5 py-0.5 rounded font-semibold bg-amber-950/80 text-amber-200 border border-amber-700/80"
+                          title="Partial inputs — conservative shrinkage toward zero; excluded from directional bias"
+                        >
+                          PARTIAL
+                        </span>
                       ) : (
-                        <span className="text-[10px] px-1.5 py-0.2 rounded bg-slate-900 text-slate-500">N/A</span>
+                        <span className="text-[10px] px-1.5 py-0.5 rounded font-semibold bg-slate-900 text-slate-400 border border-slate-700">N/A</span>
                       )}
                     </td>
                   <td className="py-2 px-3 text-right">

@@ -570,7 +570,7 @@ export function OverviewDashboard({
 
           <div className="divide-y divide-slate-800/60">
             {watchlistQuotes.slice(0, 5).map((stock) => {
-              const hasQuote = stock.dataAvailable !== false && stock.lastPrice > 0;
+              const hasQuote = isQuoteEligibleForAnalytics(stock);
               return (
                 <div
                   key={stock.symbol}
