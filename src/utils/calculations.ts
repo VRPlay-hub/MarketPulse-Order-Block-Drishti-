@@ -2,6 +2,9 @@ import type {
   OHLCVCandle,
   OrderBlockZone,
   OrderBlockType,
+  OrderBlockFvg,
+  FvgLifecycleStatus,
+  ScoreStatus,
   LiquidityLevel,
   ScoringWeights,
   StockScoreBreakdown,
@@ -65,6 +68,119 @@ export interface OrderBlockDetectionOptions {
   zoneType?: 'BODY_ONLY' | 'FULL_CANDLE' | 'FULL_RANGE';
   symbol?: string;
   timeframe?: TimeFrame;
+}
+
+function fvgRatioToStatusAndPercent(ratio: number): { status: FvgLifecycleStatus; fillPercent: number } {
+  if (ratio <= 0) return { status: 'OPEN', fillPercent: 0 };
+  if (ratio >= 1) return { status: 'FILLED', fillPercent: 100 };
+  return {
+    status: 'PARTIAL',
+    fillPercent: Math.min(99.99, Math.max(0.01, Number((ratio * 100).toFixed(2))))
+  };
+}
+
+/**
+ * Evaluates Fair Value Gap (FVG) lifecycle strictly from subsequent bars (j >= i + 3).
+ * - Monotonic directional wick penetration:
+ *   - BULLISH: retraces down from `high` toward `low` (`low` touching `high` = 0% / OPEN; reaching/crossing `low` = 100% / FILLED).
+ *   - BEARISH: retraces up from `low` toward `high` (`high` touching `low` = 0% / OPEN; reaching/crossing `high` = 100% / FILLED).
+ * - Gap-through policy: a bar opening strictly past the far edge (bullish `open < low`, bearish `open > high`)
+ *   is treated as FILLED (`fillPercent = 100`, `gapThroughFilled = true`) because price bypassed the entire imbalance.
+ * - Developing bars (`isDeveloping === true` or last bar when `treatLastBarAsDeveloping` is set) never become
+ *   confirmed lifecycle evidence; they surface only via `provisionalStatus` / `provisionalFillPercent` when deeper.
+ */
+export function evaluateFvgLifecycle(
+  bounds: { high: number; low: number; size: number },
+  direction: 'BULLISH' | 'BEARISH',
+  subsequentCandles: OHLCVCandle[],
+  options?: { treatLastBarAsDeveloping?: boolean }
+): OrderBlockFvg {
+  const size = Number((bounds.high - bounds.low).toFixed(2));
+  const safeSize = bounds.size > 0 ? bounds.size : size;
+  const span = bounds.high - bounds.low;
+
+  if (span <= 0 || !subsequentCandles || subsequentCandles.length === 0) {
+    return {
+      high: bounds.high,
+      low: bounds.low,
+      size: safeSize,
+      status: 'OPEN',
+      fillPercent: 0,
+      isFilled: false
+    };
+  }
+
+  let maxConfirmedRatio = 0;
+  let maxProvisionalRatio = 0;
+  let lastTouchTime: string | undefined;
+  let filledTime: string | undefined;
+  let gapThroughFilled = false;
+
+  for (let idx = 0; idx < subsequentCandles.length; idx++) {
+    const bar = subsequentCandles[idx];
+    const isDeveloping =
+      bar.isDeveloping === true ||
+      Boolean(options?.treatLastBarAsDeveloping && idx === subsequentCandles.length - 1);
+
+    let ratio = 0;
+    let barGapThrough = false;
+
+    if (direction === 'BULLISH') {
+      if (bar.open < bounds.low) {
+        ratio = 1;
+        barGapThrough = true;
+      } else if (bar.low <= bounds.low) {
+        ratio = 1;
+      } else if (bar.low < bounds.high) {
+        ratio = (bounds.high - bar.low) / span;
+      }
+    } else {
+      if (bar.open > bounds.high) {
+        ratio = 1;
+        barGapThrough = true;
+      } else if (bar.high >= bounds.high) {
+        ratio = 1;
+      } else if (bar.high > bounds.low) {
+        ratio = (bar.high - bounds.low) / span;
+      }
+    }
+
+    if (ratio > maxProvisionalRatio) {
+      maxProvisionalRatio = ratio;
+    }
+
+    if (!isDeveloping && ratio > 0) {
+      if (ratio >= 1 && maxConfirmedRatio < 1) {
+        filledTime = bar.timestamp;
+        gapThroughFilled = barGapThrough;
+      }
+      if (ratio > maxConfirmedRatio) {
+        maxConfirmedRatio = ratio;
+        lastTouchTime = bar.timestamp;
+      }
+    }
+  }
+
+  const confirmed = fvgRatioToStatusAndPercent(maxConfirmedRatio);
+  const result: OrderBlockFvg = {
+    high: bounds.high,
+    low: bounds.low,
+    size: safeSize,
+    status: confirmed.status,
+    fillPercent: confirmed.fillPercent,
+    isFilled: confirmed.status === 'FILLED',
+    ...(lastTouchTime ? { lastTouchTime } : {}),
+    ...(filledTime ? { filledTime } : {}),
+    ...(confirmed.status === 'FILLED' ? { gapThroughFilled } : {})
+  };
+
+  if (maxProvisionalRatio > maxConfirmedRatio) {
+    const prov = fvgRatioToStatusAndPercent(maxProvisionalRatio);
+    result.provisionalStatus = prov.status;
+    result.provisionalFillPercent = prov.fillPercent;
+  }
+
+  return result;
 }
 
 /**
@@ -133,16 +249,16 @@ export function detectOrderBlocks(
         const low = zoneType === 'BODY_ONLY' ? Math.min(obCandle.open, obCandle.close) : obCandle.low;
         const meanThreshold = Number(((high + low) / 2).toFixed(2));
 
-        // Detect Fair Value Gap (Candle 1 High < Candle 3 Low)
-        let fvg: { high: number; low: number; size: number } | undefined = undefined;
+        // Detect Fair Value Gap (Candle 1 High < Candle 3 Low) and evaluate lifecycle strictly on j >= i + 3
+        let fvg: OrderBlockFvg | undefined = undefined;
         if (forwardCandle2 && forwardCandle2.low > obCandle.high) {
           const fvgSize = Number((forwardCandle2.low - obCandle.high).toFixed(2));
           if (fvgSize > 0) {
-            fvg = {
-              high: forwardCandle2.low,
-              low: obCandle.high,
-              size: fvgSize
-            };
+            fvg = evaluateFvgLifecycle(
+              { high: forwardCandle2.low, low: obCandle.high, size: fvgSize },
+              'BULLISH',
+              candles.slice(i + 3)
+            );
           }
         }
 
@@ -228,16 +344,16 @@ export function detectOrderBlocks(
         const low = zoneType === 'BODY_ONLY' ? Math.min(obCandle.open, obCandle.close) : obCandle.low;
         const meanThreshold = Number(((high + low) / 2).toFixed(2));
 
-        // Detect Fair Value Gap (Candle 3 High < Candle 1 Low)
-        let fvg: { high: number; low: number; size: number } | undefined = undefined;
+        // Detect Fair Value Gap (Candle 3 High < Candle 1 Low) and evaluate lifecycle strictly on j >= i + 3
+        let fvg: OrderBlockFvg | undefined = undefined;
         if (forwardCandle2 && forwardCandle2.high < obCandle.low) {
           const fvgSize = Number((obCandle.low - forwardCandle2.high).toFixed(2));
           if (fvgSize > 0) {
-            fvg = {
-              high: obCandle.low,
-              low: forwardCandle2.high,
-              size: fvgSize
-            };
+            fvg = evaluateFvgLifecycle(
+              { high: obCandle.low, low: forwardCandle2.high, size: fvgSize },
+              'BEARISH',
+              candles.slice(i + 3)
+            );
           }
         }
 
@@ -610,13 +726,17 @@ export function detectLiquidityLevels(
 }
 
 /**
- * Calculates a transparent, normalized stock strength score (-100 to +100).
+ * Calculates a transparent, rule-based stock strength score (-100 to +100).
+ * Incomplete scoring policy: conservative shrinkage toward zero — divides weightedSum by
+ * total enabled positive configured weight (no rescaling of partial inputs).
+ * Disabled weights (<= 0 or non-finite) are excluded from both numerator and denominator.
+ * Genuine zero values (0% momentum, 0x relative volume with valid baseline) count as available.
  */
 export function calculateMarketScore(
   params: {
-    changePercent: number;
-    relativeVolume: number | null;
-    trend: 'STRONG_UP' | 'MODERATE_UP' | 'SIDEWAYS' | 'MODERATE_DOWN' | 'STRONG_DOWN' | null;
+    changePercent: number | null | undefined;
+    relativeVolume: number | null | undefined;
+    trend: 'STRONG_UP' | 'MODERATE_UP' | 'SIDEWAYS' | 'MODERATE_DOWN' | 'STRONG_DOWN' | null | undefined;
     hasRecentBullishOB: boolean;
     hasRecentBearishOB: boolean;
     hasBullishSweep: boolean;
@@ -636,51 +756,65 @@ export function calculateMarketScore(
   const supporting: string[] = [];
   const conflicting: string[] = [];
 
+  const positiveWeight = (v: number | null | undefined): number =>
+    typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : 0;
+
+  const wMomentum = positiveWeight(weights.momentumWeight);
+  const wRelVol = positiveWeight(weights.relativeVolumeWeight);
+  const wTrend = positiveWeight(weights.trendWeight);
+  const wBos = positiveWeight(weights.bosWeight);
+  const wOb = positiveWeight(weights.orderBlockProximityWeight);
+  const wLiq = positiveWeight(weights.liquiditySweepWeight);
+
+  const hasMomentum = typeof params.changePercent === 'number' && Number.isFinite(params.changePercent);
   const hasCandles = params.hasHistoricalCandles !== false;
-  const hasRelVol = params.relativeVolume !== null && Number.isFinite(params.relativeVolume) && params.relativeVolume > 0;
-  const hasTrend = params.trend !== null;
+  const hasRelVolInput =
+    typeof params.relativeVolume === 'number' &&
+    Number.isFinite(params.relativeVolume) &&
+    params.relativeVolume >= 0;
+  const hasTrend = params.trend !== null && params.trend !== undefined;
 
-  // Compute genuine data completeness percentage based on available inputs
-  let availableWeight = weights.momentumWeight; // price change is available if quote exists
-  if (hasRelVol) availableWeight += weights.relativeVolumeWeight;
-  if (hasTrend) availableWeight += weights.trendWeight;
-  if (hasCandles) {
-    availableWeight += weights.bosWeight + weights.orderBlockProximityWeight + weights.liquiditySweepWeight;
+  // 1. Momentum score (-100 to +100); genuine 0% change is valid and neutral (0)
+  const safeChange = hasMomentum ? (params.changePercent as number) : 0;
+  let momentumComponent = 0;
+  if (hasMomentum) {
+    const clampedMomentum = Math.max(-5, Math.min(5, safeChange));
+    momentumComponent = (clampedMomentum / 5) * 100;
+    if (momentumComponent > 20) supporting.push(`Positive price change (+${Math.abs(safeChange).toFixed(2)}%)`);
+    else if (momentumComponent < -20) conflicting.push(`Negative price change (-${Math.abs(safeChange).toFixed(2)}%)`);
+  } else {
+    conflicting.push('Price change unavailable for momentum scoring');
   }
-  const totalWeight =
-    weights.momentumWeight +
-    weights.relativeVolumeWeight +
-    weights.trendWeight +
-    weights.bosWeight +
-    weights.orderBlockProximityWeight +
-    weights.liquiditySweepWeight;
-  const dataCompleteness = totalWeight > 0 ? Math.round((availableWeight / totalWeight) * 100) : 0;
 
-  // 1. Momentum score (-100 to +100)
-  // Clamp price change within [-5%, +5%]
-  const safeChange = Number.isFinite(params.changePercent) ? params.changePercent : 0;
-  const clampedMomentum = Math.max(-5, Math.min(5, safeChange));
-  const momentumComponent = (clampedMomentum / 5) * 100;
-  if (momentumComponent > 20) supporting.push(`Positive price change (+${Math.abs(safeChange).toFixed(2)}%)`);
-  else if (momentumComponent < -20) conflicting.push(`Negative price change (-${Math.abs(safeChange).toFixed(2)}%)`);
-
-  // 2. Relative Volume (-100 to +100)
+  // 2. Relative Volume (-100 to +100); genuine <0.7x (incl. 0x) with valid baseline is known zero even without changePercent.
+  // Directional RVol (>=0.7x) requires finite changePercent irrespective of momentum weight.
   let rvolScore = 0;
-  if (hasRelVol && params.relativeVolume !== null) {
-    if (params.relativeVolume > 1.2) {
+  let rvolAvailable = false;
+  if (hasRelVolInput) {
+    const rv = params.relativeVolume as number;
+    if (rv < 0.7) {
+      rvolAvailable = true;
+      rvolScore = 0;
+      conflicting.push(`Subdued trading volume (${rv}x 20D avg)`);
+    } else if (!hasMomentum) {
+      rvolAvailable = false;
+      rvolScore = 0;
+      if (wRelVol > 0) {
+        conflicting.push('Price change unavailable to determine relative volume direction');
+      }
+    } else if (rv > 1.2) {
+      rvolAvailable = true;
       rvolScore = safeChange >= 0 ? 80 : -80;
       if (safeChange >= 0) {
-        supporting.push(`Elevated relative volume (${params.relativeVolume}x 20D avg)`);
+        supporting.push(`Elevated relative volume (${rv}x 20D avg)`);
       } else {
-        conflicting.push(`Elevated downside volume (${params.relativeVolume}x 20D avg)`);
+        conflicting.push(`Elevated downside volume (${rv}x 20D avg)`);
       }
-    } else if (params.relativeVolume < 0.7) {
-      rvolScore = 0;
-      conflicting.push(`Subdued trading volume (${params.relativeVolume}x 20D avg)`);
     } else {
+      rvolAvailable = true;
       rvolScore = safeChange >= 0 ? 20 : -20;
     }
-  } else {
+  } else if (wRelVol > 0) {
     conflicting.push('20-day volume baseline unavailable');
   }
 
@@ -708,15 +842,30 @@ export function calculateMarketScore(
         conflicting.push('Strong structural downtrend (SMA alignment)');
         break;
     }
-  } else {
+  } else if (wTrend > 0) {
     conflicting.push('Historical candles unavailable for trend classification');
   }
 
-  // 4. BOS (Break of structure)
-  const bosScore = hasCandles && params.hasBOS ? (safeChange >= 0 ? 90 : -90) : 0;
-  if (hasCandles && params.hasBOS) {
-    if (safeChange >= 0) supporting.push('Confirmed rule-based break of structure (BOS)');
-    else conflicting.push('Bearish break of structure context (BOS)');
+  // 4. BOS (Break of structure): no-BOS with valid candles is known zero even without changePercent.
+  // True BOS requires finite changePercent irrespective of momentum weight.
+  let bosScore = 0;
+  let bosAvailable = false;
+  if (hasCandles) {
+    if (!params.hasBOS) {
+      bosAvailable = true;
+      bosScore = 0;
+    } else if (!hasMomentum) {
+      bosAvailable = false;
+      bosScore = 0;
+      if (wBos > 0) {
+        conflicting.push('Price change unavailable to determine BOS direction');
+      }
+    } else {
+      bosAvailable = true;
+      bosScore = safeChange >= 0 ? 90 : -90;
+      if (safeChange >= 0) supporting.push('Confirmed rule-based break of structure (BOS)');
+      else conflicting.push('Bearish break of structure context (BOS)');
+    }
   }
 
   // 5. Order Block component
@@ -743,21 +892,42 @@ export function calculateMarketScore(
     }
   }
 
-  // Weighted sum normalized across available weights when partial
-  const weightedSum =
-    momentumComponent * weights.momentumWeight +
-    (hasRelVol ? rvolScore * weights.relativeVolumeWeight : 0) +
-    (hasTrend ? trendScore * weights.trendWeight : 0) +
-    (hasCandles ? bosScore * weights.bosWeight : 0) +
-    (hasCandles ? obScore * weights.orderBlockProximityWeight : 0) +
-    (hasCandles ? liqScore * weights.liquiditySweepWeight : 0);
+  // Compute genuine data completeness strictly across enabled positive weights
+  let availableWeight = 0;
+  if (hasMomentum) availableWeight += wMomentum;
+  if (rvolAvailable) availableWeight += wRelVol;
+  if (hasTrend) availableWeight += wTrend;
+  if (bosAvailable) availableWeight += wBos;
+  if (hasCandles) availableWeight += wOb + wLiq;
 
-  const normalizedScore = availableWeight > 0 ? weightedSum / totalWeight : 0;
+  const totalWeight = wMomentum + wRelVol + wTrend + wBos + wOb + wLiq;
+  const dataCompleteness = totalWeight > 0 ? Math.round((availableWeight / totalWeight) * 100) : 0;
+
+  const scoreStatus: ScoreStatus =
+    totalWeight <= 0 || availableWeight <= 0
+      ? 'UNAVAILABLE'
+      : availableWeight >= totalWeight - 1e-9
+      ? 'COMPLETE'
+      : 'PARTIAL';
+
+  // Conservative shrinkage toward zero: divide weightedSum by total configured positive weight
+  // (partial scores are NOT rescaled to ±100 when enabled inputs are missing/invalid).
+  const weightedSum =
+    (hasMomentum ? momentumComponent * wMomentum : 0) +
+    (rvolAvailable ? rvolScore * wRelVol : 0) +
+    (hasTrend ? trendScore * wTrend : 0) +
+    (bosAvailable ? bosScore * wBos : 0) +
+    (hasCandles ? obScore * wOb : 0) +
+    (hasCandles ? liqScore * wLiq : 0);
+
+  const normalizedScore = totalWeight > 0 && availableWeight > 0 ? weightedSum / totalWeight : 0;
   const totalScore = Math.max(-100, Math.min(100, Math.round(normalizedScore)));
 
   let direction: MarketDirection = 'NEUTRAL';
-  if (totalScore >= 20) direction = 'BULLISH';
-  else if (totalScore <= -20) direction = 'BEARISH';
+  if (scoreStatus !== 'UNAVAILABLE') {
+    if (totalScore >= 20) direction = 'BULLISH';
+    else if (totalScore <= -20) direction = 'BEARISH';
+  }
 
   return {
     totalScore,
@@ -770,7 +940,11 @@ export function calculateMarketScore(
     direction,
     supportingSignals: supporting,
     conflictingSignals: conflicting,
-    dataCompleteness
+    dataCompleteness,
+    scoreStatus,
+    isNeutralSupported: scoreStatus === 'COMPLETE' && direction === 'NEUTRAL',
+    availableWeight: Number(availableWeight.toFixed(4)),
+    totalConfiguredWeight: Number(totalWeight.toFixed(4))
   };
 }
 
@@ -976,7 +1150,11 @@ export function deriveStockAnalyticsFromCandles(params: {
         direction: 'NEUTRAL',
         supportingSignals: [],
         conflictingSignals: ['Historical candles unavailable — structural analytics withheld'],
-        dataCompleteness: 0
+        dataCompleteness: 0,
+        scoreStatus: 'UNAVAILABLE',
+        isNeutralSupported: false,
+        availableWeight: 0,
+        totalConfiguredWeight: 1
       },
       activeOrderBlocks: [],
       liquidityLevels: [],

@@ -17,7 +17,9 @@ import {
   getPriceChangeColorClass,
   getScoreColorClass,
   isQuoteEligibleForAnalytics,
-  isStockEligibleForDeepAnalytics
+  isStockEligibleForActionableRanking,
+  isStockEligibleForDeepAnalytics,
+  resolveScoreStatus
 } from '../../utils/marketFormat.js';
 import { PriceFlash } from '../common/PriceFlash.tsx';
 
@@ -61,7 +63,8 @@ export function MarketScanner({
       const matchSector = selectedSector === 'ALL' || stock.sector === selectedSector;
       const hasValidQuote = isQuoteEligibleForAnalytics(stock);
       const hasValidAnalytics = isStockEligibleForDeepAnalytics(stock);
-      const matchBias = selectedBias === 'ALL' || (hasValidAnalytics && stock.bias === selectedBias);
+      const hasCompleteScore = isStockEligibleForActionableRanking(stock);
+      const matchBias = selectedBias === 'ALL' || (hasCompleteScore && stock.bias === selectedBias);
       const matchRelVol = minRelVol === 0 || (hasValidAnalytics && stock.relativeVolume >= minRelVol);
 
       // Preset filters
@@ -79,11 +82,15 @@ export function MarketScanner({
       return matchQuery && matchSector && matchBias && matchRelVol && matchPreset;
     }).sort((a, b) => {
       const aValid =
-        sortField === 'score' || sortField === 'relativeVolume' || sortField === 'volatilityPercent'
+        sortField === 'score'
+          ? isStockEligibleForActionableRanking(a)
+          : sortField === 'relativeVolume' || sortField === 'volatilityPercent'
           ? isStockEligibleForDeepAnalytics(a)
           : isQuoteEligibleForAnalytics(a);
       const bValid =
-        sortField === 'score' || sortField === 'relativeVolume' || sortField === 'volatilityPercent'
+        sortField === 'score'
+          ? isStockEligibleForActionableRanking(b)
+          : sortField === 'relativeVolume' || sortField === 'volatilityPercent'
           ? isStockEligibleForDeepAnalytics(b)
           : isQuoteEligibleForAnalytics(b);
       if (aValid !== bValid) return aValid ? -1 : 1;
@@ -435,8 +442,8 @@ export function MarketScanner({
                 </tr>
               ) : (
                 filteredStocks.map((stock) => {
-                  const hasQuote = stock.dataAvailable !== false && stock.lastPrice > 0;
-                  const hasAnalytics = hasQuote && stock.analyticsAvailable !== false;
+                  const hasQuote = isQuoteEligibleForAnalytics(stock);
+                  const hasAnalytics = isStockEligibleForDeepAnalytics(stock);
                   return (
                     <tr
                       key={stock.symbol}
@@ -481,26 +488,57 @@ export function MarketScanner({
                         )}
                       </td>
                       <td className="py-2 px-3 text-center tabular-nums">
-                        {hasAnalytics ? (
-                          <span className={`font-semibold ${getScoreColorClass(stock.score.totalScore)}`}>
-                            {stock.score.totalScore > 0 ? '+' : ''}{stock.score.totalScore}
-                          </span>
-                        ) : (
+                        {hasAnalytics ? (() => {
+                          const sStatus = resolveScoreStatus(stock.score);
+                          if (sStatus === 'UNAVAILABLE') return <span className="text-slate-500 text-[11px]">N/A</span>;
+                          return (
+                            <div className="flex flex-col items-center leading-tight">
+                              <span className={`font-semibold ${sStatus === 'PARTIAL' ? 'text-slate-400' : getScoreColorClass(stock.score.totalScore)}`}>
+                                {stock.score.totalScore > 0 ? '+' : ''}{stock.score.totalScore}
+                              </span>
+                              {sStatus === 'PARTIAL' && (
+                                <span className="text-[9px] text-amber-400/90 font-mono">
+                                  {stock.score.dataCompleteness}%
+                                </span>
+                              )}
+                            </div>
+                          );
+                        })() : (
                           <span className="text-slate-500 text-[11px]">N/A</span>
                         )}
                       </td>
                       <td className="py-2 px-3 text-center">
-                        {hasAnalytics ? (
-                          <span className={`text-[10px] font-semibold px-2 py-0.5 rounded ${
-                            stock.bias === 'BULLISH'
-                              ? 'bg-emerald-950 text-emerald-400 border border-emerald-800'
-                              : stock.bias === 'BEARISH'
-                              ? 'bg-rose-950 text-rose-400 border border-rose-800'
-                              : 'bg-slate-800 text-slate-400'
-                          }`}>
-                            {stock.bias}
-                          </span>
-                        ) : (
+                        {hasAnalytics ? (() => {
+                          const sStatus = resolveScoreStatus(stock.score);
+                          if (sStatus === 'UNAVAILABLE') {
+                            return (
+                              <span className="text-[10px] font-semibold px-2 py-0.5 rounded bg-slate-900 text-slate-500 border border-slate-800">
+                                N/A
+                              </span>
+                            );
+                          }
+                          if (sStatus === 'PARTIAL') {
+                            return (
+                              <span
+                                className="text-[10px] font-semibold px-2 py-0.5 rounded bg-amber-950/60 text-amber-300 border border-amber-800/70"
+                                title="Partial inputs — conservative shrinkage toward zero; excluded from directional bias"
+                              >
+                                PARTIAL
+                              </span>
+                            );
+                          }
+                          return (
+                            <span className={`text-[10px] font-semibold px-2 py-0.5 rounded ${
+                              stock.bias === 'BULLISH'
+                                ? 'bg-emerald-950 text-emerald-400 border border-emerald-800'
+                                : stock.bias === 'BEARISH'
+                                ? 'bg-rose-950 text-rose-400 border border-rose-800'
+                                : 'bg-slate-800 text-slate-400'
+                            }`}>
+                              {stock.bias}
+                            </span>
+                          );
+                        })() : (
                           <span className="text-[10px] font-semibold px-2 py-0.5 rounded bg-slate-900 text-slate-500 border border-slate-800">
                             N/A
                           </span>
@@ -554,102 +592,132 @@ export function MarketScanner({
                 </button>
               </div>
 
-              {/* Price & Score Grid */}
-              <div className="grid grid-cols-2 gap-3 mt-4">
-                <div className="bg-slate-900/80 p-3 rounded border border-slate-800">
-                  <span className="text-[11px] text-slate-400 font-mono">Last Price</span>
-                  <div className="text-lg font-bold text-white font-mono tabular-nums">
-                    {selectedStockForDetail.dataAvailable !== false ? formatPriceINR(selectedStockForDetail.lastPrice) : 'N/A'}
-                  </div>
-                  <div className={`text-xs font-semibold font-mono ${selectedStockForDetail.dataAvailable !== false ? getPriceChangeColorClass(selectedStockForDetail.change) : 'text-slate-500'}`}>
-                    {selectedStockForDetail.dataAvailable !== false ? formatSignedPercent(selectedStockForDetail.changePercent) : 'N/A'}
-                  </div>
-                </div>
+              {(() => {
+                const detailHasQuote = isQuoteEligibleForAnalytics(selectedStockForDetail);
+                const detailHasAnalytics = isStockEligibleForDeepAnalytics(selectedStockForDetail);
+                const sStatus = detailHasAnalytics
+                  ? resolveScoreStatus(selectedStockForDetail.score)
+                  : 'UNAVAILABLE';
+                const unavailableReason =
+                  selectedStockForDetail.feedStatus === 'STALE'
+                    ? 'Stale quote — excluded from live analytics and directional bias'
+                    : selectedStockForDetail.analyticsNotice || 'Historical candles unavailable';
 
-                <div className="bg-slate-900/80 p-3 rounded border border-slate-800">
-                  <span className="text-[11px] text-slate-400 font-mono">Normalized Strength Score</span>
-                  <div className={`text-lg font-bold font-mono tabular-nums ${selectedStockForDetail.analyticsAvailable !== false ? getScoreColorClass(selectedStockForDetail.score.totalScore) : 'text-slate-500'}`}>
-                    {selectedStockForDetail.analyticsAvailable !== false
-                      ? `${selectedStockForDetail.score.totalScore > 0 ? '+' : ''}${selectedStockForDetail.score.totalScore}/100`
-                      : 'N/A'}
-                  </div>
-                  <div className="text-xs text-slate-400 font-mono">
-                    {selectedStockForDetail.analyticsAvailable !== false
-                      ? `Bias: ${selectedStockForDetail.bias}`
-                      : (selectedStockForDetail.analyticsNotice || 'Historical candles unavailable')}
-                  </div>
-                </div>
-              </div>
+                return (
+                  <>
+                    {/* Price & Score Grid */}
+                    <div className="grid grid-cols-2 gap-3 mt-4">
+                      <div className="bg-slate-900/80 p-3 rounded border border-slate-800">
+                        <span className="text-[11px] text-slate-400 font-mono">Last Price</span>
+                        <div className="text-lg font-bold text-white font-mono tabular-nums">
+                          {detailHasQuote ? formatPriceINR(selectedStockForDetail.lastPrice) : 'N/A'}
+                        </div>
+                        <div className={`text-xs font-semibold font-mono ${detailHasQuote ? getPriceChangeColorClass(selectedStockForDetail.change) : 'text-slate-500'}`}>
+                          {detailHasQuote ? formatSignedPercent(selectedStockForDetail.changePercent) : 'N/A'}
+                        </div>
+                      </div>
 
-              {/* Score Component Breakdown */}
-              <div className="mt-5 space-y-2">
-                <h3 className="text-xs font-semibold text-slate-300 uppercase tracking-wide">Score Components</h3>
-                <div className="bg-slate-900/50 p-3 rounded border border-slate-800 space-y-2 text-xs font-mono">
-                  <div className="flex justify-between">
-                    <span className="text-slate-400">Momentum (25% weight):</span>
-                    <span className="text-white">{selectedStockForDetail.score.momentumComponent}</span>
-                  </div>
-                  <div className="flex justify-between">
-                    <span className="text-slate-400">Relative Volume (20% weight):</span>
-                    <span className="text-white">{selectedStockForDetail.score.relativeVolumeComponent}</span>
-                  </div>
-                  <div className="flex justify-between">
-                    <span className="text-slate-400">Structural Trend (20% weight):</span>
-                    <span className="text-white">{selectedStockForDetail.score.trendComponent}</span>
-                  </div>
-                  <div className="flex justify-between">
-                    <span className="text-slate-400">Break of Structure (15% weight):</span>
-                    <span className="text-white">{selectedStockForDetail.score.bosComponent}</span>
-                  </div>
-                  <div className="flex justify-between">
-                    <span className="text-slate-400">Order Block Proximity (10% weight):</span>
-                    <span className="text-white">{selectedStockForDetail.score.orderBlockComponent}</span>
-                  </div>
-                  <div className="flex justify-between">
-                    <span className="text-slate-400">Liquidity Sweep (10% weight):</span>
-                    <span className="text-white">{selectedStockForDetail.score.liquidityComponent}</span>
-                  </div>
-                </div>
-              </div>
+                      <div className="bg-slate-900/80 p-3 rounded border border-slate-800">
+                        <span className="text-[11px] text-slate-400 font-mono">
+                          Strength Score (Conservative Shrinkage)
+                        </span>
+                        <div className={`text-lg font-bold font-mono tabular-nums ${
+                          sStatus === 'COMPLETE'
+                            ? getScoreColorClass(selectedStockForDetail.score.totalScore)
+                            : 'text-slate-400'
+                        }`}>
+                          {sStatus !== 'UNAVAILABLE'
+                            ? `${selectedStockForDetail.score.totalScore > 0 ? '+' : ''}${selectedStockForDetail.score.totalScore}/100`
+                            : 'N/A'}
+                        </div>
+                        <div className="text-xs text-slate-400 font-mono">
+                          {sStatus === 'COMPLETE'
+                            ? `Bias: ${selectedStockForDetail.bias} • Completeness: 100%`
+                            : sStatus === 'PARTIAL'
+                            ? `PARTIAL (${selectedStockForDetail.score.dataCompleteness}% inputs) — shrunk toward 0, not neutral`
+                            : unavailableReason}
+                        </div>
+                      </div>
+                    </div>
 
-              {/* Supporting & Conflicting Signals */}
-              <div className="mt-5 space-y-3">
-                <div>
-                  <h4 className="text-xs font-semibold text-emerald-400 uppercase tracking-wide mb-1.5">
-                    Supporting Signals ({selectedStockForDetail.score.supportingSignals.length})
-                  </h4>
-                  {selectedStockForDetail.score.supportingSignals.length === 0 ? (
-                    <div className="text-xs text-slate-500 font-sans">No strong bullish factors identified.</div>
-                  ) : (
-                    <ul className="space-y-1 text-xs text-slate-300">
-                      {selectedStockForDetail.score.supportingSignals.map((sig, i) => (
-                        <li key={i} className="flex items-start gap-1.5">
-                          <span className="text-emerald-400" aria-hidden="true">✓</span>
-                          <span>{sig}</span>
-                        </li>
-                      ))}
-                    </ul>
-                  )}
-                </div>
+                    {/* Score Component Breakdown */}
+                    <div className="mt-5 space-y-2">
+                      <h3 className="text-xs font-semibold text-slate-300 uppercase tracking-wide">Score Components</h3>
+                      <div className="bg-slate-900/50 p-3 rounded border border-slate-800 space-y-2 text-xs font-mono">
+                        <div className="flex justify-between">
+                          <span className="text-slate-400">Momentum (25% weight):</span>
+                          <span className="text-white">{detailHasAnalytics ? selectedStockForDetail.score.momentumComponent : 'N/A'}</span>
+                        </div>
+                        <div className="flex justify-between">
+                          <span className="text-slate-400">Relative Volume (20% weight):</span>
+                          <span className="text-white">{detailHasAnalytics ? selectedStockForDetail.score.relativeVolumeComponent : 'N/A'}</span>
+                        </div>
+                        <div className="flex justify-between">
+                          <span className="text-slate-400">Structural Trend (20% weight):</span>
+                          <span className="text-white">{detailHasAnalytics ? selectedStockForDetail.score.trendComponent : 'N/A'}</span>
+                        </div>
+                        <div className="flex justify-between">
+                          <span className="text-slate-400">Break of Structure (15% weight):</span>
+                          <span className="text-white">{detailHasAnalytics ? selectedStockForDetail.score.bosComponent : 'N/A'}</span>
+                        </div>
+                        <div className="flex justify-between">
+                          <span className="text-slate-400">Order Block Proximity (10% weight):</span>
+                          <span className="text-white">{detailHasAnalytics ? selectedStockForDetail.score.orderBlockComponent : 'N/A'}</span>
+                        </div>
+                        <div className="flex justify-between">
+                          <span className="text-slate-400">Liquidity Sweep (10% weight):</span>
+                          <span className="text-white">{detailHasAnalytics ? selectedStockForDetail.score.liquidityComponent : 'N/A'}</span>
+                        </div>
+                      </div>
+                    </div>
 
-                <div>
-                  <h4 className="text-xs font-semibold text-rose-400 uppercase tracking-wide mb-1.5">
-                    Conflicting / Bearish Signals ({selectedStockForDetail.score.conflictingSignals.length})
-                  </h4>
-                  {selectedStockForDetail.score.conflictingSignals.length === 0 ? (
-                    <div className="text-xs text-slate-500 font-sans">No contradictory factors detected.</div>
-                  ) : (
-                    <ul className="space-y-1 text-xs text-slate-300">
-                      {selectedStockForDetail.score.conflictingSignals.map((sig, i) => (
-                        <li key={i} className="flex items-start gap-1.5">
-                          <span className="text-rose-400" aria-hidden="true">✕</span>
-                          <span>{sig}</span>
-                        </li>
-                      ))}
-                    </ul>
-                  )}
-                </div>
-              </div>
+                    {/* Supporting & Conflicting Signals */}
+                    {detailHasAnalytics ? (
+                      <div className="mt-5 space-y-3">
+                        <div>
+                          <h4 className="text-xs font-semibold text-emerald-400 uppercase tracking-wide mb-1.5">
+                            Supporting Signals ({selectedStockForDetail.score.supportingSignals.length})
+                          </h4>
+                          {selectedStockForDetail.score.supportingSignals.length === 0 ? (
+                            <div className="text-xs text-slate-500 font-sans">No strong bullish factors identified.</div>
+                          ) : (
+                            <ul className="space-y-1 text-xs text-slate-300">
+                              {selectedStockForDetail.score.supportingSignals.map((sig, i) => (
+                                <li key={i} className="flex items-start gap-1.5">
+                                  <span className="text-emerald-400" aria-hidden="true">✓</span>
+                                  <span>{sig}</span>
+                                </li>
+                              ))}
+                            </ul>
+                          )}
+                        </div>
+
+                        <div>
+                          <h4 className="text-xs font-semibold text-rose-400 uppercase tracking-wide mb-1.5">
+                            Conflicting / Bearish Signals ({selectedStockForDetail.score.conflictingSignals.length})
+                          </h4>
+                          {selectedStockForDetail.score.conflictingSignals.length === 0 ? (
+                            <div className="text-xs text-slate-500 font-sans">No contradictory factors detected.</div>
+                          ) : (
+                            <ul className="space-y-1 text-xs text-slate-300">
+                              {selectedStockForDetail.score.conflictingSignals.map((sig, i) => (
+                                <li key={i} className="flex items-start gap-1.5">
+                                  <span className="text-rose-400" aria-hidden="true">✕</span>
+                                  <span>{sig}</span>
+                                </li>
+                              ))}
+                            </ul>
+                          )}
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="mt-5 p-3 rounded border border-slate-800 bg-slate-900/50 text-xs text-slate-400 font-sans">
+                        {unavailableReason}
+                      </div>
+                    )}
+                  </>
+                );
+              })()}
             </div>
 
             <div className="pt-6 border-t border-slate-800 flex gap-3">

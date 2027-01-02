@@ -2,8 +2,10 @@ import type {
   MarketDirection,
   MarketIndexSummary,
   OHLCVCandle,
+  ScoreStatus,
   SectorSummary,
   StockQuote,
+  StockScoreBreakdown,
   TimeFrame
 } from '../types/market.ts';
 import { resolveCanonicalSymbol } from '../data/trackedUniverse.ts';
@@ -299,6 +301,7 @@ export interface MarketBreadthAndSentiment {
   totalTracked: number;
   withQuotes: number;
   withAnalytics: number;
+  partialAnalytics?: number;
   advances: number;
   declines: number;
   unchanged: number;
@@ -344,6 +347,29 @@ export function isStockEligibleForDeepAnalytics(
   options?: QuoteEligibilityOptions
 ): boolean {
   return isQuoteEligibleForAnalytics(stock, options) && Boolean(stock && stock.analyticsAvailable !== false);
+}
+
+/**
+ * Shared classifier distinguishing complete, partial (conservative shrinkage), and unavailable scores.
+ */
+export function resolveScoreStatus(score: StockScoreBreakdown | null | undefined): ScoreStatus {
+  if (!score) return 'UNAVAILABLE';
+  if (score.scoreStatus) return score.scoreStatus;
+  if (!Number.isFinite(score.dataCompleteness) || score.dataCompleteness <= 0) return 'UNAVAILABLE';
+  if (score.dataCompleteness >= 100) return 'COMPLETE';
+  return 'PARTIAL';
+}
+
+/**
+ * Actionable ranking / directional bias gate: requires eligible live/closed quote, deep analytics,
+ * AND a COMPLETE score (all enabled positive weights backed by valid inputs).
+ */
+export function isStockEligibleForActionableRanking(
+  stock: StockQuote | null | undefined,
+  options?: QuoteEligibilityOptions
+): boolean {
+  if (!isStockEligibleForDeepAnalytics(stock, options)) return false;
+  return resolveScoreStatus(stock?.score) === 'COMPLETE';
 }
 
 export interface ScannerEligibilitySummary {
@@ -481,9 +507,11 @@ export function calculateMarketBreadthAndSentiment(
   }
 
   const analyzed = quoted.filter(s => isStockEligibleForDeepAnalytics(s, options));
-  const bullishBias = analyzed.filter(s => s.bias === 'BULLISH').length;
-  const bearishBias = analyzed.filter(s => s.bias === 'BEARISH').length;
-  const neutralBias = analyzed.length - bullishBias - bearishBias;
+  const completeAnalyzed = analyzed.filter(s => isStockEligibleForActionableRanking(s, options));
+  const partialAnalytics = analyzed.length - completeAnalyzed.length;
+  const bullishBias = completeAnalyzed.filter(s => s.bias === 'BULLISH').length;
+  const bearishBias = completeAnalyzed.filter(s => s.bias === 'BEARISH').length;
+  const neutralBias = completeAnalyzed.length - bullishBias - bearishBias;
 
   const averageChangePercent = changeCount > 0 ? Number((changeSum / changeCount).toFixed(2)) : null;
 
@@ -522,6 +550,7 @@ export function calculateMarketBreadthAndSentiment(
     totalTracked,
     withQuotes: quoted.length,
     withAnalytics: analyzed.length,
+    partialAnalytics,
     advances,
     declines,
     unchanged,

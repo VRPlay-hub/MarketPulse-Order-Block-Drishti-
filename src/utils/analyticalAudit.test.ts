@@ -8,15 +8,19 @@ import {
   deriveStockAnalyticsFromCandles,
   detectLiquidityLevels,
   detectOrderBlocks,
+  evaluateFvgLifecycle,
   resolveDailyReferenceCandles,
   resolveRelativeVolumeBaseline
 } from './calculations.ts';
 import { calculateATR, runAdvancedBacktest } from './backtestEngine.ts';
 import {
   buildLightweightChartSeries,
+  calculateMarketBreadthAndSentiment,
   isQuoteEligibleForAnalytics,
+  isStockEligibleForActionableRanking,
   isStockEligibleForDeepAnalytics,
   mergeStockQuotesPreservingCandles,
+  resolveScoreStatus,
   summarizeScannerEligibility
 } from './marketFormat.ts';
 import { detectChartOrderBlocks } from '../components/chart/chartOrderBlocks.ts';
@@ -100,7 +104,17 @@ test('Order block wick-through reclaiming inside zone marks MITIGATED (not FRESH
   ];
   const [bullZone] = detectOrderBlocks(bullWickThrough, { symbol: 'TEST', timeframe: '1D', displacementMultiplier: 1.4 });
   assert.equal(bullZone.direction, 'BULLISH_DEMAND');
-  assert.deepEqual(bullZone.fairValueGap, { low: 103, high: 108, size: 5 });
+  assert.deepEqual(bullZone.fairValueGap, {
+    low: 103,
+    high: 108,
+    size: 5,
+    status: 'FILLED',
+    fillPercent: 100,
+    isFilled: true,
+    lastTouchTime: '2026-03-06',
+    filledTime: '2026-03-06',
+    gapThroughFilled: false
+  });
   assert.equal(bullZone.retestCount, 1);
   assert.equal(bullZone.status, 'MITIGATED');
 
@@ -114,7 +128,17 @@ test('Order block wick-through reclaiming inside zone marks MITIGATED (not FRESH
   }));
   const [bearZone] = detectOrderBlocks(bearWickThrough, { symbol: 'TEST', timeframe: '1D', displacementMultiplier: 1.4 });
   assert.equal(bearZone.direction, 'BEARISH_SUPPLY');
-  assert.deepEqual(bearZone.fairValueGap, { low: 94, high: 99, size: 5 });
+  assert.deepEqual(bearZone.fairValueGap, {
+    low: 94,
+    high: 99,
+    size: 5,
+    status: 'FILLED',
+    fillPercent: 100,
+    isFilled: true,
+    lastTouchTime: '2026-03-06',
+    filledTime: '2026-03-06',
+    gapThroughFilled: false
+  });
   assert.equal(bearZone.retestCount, 1);
   assert.equal(bearZone.status, 'MITIGATED');
 
@@ -508,3 +532,401 @@ test('Scanner eligibility summary excludes stale/unavailable cached symbols and 
   );
   assert.deepEqual(captured, [Date.parse('2026-03-06T10:00:00.000Z')]);
 });
+
+test('FVG lifecycle: bull/bear touch, partial, full, gap-through, formation exclusion, developing bar, quality invariance, and chart awaitingSlot', () => {
+  // Base 5-bar Bull OB: candle[2] high=103, candle[4] low=108 -> FVG [103, 108] size 5
+  const bullFormation = [
+    dayCandle('2026-03-01', 100, 101, 99.5, 100.5, 1000),
+    dayCandle('2026-03-02', 100.5, 102, 100, 101.5, 1000),
+    dayCandle('2026-03-03', 102, 103, 100, 100.2, 1000), // i=2: high=103
+    dayCandle('2026-03-04', 100.2, 111, 100.1, 110.2, 2000), // i=3: displacement
+    dayCandle('2026-03-05', 110, 112, 108, 111, 1000) // i=4: low=108 (formation bar — MUST NOT fill itself)
+  ];
+
+  // Formation exclusion: no j>=i+3 bars -> OPEN 0%, isFilled false
+  const [obOpen] = detectOrderBlocks(bullFormation, { symbol: 'REL', timeframe: '1D', displacementMultiplier: 1.4 });
+  assert.equal(obOpen.fairValueGap?.status, 'OPEN');
+  assert.equal(obOpen.fairValueGap?.fillPercent, 0);
+  assert.equal(obOpen.fairValueGap?.isFilled, false);
+  const formationQuality = obOpen.qualityScore;
+
+  // Bullish exact touch of upper edge (low=108) -> zero fill (OPEN)
+  const bullTouch = [...bullFormation, dayCandle('2026-03-06', 111, 112, 108, 110, 1000)];
+  const [obTouch] = detectOrderBlocks(bullTouch, { symbol: 'REL', timeframe: '1D', displacementMultiplier: 1.4 });
+  assert.equal(obTouch.fairValueGap?.status, 'OPEN');
+  assert.equal(obTouch.fairValueGap?.fillPercent, 0);
+  assert.equal(obTouch.fairValueGap?.isFilled, false);
+
+  // Bullish partial (low=105.5 -> (108-105.5)/5 = 50%), then later shallow bar stays monotonic at 50%
+  const bullPartial = [
+    ...bullFormation,
+    dayCandle('2026-03-06', 110, 111, 105.5, 109, 1000),
+    dayCandle('2026-03-07', 109, 112, 107.5, 111, 1000) // shallower bar must NOT lower fillPercent
+  ];
+  const [obPartial] = detectOrderBlocks(bullPartial, { symbol: 'REL', timeframe: '1D', displacementMultiplier: 1.4 });
+  assert.equal(obPartial.fairValueGap?.status, 'PARTIAL');
+  assert.equal(obPartial.fairValueGap?.fillPercent, 50);
+  assert.equal(obPartial.fairValueGap?.isFilled, false);
+  assert.equal(obPartial.fairValueGap?.lastTouchTime, '2026-03-06');
+  assert.equal(obPartial.qualityScore, formationQuality); // formation quality bonus preserved
+
+  // Bullish crossing far edge (low=102.5 <= 103, closes outside at 109) -> FILLED 100%, quality bonus preserved
+  const bullFullCloseOutside = [...bullFormation, dayCandle('2026-03-06', 109, 110, 102.5, 109, 1000)];
+  const [obFull] = detectOrderBlocks(bullFullCloseOutside, { symbol: 'REL', timeframe: '1D', displacementMultiplier: 1.4 });
+  assert.equal(obFull.fairValueGap?.status, 'FILLED');
+  assert.equal(obFull.fairValueGap?.fillPercent, 100);
+  assert.equal(obFull.fairValueGap?.isFilled, true);
+  assert.equal(obFull.fairValueGap?.gapThroughFilled, false);
+  assert.equal(obFull.fairValueGap?.filledTime, '2026-03-06');
+  assert.equal(obFull.qualityScore, formationQuality);
+
+  // Bullish gap-through (open=102 < low=103) -> FILLED 100% with gapThroughFilled=true
+  const bullGapThrough = evaluateFvgLifecycle(
+    { high: 108, low: 103, size: 5 },
+    'BULLISH',
+    [dayCandle('2026-03-06', 102, 102.5, 100, 101, 1000)]
+  );
+  assert.equal(bullGapThrough.status, 'FILLED');
+  assert.equal(bullGapThrough.fillPercent, 100);
+  assert.equal(bullGapThrough.isFilled, true);
+  assert.equal(bullGapThrough.gapThroughFilled, true);
+
+  // Bearish mirror: FVG [94, 99], touch at 94 = OPEN 0%, high=96 = PARTIAL 40%, open=100 > 99 = gap-through FILLED
+  assert.equal(
+    evaluateFvgLifecycle({ high: 99, low: 94, size: 5 }, 'BEARISH', [dayCandle('2026-03-06', 92, 94, 91, 92)]).status,
+    'OPEN'
+  );
+  const bearPartial = evaluateFvgLifecycle(
+    { high: 99, low: 94, size: 5 },
+    'BEARISH',
+    [
+      dayCandle('2026-03-06', 92, 96, 91, 93), // (96-94)/5 = 40%
+      dayCandle('2026-03-07', 93, 95, 92, 93)  // shallower -> stays 40%
+    ]
+  );
+  assert.equal(bearPartial.status, 'PARTIAL');
+  assert.equal(bearPartial.fillPercent, 40);
+  assert.equal(bearPartial.isFilled, false);
+  const bearFullOutside = evaluateFvgLifecycle(
+    { high: 99, low: 94, size: 5 },
+    'BEARISH',
+    [dayCandle('2026-03-06', 93, 100, 92, 93)] // wick crosses 99, closes at 93
+  );
+  assert.equal(bearFullOutside.status, 'FILLED');
+  assert.equal(bearFullOutside.gapThroughFilled, false);
+  const bearGapThrough = evaluateFvgLifecycle(
+    { high: 99, low: 94, size: 5 },
+    'BEARISH',
+    [dayCandle('2026-03-06', 100, 101, 99.5, 100.5)]
+  );
+  assert.equal(bearGapThrough.status, 'FILLED');
+  assert.equal(bearGapThrough.gapThroughFilled, true);
+
+  // Developing bar must NOT become confirmed lifecycle evidence (only provisionalStatus/provisionalFillPercent)
+  const devBar = { ...dayCandle('2026-03-06', 110, 111, 105, 109), isDeveloping: true, isComplete: false };
+  const [obDev] = detectOrderBlocks([...bullFormation, devBar], { symbol: 'REL', timeframe: '1D', displacementMultiplier: 1.4 });
+  assert.equal(obDev.fairValueGap?.status, 'OPEN');
+  assert.equal(obDev.fairValueGap?.fillPercent, 0);
+  assert.equal(obDev.fairValueGap?.isFilled, false);
+  assert.equal(obDev.fairValueGap?.provisionalStatus, 'PARTIAL');
+  assert.equal(obDev.fairValueGap?.provisionalFillPercent, 60);
+
+  // Chart wrapper: while awaitingSlot reports missing next slot, last bar penetrating FVG remains provisional
+  const intraBars = [
+    intraCandle('2026-03-10T09:15:00', 100, 101, 99.5, 100.5),
+    intraCandle('2026-03-10T09:30:00', 100.5, 102, 100, 101.5),
+    intraCandle('2026-03-10T09:45:00', 102, 103, 100, 100.2),
+    intraCandle('2026-03-10T10:00:00', 100.2, 111, 100.1, 110.2),
+    intraCandle('2026-03-10T10:15:00', 110, 112, 108, 111),
+    intraCandle('2026-03-10T10:30:00', 110, 111, 105.5, 109) // 50% penetration on last unconfirmed bar
+  ];
+  const checkedMs = Date.parse('2026-03-10T10:45:10+05:30');
+  const awaiting = awaitingIntradaySlot('15M', intraBars.at(-1)!.timeUnix, checkedMs, 'MARKET_OPEN');
+  assert.equal(awaiting, '10:45');
+  const [chartOb] = detectChartOrderBlocks(intraBars, { symbol: 'REL', timeframe: '15M', displacementMultiplier: 1.4 }, awaiting);
+  assert.equal(chartOb.fairValueGap?.status, 'OPEN');
+  assert.equal(chartOb.fairValueGap?.provisionalStatus, 'PARTIAL');
+  assert.equal(chartOb.fairValueGap?.provisionalFillPercent, 50);
+
+  // Append invariance: once filled at 2026-03-06, appending later unrelated bars never reverts fill or filledTime
+  const extended = [...bullFullCloseOutside, dayCandle('2026-03-07', 115, 120, 114, 119)];
+  const [obExt] = detectOrderBlocks(extended, { symbol: 'REL', timeframe: '1D', displacementMultiplier: 1.4 });
+  assert.deepEqual(obExt.fairValueGap, obFull.fairValueGap);
+  assert.equal(obExt.qualityScore, obFull.qualityScore);
+});
+
+test('Incomplete scoring: conservative shrinkage, genuine zero, missing/invalid/disabled weights, and ranking exclusions', () => {
+  // 1. Full complete neutral: 0% change, 0x genuine rvol, SIDEWAYS, no OB/BOS/sweep -> COMPLETE neutral supported
+  const fullNeutral = calculateMarketScore({
+    changePercent: 0,
+    relativeVolume: 0, // genuine zero volume with valid baseline
+    trend: 'SIDEWAYS',
+    hasRecentBullishOB: false,
+    hasRecentBearishOB: false,
+    hasBullishSweep: false,
+    hasBearishSweep: false,
+    hasBOS: false,
+    hasHistoricalCandles: true
+  });
+  assert.equal(fullNeutral.dataCompleteness, 100);
+  assert.equal(fullNeutral.scoreStatus, 'COMPLETE');
+  assert.equal(fullNeutral.isNeutralSupported, true);
+  assert.equal(fullNeutral.totalScore, 0);
+  assert.equal(fullNeutral.direction, 'NEUTRAL');
+
+  // 2. Partial (missing rvol + trend): momentum=+100 (w=0.25), candles neutral (w=0.35), total=1.0 -> 25/1.0 = 25
+  const partialShrink = calculateMarketScore({
+    changePercent: 5,
+    relativeVolume: null,
+    trend: null,
+    hasRecentBullishOB: false,
+    hasRecentBearishOB: false,
+    hasBullishSweep: false,
+    hasBearishSweep: false,
+    hasBOS: false,
+    hasHistoricalCandles: true
+  });
+  assert.equal(partialShrink.availableWeight, 0.6);
+  assert.equal(partialShrink.totalConfiguredWeight, 1);
+  assert.equal(partialShrink.dataCompleteness, 60);
+  assert.equal(partialShrink.scoreStatus, 'PARTIAL');
+  assert.equal(partialShrink.isNeutralSupported, false);
+  assert.equal(partialShrink.totalScore, 25); // NOT rescaled to 42
+
+  // 3. Invalid momentum (NaN) with missing candles/trend/rvol -> UNAVAILABLE (0%), NOT NEUTRAL supported
+  const allInvalid = calculateMarketScore({
+    changePercent: NaN,
+    relativeVolume: -1,
+    trend: null,
+    hasRecentBullishOB: false,
+    hasRecentBearishOB: false,
+    hasBullishSweep: false,
+    hasBearishSweep: false,
+    hasBOS: false,
+    hasHistoricalCandles: false
+  });
+  assert.equal(allInvalid.dataCompleteness, 0);
+  assert.equal(allInvalid.scoreStatus, 'UNAVAILABLE');
+  assert.equal(allInvalid.isNeutralSupported, false);
+  assert.equal(allInvalid.totalScore, 0);
+
+  // 4. Disabled weights (0 / negative / NaN) do NOT count toward completeness or denominator
+  // Only momentum (0.5) and trend (0.5) enabled -> both available = COMPLETE 100%, score = (100*0.5 + 100*0.5)/1.0 = 100
+  const disabledWeights = calculateMarketScore(
+    {
+      changePercent: 5,
+      relativeVolume: null,
+      trend: 'STRONG_UP',
+      hasRecentBullishOB: false,
+      hasRecentBearishOB: false,
+      hasBullishSweep: false,
+      hasBearishSweep: false,
+      hasBOS: false,
+      hasHistoricalCandles: false
+    },
+    {
+      momentumWeight: 0.5,
+      relativeVolumeWeight: 0,
+      trendWeight: 0.5,
+      bosWeight: -0.1,
+      orderBlockProximityWeight: NaN,
+      liquiditySweepWeight: 0
+    }
+  );
+  assert.equal(disabledWeights.totalConfiguredWeight, 1);
+  assert.equal(disabledWeights.availableWeight, 1);
+  assert.equal(disabledWeights.dataCompleteness, 100);
+  assert.equal(disabledWeights.scoreStatus, 'COMPLETE');
+  assert.equal(disabledWeights.totalScore, 100);
+
+  // All weights disabled -> UNAVAILABLE
+  const noWeights = calculateMarketScore(
+    {
+      changePercent: 2,
+      relativeVolume: 1.5,
+      trend: 'STRONG_UP',
+      hasRecentBullishOB: true,
+      hasRecentBearishOB: false,
+      hasBullishSweep: true,
+      hasBearishSweep: false,
+      hasBOS: true
+    },
+    {
+      momentumWeight: 0,
+      relativeVolumeWeight: 0,
+      trendWeight: 0,
+      bosWeight: 0,
+      orderBlockProximityWeight: 0,
+      liquiditySweepWeight: 0
+    }
+  );
+  assert.equal(noWeights.scoreStatus, 'UNAVAILABLE');
+  assert.equal(noWeights.dataCompleteness, 0);
+  assert.equal(noWeights.totalScore, 0);
+
+  // 5. Ranking & breadth exclusions: partial scores excluded from actionable bias/neutral counts
+  const baseStock = {
+    lastPrice: 1200,
+    change: 10,
+    changePercent: 1,
+    dataAvailable: true,
+    analyticsAvailable: true,
+    candlesAvailable: true,
+    candles1D: [],
+    feedStatus: 'LIVE',
+    isDemoData: false
+  } as unknown as StockQuote;
+  const completeBull: StockQuote = {
+    ...baseStock,
+    symbol: 'BULL_FULL',
+    bias: 'BULLISH',
+    score: { ...disabledWeights, direction: 'BULLISH' }
+  };
+  const completeNeutral: StockQuote = {
+    ...baseStock,
+    symbol: 'NEUT_FULL',
+    bias: 'NEUTRAL',
+    score: fullNeutral
+  };
+  const partialBull: StockQuote = {
+    ...baseStock,
+    symbol: 'BULL_PARTIAL',
+    bias: 'BULLISH',
+    score: partialShrink
+  };
+
+  assert.equal(resolveScoreStatus(partialShrink), 'PARTIAL');
+  assert.equal(isStockEligibleForActionableRanking(completeBull), true);
+  assert.equal(isStockEligibleForActionableRanking(completeNeutral), true);
+  assert.equal(isStockEligibleForActionableRanking(partialBull), false);
+
+  const breadth = calculateMarketBreadthAndSentiment([completeBull, completeNeutral, partialBull]);
+  assert.equal(breadth.withAnalytics, 3);
+  assert.equal(breadth.partialAnalytics, 1);
+  assert.equal(breadth.bullishBias, 1); // partialBull excluded!
+  assert.equal(breadth.neutralBias, 1); // partialBull NOT counted as supported neutral!
+  assert.equal(breadth.bearishBias, 0);
+});
+
+test('Directional RVol/BOS require finite changePercent even when momentum weight is disabled', () => {
+  const onlyRvolBos = {
+    momentumWeight: 0,
+    relativeVolumeWeight: 0.6,
+    trendWeight: 0,
+    bosWeight: 0.4,
+    orderBlockProximityWeight: 0,
+    liquiditySweepWeight: 0
+  };
+  const baseInputs = {
+    trend: null,
+    hasRecentBullishOB: false,
+    hasRecentBearishOB: false,
+    hasBullishSweep: false,
+    hasBearishSweep: false,
+    hasHistoricalCandles: true
+  };
+
+  // Missing (null) and NaN changePercent with rvol=1.5 and hasBOS=true -> UNAVAILABLE, zero contributions, no supporting signals
+  for (const missingChange of [null, undefined, NaN]) {
+    const res = calculateMarketScore(
+      { ...baseInputs, changePercent: missingChange, relativeVolume: 1.5, hasBOS: true },
+      onlyRvolBos
+    );
+    assert.equal(res.scoreStatus, 'UNAVAILABLE');
+    assert.equal(res.availableWeight, 0);
+    assert.equal(res.totalConfiguredWeight, 1);
+    assert.equal(res.dataCompleteness, 0);
+    assert.equal(res.relativeVolumeComponent, 0);
+    assert.equal(res.bosComponent, 0);
+    assert.equal(res.totalScore, 0);
+    assert.equal(res.direction, 'NEUTRAL');
+    assert.equal(res.isNeutralSupported, false);
+    assert.deepEqual(res.supportingSignals, []);
+  }
+
+  // Boundary rvol=0.7 (directional) with no-BOS (known zero) and missing change -> PARTIAL (40%), NOT COMPLETE
+  const mixedRvolMissing = calculateMarketScore(
+    { ...baseInputs, changePercent: null, relativeVolume: 0.7, hasBOS: false },
+    onlyRvolBos
+  );
+  assert.equal(mixedRvolMissing.scoreStatus, 'PARTIAL');
+  assert.equal(mixedRvolMissing.availableWeight, 0.4);
+  assert.equal(mixedRvolMissing.dataCompleteness, 40);
+  assert.equal(mixedRvolMissing.totalScore, 0);
+  assert.equal(mixedRvolMissing.isNeutralSupported, false);
+  assert.deepEqual(mixedRvolMissing.supportingSignals, []);
+
+  // Genuine rvol=0 (<0.7, known zero) with true BOS (directional, missing sign) -> PARTIAL (60%), NOT COMPLETE
+  const mixedBosMissing = calculateMarketScore(
+    { ...baseInputs, changePercent: NaN, relativeVolume: 0, hasBOS: true },
+    onlyRvolBos
+  );
+  assert.equal(mixedBosMissing.scoreStatus, 'PARTIAL');
+  assert.equal(mixedBosMissing.availableWeight, 0.6);
+  assert.equal(mixedBosMissing.dataCompleteness, 60);
+  assert.equal(mixedBosMissing.totalScore, 0);
+  assert.equal(mixedBosMissing.isNeutralSupported, false);
+  assert.deepEqual(mixedBosMissing.supportingSignals, []);
+
+  // Both non-directional (genuine rvol=0 and no-BOS) with missing change -> COMPLETE neutral supported
+  const bothKnownZero = calculateMarketScore(
+    { ...baseInputs, changePercent: null, relativeVolume: 0, hasBOS: false },
+    onlyRvolBos
+  );
+  assert.equal(bothKnownZero.scoreStatus, 'COMPLETE');
+  assert.equal(bothKnownZero.availableWeight, 1);
+  assert.equal(bothKnownZero.dataCompleteness, 100);
+  assert.equal(bothKnownZero.totalScore, 0);
+  assert.equal(bothKnownZero.isNeutralSupported, true);
+
+  // Genuine 0% change preserves full-data directional evaluation: 80*0.6 + 90*0.4 = 84
+  const genuineZero = calculateMarketScore(
+    { ...baseInputs, changePercent: 0, relativeVolume: 1.5, hasBOS: true },
+    onlyRvolBos
+  );
+  assert.equal(genuineZero.scoreStatus, 'COMPLETE');
+  assert.equal(genuineZero.availableWeight, 1);
+  assert.equal(genuineZero.dataCompleteness, 100);
+  assert.equal(genuineZero.relativeVolumeComponent, 80);
+  assert.equal(genuineZero.bosComponent, 90);
+  assert.equal(genuineZero.totalScore, 84);
+  assert.equal(genuineZero.direction, 'BULLISH');
+  assert.equal(genuineZero.supportingSignals.length, 2);
+
+  // Positive and negative finite changePercent match symmetric ±84
+  const positive = calculateMarketScore(
+    { ...baseInputs, changePercent: 1.5, relativeVolume: 1.5, hasBOS: true },
+    onlyRvolBos
+  );
+  assert.equal(positive.scoreStatus, 'COMPLETE');
+  assert.equal(positive.totalScore, 84);
+  assert.equal(positive.direction, 'BULLISH');
+
+  const negative = calculateMarketScore(
+    { ...baseInputs, changePercent: -1.5, relativeVolume: 1.5, hasBOS: true },
+    onlyRvolBos
+  );
+  assert.equal(negative.scoreStatus, 'COMPLETE');
+  assert.equal(negative.relativeVolumeComponent, -80);
+  assert.equal(negative.bosComponent, -90);
+  assert.equal(negative.totalScore, -84);
+  assert.equal(negative.direction, 'BEARISH');
+
+  // Stale stock with analyticsAvailable=true still fails shared quote/deep/actionable eligibility gates
+  const staleWithAnalytics = {
+    symbol: 'STALE_CO',
+    lastPrice: 1200,
+    change: 12,
+    changePercent: 1,
+    dataAvailable: true,
+    analyticsAvailable: true,
+    feedStatus: 'STALE',
+    isDemoData: false,
+    bias: 'BULLISH',
+    score: positive
+  } as unknown as StockQuote;
+  assert.equal(isQuoteEligibleForAnalytics(staleWithAnalytics), false);
+  assert.equal(isStockEligibleForDeepAnalytics(staleWithAnalytics), false);
+  assert.equal(isStockEligibleForActionableRanking(staleWithAnalytics), false);
+});
+

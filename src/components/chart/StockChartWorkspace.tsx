@@ -1009,21 +1009,37 @@ export function StockChartWorkspace({
     if (showFVG && activeOBs.length > 0) {
       activeOBs.slice(0, 3).forEach(ob => {
         if (ob.fairValueGap) {
+          const fvg = ob.fairValueGap;
+          const fvgStatus = fvg.status ?? (fvg.isFilled ? 'FILLED' : 'OPEN');
+          const fillPct = fvg.fillPercent ?? (fvgStatus === 'FILLED' ? 100 : 0);
+          const isFilledGap = fvgStatus === 'FILLED';
+          const statusTag = isFilledGap
+            ? 'FILLED'
+            : fvgStatus === 'PARTIAL'
+            ? `PARTIAL ${fillPct}%`
+            : 'OPEN';
+          const provTag = fvg.provisionalStatus
+            ? ` | PROV ${fvg.provisionalStatus === 'FILLED' ? '100%' : `${fvg.provisionalFillPercent}%`}`
+            : '';
+          const highColor = isFilledGap ? '#475569' : fvgStatus === 'PARTIAL' ? '#f59e0b' : '#eab308';
+          const lowColor = isFilledGap ? '#475569' : fvgStatus === 'PARTIAL' ? '#d97706' : '#ca8a04';
+          const lineStyle = isFilledGap ? LineStyle.Dotted : LineStyle.Dashed;
+
           created.push(candleSeries.createPriceLine({
-            price: ob.fairValueGap.high,
-            color: '#eab308',
+            price: fvg.high,
+            color: highColor,
             lineWidth: 1,
-            lineStyle: LineStyle.Dashed,
-            axisLabelVisible: true,
-            title: `FVG High Rs.${ob.fairValueGap.high}`,
+            lineStyle,
+            axisLabelVisible: !isFilledGap,
+            title: `FVG ${isFilledGap ? 'Formation ' : ''}High (${statusTag}${provTag}) Rs.${fvg.high}`,
           }));
           created.push(candleSeries.createPriceLine({
-            price: ob.fairValueGap.low,
-            color: '#ca8a04',
+            price: fvg.low,
+            color: lowColor,
             lineWidth: 1,
-            lineStyle: LineStyle.Dashed,
-            axisLabelVisible: true,
-            title: `FVG Low Rs.${ob.fairValueGap.low}`,
+            lineStyle,
+            axisLabelVisible: !isFilledGap,
+            title: `FVG ${isFilledGap ? 'Formation ' : ''}Low (${statusTag}${provTag}) Rs.${fvg.low}`,
           }));
         }
       });

@@ -277,19 +277,48 @@ export function OrderBlockScanner({ stocks, onSelectStock }: OrderBlockScannerPr
                         {ob.retestCount}x
                       </td>
                       <td className="py-2.5 px-3">
-                        <div className="flex items-center gap-1.5">
-                          <span className={`text-[11px] px-2 py-0.5 rounded font-semibold ${
-                            ob.status === 'FRESH'
-                              ? 'bg-emerald-950 text-emerald-400 border border-emerald-800'
-                              : 'bg-slate-800 text-slate-300'
-                          }`}>
-                            {ob.status}
-                          </span>
-                          {ob.confirmationStatus === 'PROVISIONAL_INTRABAR' && (
-                            <span className="text-[9px] px-1.5 py-0.5 rounded font-bold bg-amber-500/20 text-amber-300 border border-amber-500/40">
-                              PROV
+                        <div className="flex flex-col gap-1">
+                          <div className="flex items-center gap-1.5">
+                            <span className={`text-[11px] px-2 py-0.5 rounded font-semibold ${
+                              ob.status === 'FRESH'
+                                ? 'bg-emerald-950 text-emerald-400 border border-emerald-800'
+                                : 'bg-slate-800 text-slate-300'
+                            }`}>
+                              {ob.status}
                             </span>
-                          )}
+                            {ob.confirmationStatus === 'PROVISIONAL_INTRABAR' && (
+                              <span className="text-[9px] px-1.5 py-0.5 rounded font-bold bg-amber-500/20 text-amber-300 border border-amber-500/40">
+                                PROV
+                              </span>
+                            )}
+                          </div>
+                          {ob.fairValueGap && (() => {
+                            const fvg = ob.fairValueGap;
+                            const fvgStatus = fvg.status ?? (fvg.isFilled ? 'FILLED' : 'OPEN');
+                            const fillPct = fvg.fillPercent ?? (fvgStatus === 'FILLED' ? 100 : 0);
+                            return (
+                              <div className="flex items-center gap-1 text-[10px] font-mono">
+                                <span className={
+                                  fvgStatus === 'FILLED'
+                                    ? 'text-slate-500 line-through'
+                                    : fvgStatus === 'PARTIAL'
+                                    ? 'text-amber-300'
+                                    : 'text-yellow-400'
+                                }>
+                                  {fvgStatus === 'FILLED'
+                                    ? 'FVG Filled'
+                                    : fvgStatus === 'PARTIAL'
+                                    ? `FVG ${fillPct}% filled`
+                                    : 'FVG Open'}
+                                </span>
+                                {fvg.provisionalStatus && (
+                                  <span className="text-amber-400/90">
+                                    (PROV {fvg.provisionalStatus === 'FILLED' ? '100%' : `${fvg.provisionalFillPercent}%`})
+                                  </span>
+                                )}
+                              </div>
+                            );
+                          })()}
                         </div>
                       </td>
                       <td className="py-2.5 px-3 text-right">
@@ -358,6 +387,45 @@ export function OrderBlockScanner({ stocks, onSelectStock }: OrderBlockScannerPr
                   <span className="text-slate-400">Rule Engine Version:</span>
                   <span className="text-slate-400">{selectedOBDetail.ruleVersion}</span>
                 </div>
+                {selectedOBDetail.fairValueGap && (() => {
+                  const fvg = selectedOBDetail.fairValueGap;
+                  const fvgStatus = fvg.status ?? (fvg.isFilled ? 'FILLED' : 'OPEN');
+                  const fillPct = fvg.fillPercent ?? (fvgStatus === 'FILLED' ? 100 : 0);
+                  return (
+                    <>
+                      <div className="border-t border-slate-800 pt-2 flex justify-between">
+                        <span className="text-slate-400">FVG Formation Bounds (3-Bar):</span>
+                        <span className="text-slate-200">Rs. {fvg.low} - Rs. {fvg.high} (Rs. {fvg.size})</span>
+                      </div>
+                      <div className="flex justify-between">
+                        <span className="text-slate-400">FVG Current Lifecycle:</span>
+                        <span className={
+                          fvgStatus === 'FILLED'
+                            ? 'text-slate-400'
+                            : fvgStatus === 'PARTIAL'
+                            ? 'text-amber-300 font-semibold'
+                            : 'text-yellow-400 font-semibold'
+                        }>
+                          {fvgStatus} ({fillPct}% filled){fvg.gapThroughFilled ? ' • gap-through' : ''}
+                        </span>
+                      </div>
+                      {fvg.provisionalStatus && (
+                        <div className="flex justify-between">
+                          <span className="text-slate-400">FVG Provisional (Developing Bar):</span>
+                          <span className="text-amber-300">
+                            {fvg.provisionalStatus} ({fvg.provisionalFillPercent}% — awaiting close)
+                          </span>
+                        </div>
+                      )}
+                      {fvg.filledTime && (
+                        <div className="flex justify-between">
+                          <span className="text-slate-400">FVG Filled At:</span>
+                          <span className="text-slate-300">{fvg.filledTime}</span>
+                        </div>
+                      )}
+                    </>
+                  );
+                })()}
               </div>
 
               <div className="p-3 bg-slate-900/40 rounded border border-slate-800/80">

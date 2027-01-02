@@ -44,7 +44,12 @@ test('bullish and bearish gaps use wick boundaries and body displacement', () =>
     const [zone] = detectOrderBlocks(series);
     assert.equal(zone.direction,mirror?'BEARISH_SUPPLY':'BULLISH_DEMAND');
     assert.equal(zone.meanThreshold,mirror?99.5:100.5);
-    assert.deepEqual(zone.fairValueGap,mirror?{low:91,high:98,size:7}:{low:102,high:109,size:7});
+    assert.deepEqual(
+      zone.fairValueGap,
+      mirror
+        ? { low: 91, high: 98, size: 7, status: 'OPEN', fillPercent: 0, isFilled: false }
+        : { low: 102, high: 109, size: 7, status: 'OPEN', fillPercent: 0, isFilled: false }
+    );
     assert.ok(zone.explanation.includes('3.1× average body'));
     assert.equal(detectOrderBlocks(series,{displacementMultiplier:3.1}).length,0);
   }
