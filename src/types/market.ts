@@ -26,6 +26,28 @@ export interface FairValueGap {
   isFilled: boolean;
 }
 
+export type FvgLifecycleStatus = 'OPEN' | 'PARTIAL' | 'FILLED';
+
+export interface OrderBlockFvg {
+  high: number;
+  low: number;
+  size: number;
+  status?: FvgLifecycleStatus;
+  /** Monotonic maximum confirmed directional wick penetration (0 to 100). */
+  fillPercent?: number;
+  /** Compatibility flag: true only when confirmed status === 'FILLED'. */
+  isFilled?: boolean;
+  /** Set only when a developing bar pushes penetration deeper than confirmed bars. */
+  provisionalStatus?: FvgLifecycleStatus;
+  provisionalFillPercent?: number;
+  lastTouchTime?: string;
+  filledTime?: string;
+  /** True when filled by a confirmed bar opening strictly beyond the far edge (gap-through). */
+  gapThroughFilled?: boolean;
+}
+
+export type ScoreStatus = 'COMPLETE' | 'PARTIAL' | 'UNAVAILABLE';
+
 export interface OrderBlockZone {
   id: string;
   symbol: string;
@@ -43,7 +65,7 @@ export interface OrderBlockZone {
   structureType?: 'BOS' | 'CHOCH';
   qualityScore?: number; // 0 to 100
   zoneBasis?: 'BODY_ONLY' | 'FULL_RANGE' | 'FULL_CANDLE';
-  fairValueGap?: { high: number; low: number; size: number };
+  fairValueGap?: OrderBlockFvg;
   volumeSpikeRatio: number;
   ruleVersion: string;
   confirmationStatus?: 'CONFIRMED' | 'PROVISIONAL_INTRABAR';
@@ -82,7 +104,12 @@ export interface StockScoreBreakdown {
   direction: MarketDirection;
   supportingSignals: string[];
   conflictingSignals: string[];
-  dataCompleteness: number; // percentage
+  dataCompleteness: number; // percentage of enabled positive configured weights with valid inputs
+  scoreStatus?: ScoreStatus;
+  /** True only when all enabled positive weights are available and direction is NEUTRAL. */
+  isNeutralSupported?: boolean;
+  availableWeight?: number;
+  totalConfiguredWeight?: number;
 }
 
 export interface StockQuote {

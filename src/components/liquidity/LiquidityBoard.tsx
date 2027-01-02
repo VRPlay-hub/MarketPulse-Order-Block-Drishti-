@@ -8,6 +8,7 @@ import {
   getPriceChangeColorClass,
   getScoreColorClass,
   isStockEligibleForDeepAnalytics,
+  resolveScoreStatus,
   summarizeScannerEligibility
 } from '../../utils/marketFormat.js';
 
@@ -39,6 +40,7 @@ export function LiquidityBoard({ stocks, onSelectStock }: LiquidityBoardProps) {
         return {
           ...stock,
           hasAnalytics: false,
+          scoreStatus: 'UNAVAILABLE' as const,
           dynamicScore: stock.score
         };
       }
@@ -49,10 +51,17 @@ export function LiquidityBoard({ stocks, onSelectStock }: LiquidityBoardProps) {
       const hasBearSweep = stock.liquidityLevels.some(l => l.isSwept && l.levelType.includes('HIGH'));
       const hasBOS = stock.activeOrderBlocks.some(o => o.hasBreakOfStructure);
 
+      const hasValidRelVol =
+        stock.avgVolume20D > 0 && Number.isFinite(stock.relativeVolume) && stock.relativeVolume >= 0;
+
       const dynamicScore = calculateMarketScore({
-        changePercent: stock.changePercent,
-        relativeVolume: stock.relativeVolume > 0 ? stock.relativeVolume : null,
-        trend: hasCandles ? stock.trend : null,
+        changePercent: Number.isFinite(stock.changePercent) ? stock.changePercent : null,
+        relativeVolume: hasValidRelVol ? stock.relativeVolume : null,
+        trend: hasCandles && stock.candleCount !== undefined && stock.candleCount >= 10
+          ? stock.trend
+          : hasCandles && stock.candles1D.length >= 10
+          ? stock.trend
+          : null,
         hasRecentBullishOB: hasBullOB,
         hasRecentBearishOB: hasBearOB,
         hasBullishSweep: hasBullSweep,
@@ -61,13 +70,19 @@ export function LiquidityBoard({ stocks, onSelectStock }: LiquidityBoardProps) {
         hasHistoricalCandles: hasCandles
       }, weights);
 
+      const scoreStatus = resolveScoreStatus(dynamicScore);
+
       return {
         ...stock,
         hasAnalytics: true,
+        scoreStatus,
         dynamicScore
       };
     }).sort((a, b) => {
-      if (a.hasAnalytics !== b.hasAnalytics) return a.hasAnalytics ? -1 : 1;
+      const rankTier = (s: typeof a) =>
+        s.hasAnalytics && s.scoreStatus === 'COMPLETE' ? 0 : s.hasAnalytics && s.scoreStatus === 'PARTIAL' ? 1 : 2;
+      const tierDiff = rankTier(a) - rankTier(b);
+      if (tierDiff !== 0) return tierDiff;
       return b.dynamicScore.totalScore - a.dynamicScore.totalScore;
     });
   }, [stocks, weights]);
@@ -156,7 +171,7 @@ export function LiquidityBoard({ stocks, onSelectStock }: LiquidityBoardProps) {
                 {anyClosed ? 'MARKET CLOSED — UPSTOX DATA' : 'UPSTOX QUOTES & CANDLES'}
               </span>
               <span className="text-slate-300">
-                Composite scores computed strictly from genuine Upstox data ({eligibility.eligible}/{eligibility.total} symbols eligible{excludedSuffix}).
+                Composite scores use conservative shrinkage (weighted sum ÷ total enabled positive weight; partial scores not rescaled). {eligibility.eligible}/{eligibility.total} symbols eligible{excludedSuffix}.
               </span>
             </div>
             <span className={`font-mono text-[10px] hidden sm:inline ${anyClosed ? 'text-sky-400' : 'text-emerald-400'}`}>
@@ -319,11 +334,17 @@ export function LiquidityBoard({ stocks, onSelectStock }: LiquidityBoardProps) {
                       className="hover:bg-slate-800/40 transition-colors cursor-pointer"
                       onClick={() => setExpandedSymbol(isExpanded ? null : stock.symbol)}
                     >
-                      <td className="py-2.5 px-3 text-slate-400 font-bold">#{idx + 1}</td>
+                      <td className="py-2.5 px-3 text-slate-400 font-bold">
+                        {hasAnalytics && stock.scoreStatus === 'COMPLETE'
+                          ? `#${idx + 1}`
+                          : hasAnalytics && stock.scoreStatus === 'PARTIAL'
+                          ? <span className="text-amber-400/90 text-[10px]">PART</span>
+                          : <span className="text-slate-600">—</span>}
+                      </td>
                       <td className="py-2.5 px-3 font-bold text-white">
                         <div className="flex items-center gap-1.5">
                           <span>{stock.symbol}</span>
-                          {hasAnalytics ? (
+                          {hasAnalytics && stock.scoreStatus === 'COMPLETE' ? (
                             <span className={`text-[10px] px-1.5 py-0.2 rounded ${
                               score.direction === 'BULLISH'
                                 ? 'bg-emerald-950 text-emerald-400'
@@ -333,6 +354,13 @@ export function LiquidityBoard({ stocks, onSelectStock }: LiquidityBoardProps) {
                             }`}>
                               {score.direction}
                             </span>
+                          ) : hasAnalytics && stock.scoreStatus === 'PARTIAL' ? (
+                            <span
+                              className="text-[10px] px-1.5 py-0.2 rounded bg-amber-950/60 text-amber-300 border border-amber-800/70"
+                              title="Partial inputs — conservative shrinkage toward zero; not ranked as complete bias"
+                            >
+                              PARTIAL {score.dataCompleteness}%
+                            </span>
                           ) : (
                             <span className="text-[10px] px-1.5 py-0.2 rounded bg-slate-900 text-slate-500">
                               N/A
@@ -341,8 +369,8 @@ export function LiquidityBoard({ stocks, onSelectStock }: LiquidityBoardProps) {
                         </div>
                       </td>
                       <td className="py-2.5 px-3 font-bold tabular-nums">
-                        {hasAnalytics ? (
-                          <span className={getScoreColorClass(score.totalScore)}>
+                        {hasAnalytics && stock.scoreStatus !== 'UNAVAILABLE' ? (
+                          <span className={stock.scoreStatus === 'PARTIAL' ? 'text-slate-400' : getScoreColorClass(score.totalScore)}>
                             {score.totalScore > 0 ? '+' : ''}{score.totalScore}
                           </span>
                         ) : (
@@ -415,6 +443,14 @@ export function LiquidityBoard({ stocks, onSelectStock }: LiquidityBoardProps) {
                       <tr className="bg-slate-950/90">
                         <td colSpan={9} className="p-4 border-b border-slate-800">
                           <div className="space-y-3 font-sans">
+                            <div className="text-[11px] font-mono text-slate-400 flex flex-wrap items-center justify-between gap-2">
+                              <span>
+                                Methodology: weightedSum ÷ total enabled positive weight (conservative shrinkage toward zero)
+                              </span>
+                              <span className={stock.scoreStatus === 'COMPLETE' ? 'text-emerald-400' : stock.scoreStatus === 'PARTIAL' ? 'text-amber-300' : 'text-slate-500'}>
+                                Status: {stock.scoreStatus} • Completeness: {score.dataCompleteness}%
+                              </span>
+                            </div>
                             <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2 text-xs font-mono">
                               <div className="bg-slate-900 p-2 rounded border border-slate-800">
                                 <span className="text-slate-500 block text-[10px]">MOMENTUM</span>

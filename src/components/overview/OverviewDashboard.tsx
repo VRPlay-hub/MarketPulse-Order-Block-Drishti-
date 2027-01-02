@@ -23,6 +23,7 @@ import {
   getFeedStateDisplay,
   getPriceChangeColorClass,
   isQuoteEligibleForAnalytics,
+  isStockEligibleForActionableRanking,
   isStockEligibleForDeepAnalytics,
   type MarketFeedState
 } from '../../utils/marketFormat.js';
@@ -88,16 +89,18 @@ export function OverviewDashboard({
   const breadth = calculateMarketBreadthAndSentiment(stocks);
   const quotedStocks = stocks.filter(s => isQuoteEligibleForAnalytics(s));
   const analyzedStocks = quotedStocks.filter(s => isStockEligibleForDeepAnalytics(s));
+  const actionableStocks = quotedStocks.filter(s => isStockEligibleForActionableRanking(s));
 
-  const bullishStocks = analyzedStocks
+  const bullishStocks = actionableStocks
     .filter(s => s.bias === 'BULLISH')
     .sort((a, b) => b.score.totalScore - a.score.totalScore);
-  const bearishStocks = analyzedStocks
+  const bearishStocks = actionableStocks
     .filter(s => s.bias === 'BEARISH')
     .sort((a, b) => a.score.totalScore - b.score.totalScore);
 
   const totalForBars = Math.max(1, breadth.withQuotes);
-  const totalForBiasBars = Math.max(1, breadth.withAnalytics);
+  const completeBiasCount = breadth.bullishBias + breadth.neutralBias + breadth.bearishBias;
+  const totalForBiasBars = Math.max(1, completeBiasCount);
 
   // Flatten recent order blocks strictly from stocks with genuine/available analytics
   const allOrderBlocks = analyzedStocks
@@ -299,9 +302,12 @@ export function OverviewDashboard({
                 <div style={{ width: `${(breadth.neutralBias / totalForBiasBars) * 100}%` }} className="bg-slate-600 h-full" />
                 <div style={{ width: `${(breadth.bearishBias / totalForBiasBars) * 100}%` }} className="bg-amber-500 h-full" />
               </div>
-              {breadth.withAnalytics < breadth.withQuotes && (
+              {(breadth.withAnalytics < breadth.withQuotes || (breadth.partialAnalytics ?? 0) > 0) && (
                 <div className="text-[10px] text-slate-500 font-mono">
-                  Analytics computed on {breadth.withAnalytics}/{breadth.withQuotes} securities with historical candles
+                  Complete bias on {completeBiasCount}/{breadth.withQuotes} securities
+                  {(breadth.partialAnalytics ?? 0) > 0
+                    ? ` (${breadth.partialAnalytics} partial score(s) excluded — conservative shrinkage toward zero, not neutral)`
+                    : ''}
                 </div>
               )}
             </div>
